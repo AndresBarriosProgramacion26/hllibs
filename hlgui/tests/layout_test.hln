@@ -1,0 +1,572 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic unit tests for hlgui's @[nogc] 2-pass layout engine.
+
+import "std/test" as t
+import "layout"
+
+@[nogc]
+def eq_i32(actual: I32, expected: I32, label: String) -> Void
+  t.assert(actual == expected, label)
+end
+
+@[nogc]
+def eq_u64(actual: U64, expected: U64, label: String) -> Void
+  t.assert(actual == expected, label)
+end
+
+@[nogc]
+def assert_rect(r: LayoutRect, x: I32, y: I32, w: I32, h: I32, label: String) -> Void
+  eq_i32(r.x, x, label)
+  eq_i32(r.y, y, label)
+  eq_i32(r.w, w, label)
+  eq_i32(r.h, h, label)
+end
+
+@[nogc]
+def nogc_smoke_check() -> I32
+  nodes = StaticArray[LayoutNode, 16].zero()
+  stack = StaticArray[I32, 8].zero()
+  eng = layout_engine_from_buffers(&nodes[0], 16, &stack[0], 8)
+  _ = eng.begin_row(box_fill().pad_all(10.0.to_f32).with_gap(10.0.to_f32))
+  a = eng.leaf(box_style().w_fixed(80.0.to_f32).h_grow(1.0.to_f32))
+  b = eng.leaf(box_style().w_grow(1.0.to_f32).h_grow(1.0.to_f32))
+  eng.end_box()
+  eng.solve(300, 100)
+  ra = eng.rect_of(a)
+  rb = eng.rect_of(b)
+  eng.destroy()
+  ra.w + rb.w
+end
+
+def test_tiny_handle_and_nogc_smoke() -> Void
+  t.assert(sizeof[LayoutEngine]() <= 128, "LayoutEngine handle must stay under 128 bytes")
+  eq_i32(nogc_smoke_check(), 270, "@[nogc] static-buffer layout smoke check")
+
+  eng = layout_engine_default()
+  eq_i32(eng.node_capacity(), layout_default_capacity(), "default capacity")
+  eq_i32(eng.max_depth(), layout_default_max_depth(), "default max depth")
+  eng.destroy()
+  eng.destroy()
+  eq_i32(eng.node_capacity(), 0, "double destroy is safe and zeroes capacity")
+end
+
+def test_fixed_and_fit_bubbling() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  root = eng.begin_col(box_fit().pad_edges(10.0.to_f32, 12.0.to_f32, 8.0.to_f32, 6.0.to_f32).with_gap(4.0.to_f32))
+    r1 = eng.begin_row(box_fit().pad_xy(5.0.to_f32, 3.0.to_f32).with_gap(6.0.to_f32))
+      a = eng.leaf_fixed(40.0.to_f32, 20.0.to_f32)
+      b = eng.leaf_fixed(60.0.to_f32, 30.0.to_f32)
+    eng.end_box()
+    r2 = eng.leaf(box_style().with_w(size_fit_content(90.0.to_f32)).with_h(size_fit_content(25.0.to_f32)).pad_all(5.0.to_f32))
+  eng.end_box()
+
+  eng.solve(800, 600)
+
+  # r1 content: w = 40 + 6 + 60 = 106, + pad_xy(5) => 116; h = max(20, 30) = 30, + pad_xy(3) => 36
+  assert_rect(eng.rect_of(r1), 10, 8, 116, 36, "r1 fit size")
+  assert_rect(eng.rect_of(a), 15, 11, 40, 20, "leaf a")
+  assert_rect(eng.rect_of(b), 61, 11, 60, 30, "leaf b")
+
+  # r2 fit_content(90, 25) + pad_all(5) => 100 x 35
+  assert_rect(eng.rect_of(r2), 10, 48, 100, 35, "r2 fit_content")
+
+  # root content: w = max(116, 100) = 116, + 10 + 12 = 138; h = 36 + 4 + 35 = 75, + 8 + 6 = 89
+  assert_rect(eng.rect_of(root), 0, 0, 138, 89, "root fit bubble")
+end
+
+def test_min_max_clamps_and_min_precedence() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  _ = eng.begin_row(box_fill().with_gap(0.0.to_f32))
+    # Fixed clamped up by min
+    a = eng.leaf(box_fixed(20.0.to_f32, 10.0.to_f32).min_w(50.0.to_f32).min_h(30.0.to_f32))
+    # Fixed clamped down by max
+    b = eng.leaf(box_fixed(200.0.to_f32, 100.0.to_f32).max_w(80.0.to_f32).max_h(40.0.to_f32))
+    # Conflict min > max => min wins
+    c = eng.leaf(box_fixed(70.0.to_f32, 70.0.to_f32).min_w(90.0.to_f32).max_w(40.0.to_f32))
+    # Explicit max = 0 clamps to 0
+    d = eng.leaf(box_fixed(50.0.to_f32, 50.0.to_f32).max_w(0.0.to_f32))
+  eng.end_box()
+
+  eng.solve(500, 200)
+
+  assert_rect(eng.rect_of(a), 0, 0, 50, 30, "min clamp")
+  assert_rect(eng.rect_of(b), 50, 0, 80, 40, "max clamp")
+  assert_rect(eng.rect_of(c), 130, 0, 90, 70, "min wins over max")
+  assert_rect(eng.rect_of(d), 220, 0, 0, 50, "explicit max 0")
+end
+
+def test_grow_rounding_zero_drift() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # Case 1: 3 equal Grow(1) in 100px
+  _ = eng.begin_row(box_fill())
+    h0 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    h1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    h2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(100, 40)
+
+  r0 = eng.rect_of(h0)
+  r1 = eng.rect_of(h1)
+  r2 = eng.rect_of(h2)
+  eq_i32(r0.w + r1.w + r2.w, 100, "3 equal grow sum == 100")
+  eq_i32(r0.x, 0, "c0 x == 0")
+  eq_i32(r1.x, r0.x + r0.w, "c1 flush with c0")
+  eq_i32(r2.x, r1.x + r1.w, "c2 flush with c1")
+  eq_i32(r2.x + r2.w, 100, "c2 right edge == 100")
+  eq_i32(r0.w, 34, "deterministic remainder on c0")
+  eq_i32(r1.w, 33, "c1 width")
+  eq_i32(r2.w, 33, "c2 width")
+
+  # Case 2: 7 equal Grow(1) in 100px (0 gap)
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    s0 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    s1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    s2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    s3 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    s4 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    s5 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    s6 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(100, 20)
+
+  sum7 = eng.rect_of(s0).w + eng.rect_of(s1).w + eng.rect_of(s2).w + eng.rect_of(s3).w + eng.rect_of(s4).w + eng.rect_of(s5).w + eng.rect_of(s6).w
+  eq_i32(sum7, 100, "7 equal grow in 100px sum == 100")
+  eq_i32(eng.rect_of(s6).x + eng.rect_of(s6).w, 100, "7 equal grow flush end == 100")
+
+  # Case 3: 7 equal Grow(1) in 100px with gap=4 (total gaps = 24, child sum = 76)
+  eng.reset()
+  _ = eng.begin_row(box_fill().with_gap(4.0.to_f32))
+    g0 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g3 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g4 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g5 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g6 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(100, 20)
+
+  sum7g = eng.rect_of(g0).w + eng.rect_of(g1).w + eng.rect_of(g2).w + eng.rect_of(g3).w + eng.rect_of(g4).w + eng.rect_of(g5).w + eng.rect_of(g6).w
+  eq_i32(sum7g + 24, 100, "7 grow + 6*4 gaps == 100")
+  eq_i32(eng.rect_of(g6).x + eng.rect_of(g6).w, 100, "7 grow with gap flush right == 100")
+  eq_i32(eng.rect_of(g1).x - (eng.rect_of(g0).x + eng.rect_of(g0).w), 4, "exact 4px gap 0-1")
+  eq_i32(eng.rect_of(g6).x - (eng.rect_of(g5).x + eng.rect_of(g5).w), 4, "exact 4px gap 5-6")
+
+  # Case 4: Weighted 1:2 in 100px -> 33 + 67 == 100 (largest fractional part gets remainder)
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    w1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    w2 = eng.leaf(box_grow(2.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(100, 20)
+  eq_i32(eng.rect_of(w1).w, 33, "1:2 weight w1 == 33")
+  eq_i32(eng.rect_of(w2).w, 67, "1:2 weight w2 == 67")
+  eq_i32(eng.rect_of(w2).x + eng.rect_of(w2).w, 100, "1:2 flush end == 100")
+end
+
+def test_grow_min_max_clamp_redistribution() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # Challenger case: 3 Grow(1) siblings in 300px: A max_w=50, B min_w=180, C unbounded -> 50, 180, 70
+  _ = eng.begin_row(box_fill())
+    a = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).max_w(50.0.to_f32))
+    b = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(180.0.to_f32))
+    c = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(300, 50)
+
+  assert_rect(eng.rect_of(a), 0, 0, 50, 50, "A max-clamped at 50")
+  assert_rect(eng.rect_of(b), 50, 0, 180, 50, "B min-clamped at 180")
+  assert_rect(eng.rect_of(c), 230, 0, 70, 50, "C receives redistributed 70")
+
+  # Simultaneous min & max where freeing A's surplus lifts B above its min:
+  # 300px: A max_w=50, B min_w=120, C unbounded -> A=50, B=125, C=125
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    a2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).max_w(50.0.to_f32))
+    b2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(120.0.to_f32))
+    c2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(300, 50)
+
+  assert_rect(eng.rect_of(a2), 0, 0, 50, 50, "A2 max-clamped at 50")
+  assert_rect(eng.rect_of(b2), 50, 0, 125, 50, "B2 lifted above min to 125")
+  assert_rect(eng.rect_of(c2), 175, 0, 125, 50, "C2 equal share 125")
+
+  # Weighted redistribution after max clamp: 400px, A:w=1 max=60, B:w=1, C:w=2 -> 60, 113, 227
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    a3 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).max_w(60.0.to_f32))
+    b3 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    c3 = eng.leaf(box_grow(2.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(400, 50)
+
+  assert_rect(eng.rect_of(a3), 0, 0, 60, 50, "A3 max 60")
+  assert_rect(eng.rect_of(b3), 60, 0, 113, 50, "B3 1/3 of 340")
+  assert_rect(eng.rect_of(c3), 173, 0, 227, 50, "C3 2/3 of 340")
+
+  # Single Grow child with max_w=50 in 300px must NOT expand past max_w
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    only = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).max_w(50.0.to_f32))
+  eng.end_box()
+  eng.solve(300, 50)
+  assert_rect(eng.rect_of(only), 0, 0, 50, 50, "single max-clamped grow stays 50")
+
+  # Overconstrained mins: 100px, two Grow(1) children each min_w=80 -> both stay 80
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    o1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(80.0.to_f32))
+    o2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(80.0.to_f32))
+  eng.end_box()
+  eng.solve(100, 40)
+  assert_rect(eng.rect_of(o1), 0, 0, 80, 40, "overconstrained min o1")
+  assert_rect(eng.rect_of(o2), 80, 0, 80, 40, "overconstrained min o2")
+end
+
+def test_percent_spacer_and_nested_row_col() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # Classic app shell: header (fixed 48), body row (grow 1) with sidebar (25%) + content col (grow 1), footer (fixed 32)
+  _ = eng.begin_col(box_fill().pad_all(10.0.to_f32).with_gap(10.0.to_f32))
+    hdr = eng.leaf(box_style().w_grow(1.0.to_f32).h_fixed(48.0.to_f32))
+    body = eng.begin_row(box_fill().with_gap(10.0.to_f32))
+      side = eng.leaf(box_style().w_percent(0.25.to_f32).h_grow(1.0.to_f32))
+      main_col = eng.begin_col(box_fill())
+        top_bar = eng.begin_row(box_style().w_grow(1.0.to_f32).h_fixed(30.0.to_f32))
+          btn_l = eng.leaf_fixed(60.0.to_f32, 30.0.to_f32)
+          sp = eng.spacer(1.0.to_f32)
+          btn_r = eng.leaf_fixed(80.0.to_f32, 30.0.to_f32)
+        eng.end_box()
+        _ = eng.spacer_fixed(12.0.to_f32)
+        canvas_box = eng.leaf(box_fill())
+      eng.end_box()
+    eng.end_box()
+    ftr = eng.leaf(box_style().w_grow(1.0.to_f32).h_fixed(32.0.to_f32))
+  eng.end_box()
+
+  # Root 820 x 620 -> inner 800 x 600
+  # Vertical: header 48 + gap 10 + body (600 - 48 - 32 - 20 = 500) + gap 10 + footer 32
+  eng.solve(820, 620)
+
+  assert_rect(eng.rect_of(hdr), 10, 10, 800, 48, "header")
+  assert_rect(eng.rect_of(body), 10, 68, 800, 500, "body")
+  assert_rect(eng.rect_of(ftr), 10, 578, 800, 32, "footer")
+
+  # Body inner 800 x 500: side = 25% of 800 = 200, gap = 10, main_col = 590
+  assert_rect(eng.rect_of(side), 10, 68, 200, 500, "sidebar 25%")
+  assert_rect(eng.rect_of(main_col), 220, 68, 590, 500, "main col")
+
+  # top_bar width 590: btn_l(60) + spacer(450) + btn_r(80)
+  assert_rect(eng.rect_of(top_bar), 220, 68, 590, 30, "top bar")
+  assert_rect(eng.rect_of(btn_l), 220, 68, 60, 30, "btn left")
+  assert_rect(eng.rect_of(sp), 280, 68, 450, 0, "spacer height 0 in row")
+  assert_rect(eng.rect_of(btn_r), 730, 68, 80, 30, "btn right")
+
+  # canvas_box: y = 68 + 30 + 12 = 110, h = 500 - 30 - 12 = 458
+  assert_rect(eng.rect_of(canvas_box), 220, 110, 590, 458, "canvas box")
+end
+
+def test_alignment_modes_and_overlay() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # MainAlign.center + CrossAlign.center
+  _ = eng.begin_row(box_fill().center().with_gap(10.0.to_f32))
+    a = eng.leaf_fixed(40.0.to_f32, 20.0.to_f32)
+    b = eng.leaf_fixed(60.0.to_f32, 40.0.to_f32)
+  eng.end_box()
+  eng.solve(210, 100)
+  # total main = 40 + 10 + 60 = 110, free = 100 -> start at x=50
+  assert_rect(eng.rect_of(a), 50, 40, 40, 20, "center a")
+  assert_rect(eng.rect_of(b), 100, 30, 60, 40, "center b")
+
+  # MainAlign.end_align + CrossAlign.end_align
+  eng.reset()
+  _ = eng.begin_row(box_fill().align(MainAlign.end_align, CrossAlign.end_align).with_gap(10.0.to_f32))
+    e1 = eng.leaf_fixed(30.0.to_f32, 20.0.to_f32)
+    e2 = eng.leaf_fixed(50.0.to_f32, 30.0.to_f32)
+  eng.end_box()
+  eng.solve(200, 100)
+  # total = 90, start at 110
+  assert_rect(eng.rect_of(e1), 110, 80, 30, 20, "end e1")
+  assert_rect(eng.rect_of(e2), 150, 70, 50, 30, "end e2")
+
+  # MainAlign.space_between with non-divisible free space (4 items of w=10 in 101px -> 61px across 3 gaps = 21, 20, 20)
+  eng.reset()
+  _ = eng.begin_row(box_fill().main(MainAlign.space_between))
+    sb0 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    sb1 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    sb2 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    sb3 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+  eng.end_box()
+  eng.solve(101, 20)
+  eq_i32(eng.rect_of(sb0).x, 0, "space_between first flush start")
+  eq_i32(eng.rect_of(sb1).x, 31, "space_between gap0 == 21")
+  eq_i32(eng.rect_of(sb2).x, 61, "space_between gap1 == 20")
+  eq_i32(eng.rect_of(sb3).x, 91, "space_between gap2 == 20")
+  eq_i32(eng.rect_of(sb3).x + eng.rect_of(sb3).w, 101, "space_between last flush end")
+
+  # CrossAlign.stretch stretches Fit child while preserving Fixed child
+  eng.reset()
+  _ = eng.begin_row(box_fill().cross(CrossAlign.stretch))
+    st_fit = eng.leaf(box_style().w_fixed(50.0.to_f32).h_fit())
+    st_fix = eng.leaf_fixed(50.0.to_f32, 24.0.to_f32)
+  eng.end_box()
+  eng.solve(200, 80)
+  assert_rect(eng.rect_of(st_fit), 0, 0, 50, 80, "stretch stretches fit child")
+  assert_rect(eng.rect_of(st_fix), 50, 0, 50, 24, "stretch preserves fixed child")
+
+  # Overlay container: background + centered modal + end-aligned badge
+  eng.reset()
+  _ = eng.begin_overlay(box_fill().pad_all(10.0.to_f32).center())
+    bg = eng.leaf(box_fill())
+    modal = eng.leaf_fixed(120.0.to_f32, 60.0.to_f32)
+  eng.end_box()
+  eng.solve_in_rect(layout_rect_new(20, 30, 320, 220))
+  # inner: x=30, y=40, w=300, h=200
+  assert_rect(eng.rect_of(bg), 30, 40, 300, 200, "overlay fill child")
+  assert_rect(eng.rect_of(modal), 120, 110, 120, 60, "overlay centered child")
+end
+
+def test_ids_hit_test_and_clip_bounds() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  id_root = layout_id("root")
+  id_card = layout_id("card")
+  id_badge = layout_id("badge")
+  t.assert(id_root != 0, "non-empty id nonzero")
+  t.assert(id_card != id_badge, "distinct names hash distinctly")
+  eq_u64(layout_id(""), 0, "empty id returns 0")
+  t.assert(layout_id_child(id_card, 0) != layout_id_child(id_card, 1), "child ids distinct")
+
+  h_root = eng.begin_overlay(box_fill().with_id(id_root))
+    h_card = eng.leaf_id(id_card, box_fixed(200.0.to_f32, 100.0.to_f32))
+    h_badge = eng.leaf_id(id_badge, box_fixed(40.0.to_f32, 30.0.to_f32))
+  eng.end_box()
+  eng.solve(400, 300)
+
+  assert_rect(eng.rect_by_id(id_card), 0, 0, 200, 100, "rect_by_id card")
+  assert_rect(eng.rect_by_id(id_badge), 0, 0, 40, 30, "rect_by_id badge")
+  t.assert(eng.try_rect_by_id(layout_id("missing")) == nil, "missing id returns nil")
+  assert_rect(eng.rect_by_id(layout_id("missing")), 0, 0, 0, 0, "missing id zero rect")
+
+  # Hit-test prefers topmost/deepest node
+  eq_i32(eng.hit_test(10, 10).index, h_badge.index, "hit badge on top")
+  eq_i32(eng.hit_test(100, 50).index, h_card.index, "hit card outside badge")
+  eq_i32(eng.hit_test(350, 250).index, h_root.index, "hit root outside card")
+  t.assert(!eng.hit_test(500, 500).is_valid(), "miss outside root")
+
+  # Clip bounds mask hits outside clip rect
+  clip = layout_rect_new(50, 0, 100, 100)
+  t.assert(!eng.hit_test_clipped(10, 10, clip).is_valid(), "clipped out point misses")
+  eq_i32(eng.hit_test_clipped(80, 50, clip).index, h_card.index, "inside clip hits card")
+end
+
+def test_degenerate_inputs_and_overflow_safety() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  nan_val = 0.0.to_f32 / 0.0.to_f32
+
+  # Degenerate 0x0 and negative root, negative/NaN weights and dimensions, unmatched end_box
+  eng.end_box()
+  t.assert(eng.had_unmatched_end(), "unmatched end_box recorded safely")
+
+  _ = eng.begin_row(box_fill().pad_all(-10.0.to_f32).with_gap(-5.0.to_f32))
+    d1 = eng.leaf(box_fixed(-40.0.to_f32, nan_val))
+    d2 = eng.leaf(box_style().w_grow(-3.0.to_f32).h_grow(nan_val))
+    d3 = eng.leaf(box_style().w_percent(5.0.to_f32).h_percent(-2.0.to_f32))
+    d4 = eng.leaf(box_grow(nan_val, 1.0.to_f32).min_w(15.0.to_f32))
+  eng.end_box()
+  eng.end_box()
+
+  eng.solve(0, 0)
+  t.assert(eng.rect_of(d1).w >= 0 and eng.rect_of(d1).h >= 0, "0x0 root nonneg d1")
+  t.assert(eng.rect_of(d2).w >= 0 and eng.rect_of(d2).h >= 0, "0x0 root nonneg d2")
+  t.assert(eng.rect_of(d3).w == 0 and eng.rect_of(d3).h == 0, "0x0 percent clamped")
+  eq_i32(eng.rect_of(d4).w, 15, "nan weight still respects min_w")
+
+  eng.solve(-200, -100)
+  t.assert(eng.rect_of(d1).w == 0 and eng.rect_of(d1).h == 0, "negative root clamped to 0")
+
+  # Capacity overflow safety with tiny 4-node buffer
+  small = layout_engine_new(4, 4)
+  defer small.destroy()
+
+  r_ok = small.begin_col(box_fill())
+    c_ok = small.leaf_fixed(50.0.to_f32, 20.0.to_f32)
+    b_ok = small.begin_row(box_fit())
+      l_ok = small.leaf_fixed(30.0.to_f32, 10.0.to_f32)
+      # Capacity (4) is now full; further containers/leaves must fail gracefully without corrupting stack
+      drop_box = small.begin_col(box_fit())
+        drop_leaf = small.leaf_fixed(99.0.to_f32, 99.0.to_f32)
+      small.end_box()
+    small.end_box()
+  small.end_box()
+
+  t.assert(r_ok.is_valid() and c_ok.is_valid() and b_ok.is_valid() and l_ok.is_valid(), "first 4 handles valid")
+  t.assert(!drop_box.is_valid() and !drop_leaf.is_valid(), "overflow returns invalid handles")
+  t.assert(small.did_overflow(), "overflow flag set")
+  eq_i32(small.node_count(), 4, "node count capped at capacity")
+  eq_i32(small.depth(), 0, "dropped container end_box kept ancestor stack balanced")
+
+  small.solve(200, 100)
+  assert_rect(small.rect_of(l_ok), 0, 20, 30, 10, "valid nodes still solve cleanly after overflow")
+  assert_rect(small.rect_of(drop_leaf), 0, 0, 0, 0, "invalid handle rect_of returns zero rect")
+  t.assert(small.try_rect_of(drop_leaf) == nil, "invalid handle try_rect_of returns nil")
+
+  # Stack depth overflow safety (depth cap = 2, nested 4 deep)
+  shallow = layout_engine_new(16, 2)
+  defer shallow.destroy()
+
+  s_r = shallow.begin_col(box_fill())
+    s_c = shallow.begin_row(box_fit())
+      s_over = shallow.begin_col(box_fit())
+        s_deep = shallow.begin_row(box_fit())
+          s_drop_leaf = shallow.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+        shallow.end_box()
+      shallow.end_box()
+      # Back at valid depth 2 -> subsequent sibling succeeds!
+      s_after = shallow.leaf_fixed(42.0.to_f32, 18.0.to_f32)
+    shallow.end_box()
+  shallow.end_box()
+
+  t.assert(s_r.is_valid() and s_c.is_valid(), "depth 1..2 valid")
+  t.assert(!s_over.is_valid() and !s_deep.is_valid() and !s_drop_leaf.is_valid(), "depth > 2 dropped")
+  t.assert(s_after.is_valid(), "sibling after unwound dropped subtree succeeds")
+  t.assert(shallow.did_overflow(), "stack overflow recorded")
+  shallow.solve(200, 100)
+  assert_rect(shallow.rect_of(s_after), 0, 0, 42, 18, "sibling after stack overflow solved cleanly")
+
+  # Zero-capacity engine safety
+  zero_eng = layout_engine_new(0, 0)
+  defer zero_eng.destroy()
+  t.assert(!zero_eng.leaf_fixed(10.0.to_f32, 10.0.to_f32).is_valid(), "zero-cap engine rejects leaf")
+  zero_eng.solve(100, 100)
+end
+
+def test_hidpi_scaling_and_fractional_fit() -> Void
+  nan_val = 0.0.to_f32 / 0.0.to_f32
+  t.assert(layout_clamp_scale(nan_val) == 1.0.to_f32, "NaN scale -> 1.0")
+  t.assert(layout_clamp_scale(0.1.to_f32) == 0.5.to_f32, "min scale 0.5")
+  t.assert(layout_clamp_scale(8.0.to_f32) == 4.0.to_f32, "max scale 4.0")
+  eq_i32(layout_scale_i32(15, 1.5.to_f32), 23, "scale 15 @ 1.5x -> 23")
+  eq_i32(layout_scale_i32(-15, 1.5.to_f32), -23, "scale -15 @ 1.5x -> -23")
+
+  sr = layout_scale_rect(layout_rect_new(10, 20, 30, 40), 2.0.to_f32)
+  assert_rect(sr, 20, 40, 60, 80, "layout_scale_rect 2x")
+
+  # 2x physical HiDPI solve_logical
+  eng = layout_engine_default()
+  defer eng.destroy()
+  eng.set_scale(2.0.to_f32)
+  t.assert(eng.scale() == 2.0.to_f32, "engine scale getter")
+  eq_i32(eng.scaled_i32(12), 24, "engine scaled_i32")
+
+  _ = eng.begin_row(box_fill().pad_all(10.0.to_f32).with_gap(8.0.to_f32))
+    left = eng.leaf(box_style().w_fixed(100.0.to_f32).h_grow(1.0.to_f32))
+    right = eng.leaf(box_fill())
+  eng.end_box()
+  eng.solve_logical(400, 200)
+  # Physical viewport 800 x 400, pad 20, gap 16, left 200, right 800 - 40 - 200 - 16 = 544
+  assert_rect(eng.rect_of(left), 20, 20, 200, 360, "2x hidpi left")
+  assert_rect(eng.rect_of(right), 236, 20, 544, 360, "2x hidpi right")
+
+  # Fractional 1.5x HiDPI Fit container consistency (zero 1px overflow between Pass 1 and Pass 2)
+  eng.reset()
+  eng.set_scale(1.5.to_f32)
+  fit_col = eng.begin_col(box_fit().pad_all(3.0.to_f32).with_gap(3.0.to_f32))
+    i0 = eng.leaf_fixed(15.0.to_f32, 15.0.to_f32)
+    i1 = eng.leaf_fixed(15.0.to_f32, 15.0.to_f32)
+  eng.end_box()
+  eng.solve(400, 400)
+  # pad = round(4.5) = 5, gap = round(4.5) = 5, item = round(22.5) = 23
+  # total h = 5 + 23 + 5 + 23 + 5 = 61; total w = 5 + 23 + 5 = 33
+  assert_rect(eng.rect_of(fit_col), 0, 0, 33, 61, "1.5x fractional fit container")
+  assert_rect(eng.rect_of(i0), 5, 5, 23, 23, "1.5x fractional item 0")
+  assert_rect(eng.rect_of(i1), 5, 33, 23, 23, "1.5x fractional item 1")
+  eq_i32(eng.rect_of(i1).y + eng.rect_of(i1).h + 5, eng.rect_of(fit_col).h, "1.5x zero 1px fit drift")
+end
+
+def test_inf_i32_overflow_grow_zero_and_large_remainder() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  pinf = 1.0.to_f32 / 0.0.to_f32
+  ninf = -1.0.to_f32 / 0.0.to_f32
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+
+  # 1. +Inf / -Inf / huge finite inputs never corrupt via fptosi INT32_MIN
+  _ = eng.begin_row(box_fill().pad_all(pinf).with_gap(pinf))
+    a = eng.leaf(box_fixed(pinf, ninf).max_w(pinf).min_h(ninf))
+    b = eng.leaf(box_grow(pinf, 1.0.to_f32))
+    c = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(300, 100)
+  ra = eng.rect_of(a)
+  rb = eng.rect_of(b)
+  rc = eng.rect_of(c)
+  t.assert(ra.x >= 0 and ra.y >= 0 and ra.w >= 0 and ra.h >= 0, "+Inf fixed/pad non-negative")
+  t.assert(rb.w >= 0 and rc.w >= 0, "+Inf grow weight non-negative")
+
+  # 2. Signed I32 overflow protection in huge gap, layout_rect_contains, layout_rect_intersect
+  eng.reset()
+  _ = eng.begin_row(box_fill().with_gap(1000000000.0.to_f32))
+    g0 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    _ = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    _ = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    _ = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(400, 50)
+  eq_i32(eng.rect_of(g0).w, 0, "huge gap cannot wrap I32 negative")
+
+  huge_r = layout_rect_new(2000000000, 0, 1000000000, 100)
+  t.assert(layout_rect_contains(huge_r, 2000000050, 50), "rect_contains I64-safe")
+  inter = layout_rect_intersect(huge_r, layout_rect_new(2000000010, 10, 50, 40))
+  assert_rect(inter, 2000000010, 10, 50, 40, "rect_intersect I64-safe")
+
+  # 3. Grow(0) / Grow(NaN) consistency across main, cross, and standalone root
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    zg = eng.leaf(box_grow(0.0.to_f32, 0.0.to_f32))
+    ng = eng.leaf(box_grow(nan_v, nan_v))
+    mg = eng.leaf(box_grow(0.0.to_f32, 0.0.to_f32).min_w(12.0.to_f32).min_h(8.0.to_f32))
+  eng.end_box()
+  eng.solve(200, 100)
+  assert_rect(eng.rect_of(zg), 0, 0, 0, 0, "Grow(0, 0) resolves 0x0")
+  assert_rect(eng.rect_of(ng), 0, 0, 0, 0, "Grow(NaN, NaN) resolves 0x0")
+  assert_rect(eng.rect_of(mg), 0, 0, 12, 8, "Grow(0, 0) respects min bounds")
+
+  # 4. Large child count & large viewport F64 remainder accuracy (101 children in 100000px)
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    first_h = layout_invalid_handle()
+    last_h = layout_invalid_handle()
+    k: I32 = 0
+    while k < 101
+      h = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+      if k == 0
+        first_h = h
+      end
+      last_h = h
+      k += 1
+    end
+  eng.end_box()
+  eng.solve(100000, 50)
+  eq_i32(eng.rect_of(first_h).x, 0, "101-child start flush")
+  eq_i32(eng.rect_of(last_h).x + eng.rect_of(last_h).w, 100000, "101-child 100000px exact flush end")
+end

@@ -1,0 +1,1789 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H @[nogc] 2-pass Flex/Clay-style layout engine for hlgui.
+#
+# Design invariants:
+# - LayoutEngine is a tiny handle (< 128 bytes) backed either by explicitly
+#   owned heap buffers (layout_engine_new / destroy) or caller-provided
+#   buffers (layout_engine_from_buffers) for zero-heap-allocation usage.
+# - 100% @[nogc] and --no-gc compatible (zero GC allocations, zero classes,
+#   zero array literals, zero string interpolation).
+# - Pass 1 (bottom-up): non-recursive reverse pre-order intrinsic Fit sizing.
+#   Note on Percent inside Fit parents: because a Percent child cannot resolve
+#   a cyclic dependency on its Fit parent during Pass 1, its Pass 1 intrinsic
+#   contribution is its own content + padding (clamped to min/max); in Pass 2
+#   it resolves its percentage against the parent's resolved inner box.
+# - Pass 2 (top-down): non-recursive forward pre-order Grow distribution with
+#   exact Flexbox-style min/max clamp water-filling in F64 precision,
+#   deterministic largest-remainder integer pixel distribution (0px rounding
+#   drift), Percent sizing, and main/cross alignment.
+#   Note on Overlay containers: main_align aligns children horizontally (X),
+#   cross_align aligns children vertically (Y), and CrossAlign.stretch expands
+#   Fit children on both axes to fill the overlay's inner bounds (Fixed and
+#   Percent children keep their explicit sizes).
+
+extern "C" def layout_c_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def layout_c_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const layout_cap_default: I32 = 512
+const layout_depth_default: I32 = 64
+const layout_unbounded_sentinel: F32 = -1.0
+const layout_max_dim: F32 = 16777216.0
+const layout_max_dim_f64: F64 = 16777216.0
+const layout_eps_f64: F64 = 0.00001
+const layout_i32_max_i64: I64 = 2147483647
+const layout_i32_min_i64: I64 = -2147483647 - 1
+
+@[nogc]
+def layout_default_capacity() -> I32
+  layout_cap_default
+end
+
+@[nogc]
+def layout_default_max_depth() -> I32
+  layout_depth_default
+end
+
+@[nogc]
+def layout_unbounded() -> F32
+  layout_unbounded_sentinel
+end
+
+@[nogc]
+priv def is_finite_f32(v: F32) -> Bool
+  v == v and (v - v) == 0.0.to_f32
+end
+
+@[nogc]
+priv def is_finite_f64(v: F64) -> Bool
+  v == v and (v - v) == 0.0
+end
+
+@[nogc]
+priv def clamp_i64_to_i32(v: I64) -> I32
+  if v > layout_i32_max_i64
+    return 2147483647
+  end
+  if v < layout_i32_min_i64
+    return -2147483647 - 1
+  end
+  v.to_i32
+end
+
+struct LayoutRect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+end
+
+@[nogc]
+def layout_rect_new(x: I32, y: I32, w: I32, h: I32) -> LayoutRect
+  LayoutRect.new(x, y, w, h)
+end
+
+@[nogc]
+def layout_rect_zero() -> LayoutRect
+  LayoutRect.new(0, 0, 0, 0)
+end
+
+@[nogc]
+def layout_rect_contains(r: LayoutRect, px: I32, py: I32) -> Bool
+  if r.w <= 0 or r.h <= 0
+    return false
+  end
+  px64 = px.to_i64
+  py64 = py.to_i64
+  x0 = r.x.to_i64
+  y0 = r.y.to_i64
+  x1 = x0 + r.w.to_i64
+  y1 = y0 + r.h.to_i64
+  px64 >= x0 and py64 >= y0 and px64 < x1 and py64 < y1
+end
+
+@[nogc]
+def layout_rect_intersect(a: LayoutRect, b: LayoutRect) -> LayoutRect
+  x0 = a.x.to_i64
+  if b.x.to_i64 > x0
+    x0 = b.x.to_i64
+  end
+  y0 = a.y.to_i64
+  if b.y.to_i64 > y0
+    y0 = b.y.to_i64
+  end
+  x1 = a.x.to_i64 + a.w.to_i64
+  bx1 = b.x.to_i64 + b.w.to_i64
+  if bx1 < x1
+    x1 = bx1
+  end
+  y1 = a.y.to_i64 + a.h.to_i64
+  by1 = b.y.to_i64 + b.h.to_i64
+  if by1 < y1
+    y1 = by1
+  end
+  rw64 = x1 - x0
+  if rw64 < 0
+    rw64 = 0
+  end
+  rh64 = y1 - y0
+  if rh64 < 0
+    rh64 = 0
+  end
+  LayoutRect.new(clamp_i64_to_i32(x0), clamp_i64_to_i32(y0), clamp_i64_to_i32(rw64), clamp_i64_to_i32(rh64))
+end
+
+@[nogc]
+def layout_rect_eq(a: LayoutRect, b: LayoutRect) -> Bool
+  a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
+end
+
+struct LayoutHandle
+  index: I32
+
+  @[nogc]
+  def is_valid() -> Bool
+    @index >= 0
+  end
+end
+
+@[nogc]
+def layout_invalid_handle() -> LayoutHandle
+  LayoutHandle.new(-1)
+end
+
+@[repr(U8)]
+enum SizeMode
+  fixed = 0
+  fit = 1
+  grow = 2
+  percent = 3
+end
+
+@[repr(U8)]
+enum FlowDir
+  row = 0
+  column = 1
+  overlay = 2
+end
+
+@[repr(U8)]
+enum MainAlign
+  start = 0
+  center = 1
+  end_align = 2
+  space_between = 3
+end
+
+@[repr(U8)]
+enum CrossAlign
+  start = 0
+  center = 1
+  end_align = 2
+  stretch = 3
+end
+
+@[nogc]
+priv def sanitize_nonneg(v: F32) -> F32
+  if !is_finite_f32(v) or v < 0.0.to_f32
+    return 0.0.to_f32
+  end
+  if v > layout_max_dim
+    return layout_max_dim
+  end
+  v
+end
+
+@[nogc]
+priv def sanitize_max(v: F32) -> F32
+  if !is_finite_f32(v) or v < 0.0.to_f32
+    return layout_unbounded_sentinel
+  end
+  if v > layout_max_dim
+    return layout_max_dim
+  end
+  v
+end
+
+@[nogc]
+priv def sanitize_percent(v: F32) -> F32
+  if v != v or v < 0.0.to_f32
+    return 0.0.to_f32
+  end
+  if v > 1.0.to_f32
+    return 1.0.to_f32
+  end
+  v
+end
+
+@[nogc]
+priv def clamp_dim_f64(v: F64, min_v: F64, max_v: F64) -> F64
+  res = v
+  if !is_finite_f64(res) or res < 0.0
+    res = 0.0
+  end
+  if res > layout_max_dim_f64
+    res = layout_max_dim_f64
+  end
+  if is_finite_f64(max_v) and max_v >= 0.0 and res > max_v
+    res = max_v
+  end
+  if is_finite_f64(min_v) and min_v > 0.0 and res < min_v
+    res = min_v
+  end
+  res
+end
+
+@[nogc]
+priv def clamp_i32_dim(v: I32, min_px: I32, max_px: I32) -> I32
+  res = v
+  if res < 0
+    res = 0
+  end
+  if max_px >= 0 and res > max_px
+    res = max_px
+  end
+  if min_px > 0 and res < min_px
+    res = min_px
+  end
+  res
+end
+
+@[nogc]
+priv def round_f64_i32(v: F64) -> I32
+  if !is_finite_f64(v)
+    if v != v
+      return 0
+    end
+    if v > 0.0
+      return 2147483647
+    end
+    return -2147483647 - 1
+  end
+  if v >= 2147483647.0
+    return 2147483647
+  end
+  if v <= -2147483648.0
+    return -2147483647 - 1
+  end
+  if v >= 0.0
+    return clamp_i64_to_i32((v + 0.5).to_i64)
+  end
+  clamp_i64_to_i32(0 - (((0.0 - v) + 0.5).to_i64))
+end
+
+@[nogc]
+priv def round_f32_i32(v: F32) -> I32
+  round_f64_i32(v.to_f64)
+end
+
+@[nogc]
+priv def floor_nonneg_i32(v: F64) -> I32
+  if !is_finite_f64(v) or v <= 0.0
+    return 0
+  end
+  if v >= 2147483647.0
+    return 2147483647
+  end
+  v.to_i32
+end
+
+@[nogc]
+priv def abs_f64(v: F64) -> F64
+  if v < 0.0
+    return 0.0 - v
+  end
+  v
+end
+
+@[nogc]
+priv def pick_i32(cond: Bool, a: I32, b: I32) -> I32
+  if cond
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def pick_i64(cond: Bool, a: I64, b: I64) -> I64
+  if cond
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def pick_f32(cond: Bool, a: F32, b: F32) -> F32
+  if cond
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def pick_f64(cond: Bool, a: F64, b: F64) -> F64
+  if cond
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def pick_mode(cond: Bool, a: SizeMode, b: SizeMode) -> SizeMode
+  if cond
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def max_to_px(m_max: F64) -> I32
+  if is_finite_f64(m_max) and m_max >= 0.0
+    return round_f64_i32(m_max)
+  end
+  -1
+end
+
+# HiDPI scale helpers matching hlgui/ui conventions (scale clamped to [0.5, 4.0]).
+
+@[nogc]
+def layout_clamp_scale(scale: F32) -> F32
+  if scale != scale
+    return 1.0.to_f32
+  end
+  if scale < 0.5.to_f32
+    return 0.5.to_f32
+  end
+  if scale > 4.0.to_f32
+    return 4.0.to_f32
+  end
+  scale
+end
+
+@[nogc]
+def layout_scale_i32(px: I32, scale: F32) -> I32
+  s = layout_clamp_scale(scale)
+  if s == 1.0.to_f32
+    return px
+  end
+  round_f64_i32(px.to_f64 * s.to_f64)
+end
+
+@[nogc]
+def layout_scale_f32(px: F32, scale: F32) -> F32
+  if !is_finite_f32(px)
+    return 0.0.to_f32
+  end
+  s = layout_clamp_scale(scale)
+  if s == 1.0.to_f32
+    return px
+  end
+  res = px * s
+  if !is_finite_f32(res)
+    if res > 0.0.to_f32
+      return layout_max_dim
+    end
+    return 0.0.to_f32 - layout_max_dim
+  end
+  res
+end
+
+@[nogc]
+def layout_scale_rect(r: LayoutRect, scale: F32) -> LayoutRect
+  s = layout_clamp_scale(scale)
+  if s == 1.0.to_f32
+    return r
+  end
+  sf = s.to_f64
+  x0 = round_f64_i32(r.x.to_f64 * sf)
+  y0 = round_f64_i32(r.y.to_f64 * sf)
+  x1 = round_f64_i32((r.x.to_i64 + r.w.to_i64).to_f64 * sf)
+  y1 = round_f64_i32((r.y.to_i64 + r.h.to_i64).to_f64 * sf)
+  rw64 = x1.to_i64 - x0.to_i64
+  rh64 = y1.to_i64 - y0.to_i64
+  if rw64 < 0
+    rw64 = 0
+  end
+  if rh64 < 0
+    rh64 = 0
+  end
+  LayoutRect.new(x0, y0, clamp_i64_to_i32(rw64), clamp_i64_to_i32(rh64))
+end
+
+# Deterministic 64-bit FNV-1a ID hashing for immediate-mode node lookup.
+# Non-empty strings never hash to 0 (0 is reserved for "no ID").
+
+@[nogc]
+def layout_id(name: String) -> U64
+  if name.len == 0
+    return 0
+  end
+  h: U64 = 14695981039346656037
+  i: Usize = 0
+  while i < name.len
+    h = h ^ name[i].to_u64
+    h = h * 1099511628211
+    i += 1
+  end
+  if h == 0
+    return 1
+  end
+  h
+end
+
+@[nogc]
+def layout_id_child(parent_id: U64, index: I32) -> U64
+  h: U64 = parent_id
+  if h == 0
+    h = 14695981039346656037
+  end
+  v = index.to_u64
+  h = (h ^ (v & 0xFF)) * 1099511628211
+  h = (h ^ ((v >> 8) & 0xFF)) * 1099511628211
+  h = (h ^ ((v >> 16) & 0xFF)) * 1099511628211
+  h = (h ^ ((v >> 24) & 0xFF)) * 1099511628211
+  if h == 0
+    return 1
+  end
+  h
+end
+
+struct SizeSpec
+  mode: SizeMode
+  value: F32
+  min_val: F32
+  max_val: F32
+
+  @[nogc]
+  def with_min(min_px: F32) -> SizeSpec
+    SizeSpec.new(@mode, @value, sanitize_nonneg(min_px), @max_val)
+  end
+
+  @[nogc]
+  def with_max(max_px: F32) -> SizeSpec
+    SizeSpec.new(@mode, @value, @min_val, sanitize_max(max_px))
+  end
+
+  @[nogc]
+  def with_bounds(min_px: F32, max_px: F32) -> SizeSpec
+    SizeSpec.new(@mode, @value, sanitize_nonneg(min_px), sanitize_max(max_px))
+  end
+end
+
+@[nogc]
+def size_fixed(px: F32) -> SizeSpec
+  SizeSpec.new(SizeMode.fixed, sanitize_nonneg(px), 0.0.to_f32, layout_unbounded_sentinel)
+end
+
+@[nogc]
+def size_fixed_i32(px: I32) -> SizeSpec
+  size_fixed(px.to_f32)
+end
+
+@[nogc]
+def size_fit() -> SizeSpec
+  SizeSpec.new(SizeMode.fit, 0.0.to_f32, 0.0.to_f32, layout_unbounded_sentinel)
+end
+
+@[nogc]
+def size_fit_content(px: F32) -> SizeSpec
+  SizeSpec.new(SizeMode.fit, sanitize_nonneg(px), 0.0.to_f32, layout_unbounded_sentinel)
+end
+
+@[nogc]
+def size_grow(weight: F32) -> SizeSpec
+  SizeSpec.new(SizeMode.grow, sanitize_nonneg(weight), 0.0.to_f32, layout_unbounded_sentinel)
+end
+
+@[nogc]
+def size_percent(frac: F32) -> SizeSpec
+  SizeSpec.new(SizeMode.percent, sanitize_percent(frac), 0.0.to_f32, layout_unbounded_sentinel)
+end
+
+struct Pad
+  l: F32
+  r: F32
+  t: F32
+  b: F32
+end
+
+@[nogc]
+def pad_zero() -> Pad
+  Pad.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+end
+
+@[nogc]
+def pad_all(v: F32) -> Pad
+  s = sanitize_nonneg(v)
+  Pad.new(s, s, s, s)
+end
+
+@[nogc]
+def pad_xy(hx: F32, vy: F32) -> Pad
+  x = sanitize_nonneg(hx)
+  y = sanitize_nonneg(vy)
+  Pad.new(x, x, y, y)
+end
+
+@[nogc]
+def pad_edges(l: F32, r: F32, t: F32, b: F32) -> Pad
+  Pad.new(sanitize_nonneg(l), sanitize_nonneg(r), sanitize_nonneg(t), sanitize_nonneg(b))
+end
+
+struct BoxStyle
+  id: U64
+  width: SizeSpec
+  height: SizeSpec
+  pad: Pad
+  gap: F32
+  main_align: MainAlign
+  cross_align: CrossAlign
+
+  @[nogc]
+  def with_id(node_id: U64) -> BoxStyle
+    BoxStyle.new(node_id, @width, @height, @pad, @gap, @main_align, @cross_align)
+  end
+
+  @[nogc]
+  def with_w(spec: SizeSpec) -> BoxStyle
+    BoxStyle.new(@id, spec, @height, @pad, @gap, @main_align, @cross_align)
+  end
+
+  @[nogc]
+  def with_h(spec: SizeSpec) -> BoxStyle
+    BoxStyle.new(@id, @width, spec, @pad, @gap, @main_align, @cross_align)
+  end
+
+  @[nogc]
+  def w_fixed(px: F32) -> BoxStyle
+    self.with_w(size_fixed(px))
+  end
+
+  @[nogc]
+  def h_fixed(px: F32) -> BoxStyle
+    self.with_h(size_fixed(px))
+  end
+
+  @[nogc]
+  def w_fit() -> BoxStyle
+    self.with_w(size_fit())
+  end
+
+  @[nogc]
+  def h_fit() -> BoxStyle
+    self.with_h(size_fit())
+  end
+
+  @[nogc]
+  def w_grow(weight: F32) -> BoxStyle
+    self.with_w(size_grow(weight))
+  end
+
+  @[nogc]
+  def h_grow(weight: F32) -> BoxStyle
+    self.with_h(size_grow(weight))
+  end
+
+  @[nogc]
+  def w_percent(frac: F32) -> BoxStyle
+    self.with_w(size_percent(frac))
+  end
+
+  @[nogc]
+  def h_percent(frac: F32) -> BoxStyle
+    self.with_h(size_percent(frac))
+  end
+
+  @[nogc]
+  def min_w(px: F32) -> BoxStyle
+    self.with_w(@width.with_min(px))
+  end
+
+  @[nogc]
+  def max_w(px: F32) -> BoxStyle
+    self.with_w(@width.with_max(px))
+  end
+
+  @[nogc]
+  def min_h(px: F32) -> BoxStyle
+    self.with_h(@height.with_min(px))
+  end
+
+  @[nogc]
+  def max_h(px: F32) -> BoxStyle
+    self.with_h(@height.with_max(px))
+  end
+
+  @[nogc]
+  def with_pad(p: Pad) -> BoxStyle
+    BoxStyle.new(@id, @width, @height, p, @gap, @main_align, @cross_align)
+  end
+
+  @[nogc]
+  def pad_all(v: F32) -> BoxStyle
+    self.with_pad(pad_all(v))
+  end
+
+  @[nogc]
+  def pad_xy(hx: F32, vy: F32) -> BoxStyle
+    self.with_pad(pad_xy(hx, vy))
+  end
+
+  @[nogc]
+  def pad_l(v: F32) -> BoxStyle
+    self.with_pad(Pad.new(sanitize_nonneg(v), @pad.r, @pad.t, @pad.b))
+  end
+
+  @[nogc]
+  def pad_r(v: F32) -> BoxStyle
+    self.with_pad(Pad.new(@pad.l, sanitize_nonneg(v), @pad.t, @pad.b))
+  end
+
+  @[nogc]
+  def pad_t(v: F32) -> BoxStyle
+    self.with_pad(Pad.new(@pad.l, @pad.r, sanitize_nonneg(v), @pad.b))
+  end
+
+  @[nogc]
+  def pad_b(v: F32) -> BoxStyle
+    self.with_pad(Pad.new(@pad.l, @pad.r, @pad.t, sanitize_nonneg(v)))
+  end
+
+  @[nogc]
+  def pad_edges(l: F32, r: F32, t: F32, b: F32) -> BoxStyle
+    self.with_pad(pad_edges(l, r, t, b))
+  end
+
+  @[nogc]
+  def with_gap(g: F32) -> BoxStyle
+    BoxStyle.new(@id, @width, @height, @pad, sanitize_nonneg(g), @main_align, @cross_align)
+  end
+
+  @[nogc]
+  def main(a: MainAlign) -> BoxStyle
+    BoxStyle.new(@id, @width, @height, @pad, @gap, a, @cross_align)
+  end
+
+  @[nogc]
+  def cross(a: CrossAlign) -> BoxStyle
+    BoxStyle.new(@id, @width, @height, @pad, @gap, @main_align, a)
+  end
+
+  @[nogc]
+  def align(m: MainAlign, c: CrossAlign) -> BoxStyle
+    BoxStyle.new(@id, @width, @height, @pad, @gap, m, c)
+  end
+
+  @[nogc]
+  def center() -> BoxStyle
+    BoxStyle.new(@id, @width, @height, @pad, @gap, MainAlign.center, CrossAlign.center)
+  end
+end
+
+@[nogc]
+def box_style() -> BoxStyle
+  BoxStyle.new(0, size_fit(), size_fit(), pad_zero(), 0.0.to_f32, MainAlign.start, CrossAlign.start)
+end
+
+@[nogc]
+def box_fit() -> BoxStyle
+  box_style()
+end
+
+@[nogc]
+def box_fixed(w: F32, h: F32) -> BoxStyle
+  box_style().w_fixed(w).h_fixed(h)
+end
+
+@[nogc]
+def box_grow(w_weight: F32, h_weight: F32) -> BoxStyle
+  box_style().w_grow(w_weight).h_grow(h_weight)
+end
+
+@[nogc]
+def box_fill() -> BoxStyle
+  box_grow(1.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def box_percent(wf: F32, hf: F32) -> BoxStyle
+  box_style().w_percent(wf).h_percent(hf)
+end
+
+struct LayoutNode
+  parent: I32
+  first_child: I32
+  last_child: I32
+  next_sibling: I32
+  child_count: I32
+  id: U64
+  w_val: F32
+  h_val: F32
+  min_w: F32
+  max_w: F32
+  min_h: F32
+  max_h: F32
+  pad_l: F32
+  pad_r: F32
+  pad_t: F32
+  pad_b: F32
+  gap: F32
+  fit_w: F64
+  fit_h: F64
+  calc_w: F64
+  calc_h: F64
+  rect: LayoutRect
+  dir: FlowDir
+  main_align: MainAlign
+  cross_align: CrossAlign
+  w_mode: SizeMode
+  h_mode: SizeMode
+  is_container: Bool
+  frozen: Bool
+  grow_clamped: Bool
+end
+
+@[nogc]
+def layout_node_zero() -> LayoutNode
+  LayoutNode.new(
+    -1, -1, -1, -1, 0,
+    0,
+    0.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, layout_unbounded_sentinel,
+    0.0.to_f32, layout_unbounded_sentinel,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32,
+    0.0, 0.0,
+    0.0, 0.0,
+    layout_rect_zero(),
+    FlowDir.row, MainAlign.start, CrossAlign.start,
+    SizeMode.fit, SizeMode.fit,
+    false, false, false
+  )
+end
+
+@[nogc]
+priv def scale_min_f64(v: F32, s: F64) -> F64
+  res = sanitize_nonneg(v).to_f64 * s
+  if !is_finite_f64(res) or res > layout_max_dim_f64
+    return layout_max_dim_f64
+  end
+  res
+end
+
+@[nogc]
+priv def scale_max_f64(v: F32, s: F64) -> F64
+  if !is_finite_f32(v) or v < 0.0.to_f32
+    return -1.0
+  end
+  res = v.to_f64 * s
+  if !is_finite_f64(res) or res > layout_max_dim_f64
+    return layout_max_dim_f64
+  end
+  res
+end
+
+@[nogc]
+priv def resolve_standalone_axis(mode: SizeMode, val: F32, fit_v: F64, min_v: F64, max_v: F64, avail: F64, s: F64) -> F64
+  if mode == SizeMode.fixed
+    return clamp_dim_f64(sanitize_nonneg(val).to_f64 * s, min_v, max_v)
+  elsif mode == SizeMode.percent
+    return clamp_dim_f64(avail * sanitize_percent(val).to_f64, min_v, max_v)
+  elsif mode == SizeMode.grow
+    if sanitize_nonneg(val) <= 0.0.to_f32
+      return clamp_dim_f64(0.0, min_v, max_v)
+    end
+    return clamp_dim_f64(avail, min_v, max_v)
+  end
+  clamp_dim_f64(fit_v, min_v, max_v)
+end
+
+@[nogc]
+priv def resolve_cross_axis(mode: SizeMode, val: F32, fit_v: F64, min_v: F64, max_v: F64, avail: F64, stretch: Bool, s: F64) -> F64
+  if mode == SizeMode.fixed
+    return clamp_dim_f64(sanitize_nonneg(val).to_f64 * s, min_v, max_v)
+  elsif mode == SizeMode.percent
+    return clamp_dim_f64(avail * sanitize_percent(val).to_f64, min_v, max_v)
+  elsif mode == SizeMode.grow
+    if sanitize_nonneg(val) <= 0.0.to_f32
+      return clamp_dim_f64(0.0, min_v, max_v)
+    end
+    return clamp_dim_f64(avail, min_v, max_v)
+  end
+  if stretch
+    return clamp_dim_f64(avail, min_v, max_v)
+  end
+  clamp_dim_f64(fit_v, min_v, max_v)
+end
+
+# Tiny layout engine handle (< 128 bytes).
+# Owns heap buffers when created via layout_engine_new / layout_engine_default
+# (release with destroy()), or borrows caller buffers via layout_engine_from_buffers.
+
+struct LayoutEngine
+  nodes: Ptr[LayoutNode]?
+  stack: Ptr[I32]?
+  capacity: I32
+  count: I32
+  stack_cap: I32
+  stack_len: I32
+  first_root: I32
+  last_root: I32
+  dropped_depth: I32
+  unmatched_ends: I32
+  dpi_scale: F32
+  overflowed: Bool
+  stack_overflowed: Bool
+  owns_memory: Bool
+
+  @[nogc]
+  mut def destroy() -> Void
+    if @owns_memory
+      if @nodes != nil
+        layout_c_free(bitcast[Ptr[U8]?](@nodes))
+      end
+      if @stack != nil
+        layout_c_free(bitcast[Ptr[U8]?](@stack))
+      end
+    end
+    @nodes = nil
+    @stack = nil
+    @capacity = 0
+    @count = 0
+    @stack_cap = 0
+    @stack_len = 0
+    @first_root = -1
+    @last_root = -1
+    @dropped_depth = 0
+    @unmatched_ends = 0
+    @overflowed = false
+    @stack_overflowed = false
+    @owns_memory = false
+  end
+
+  @[nogc]
+  mut def reset() -> Void
+    @count = 0
+    @stack_len = 0
+    @first_root = -1
+    @last_root = -1
+    @dropped_depth = 0
+    @unmatched_ends = 0
+    @overflowed = false
+    @stack_overflowed = false
+  end
+
+  @[nogc]
+  mut def set_scale(scale: F32) -> Void
+    @dpi_scale = layout_clamp_scale(scale)
+  end
+
+  @[nogc]
+  def scale() -> F32
+    @dpi_scale
+  end
+
+  @[nogc]
+  def scaled_i32(px: I32) -> I32
+    layout_scale_i32(px, @dpi_scale)
+  end
+
+  @[nogc]
+  def node_count() -> I32
+    @count
+  end
+
+  @[nogc]
+  def node_capacity() -> I32
+    @capacity
+  end
+
+  @[nogc]
+  def depth() -> I32
+    @stack_len
+  end
+
+  @[nogc]
+  def max_depth() -> I32
+    @stack_cap
+  end
+
+  @[nogc]
+  def did_overflow() -> Bool
+    @overflowed or @stack_overflowed
+  end
+
+  @[nogc]
+  def had_unmatched_end() -> Bool
+    @unmatched_ends > 0
+  end
+
+  @[nogc]
+  priv mut def alloc_node(dir: FlowDir, style: BoxStyle, is_container: Bool) -> I32
+    if @dropped_depth > 0
+      @overflowed = true
+      return -1
+    end
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or @count >= @capacity or @capacity <= 0
+      @overflowed = true
+      return -1
+    end
+    idx = @count
+    @count += 1
+
+    parent_idx: I32 = -1
+    stack_ptr = @stack
+    if @stack_len > 0 and stack_ptr != nil
+      parent_idx = stack_ptr[(@stack_len - 1).to_usize]
+    end
+
+    w_v = pick_f32(style.width.mode == SizeMode.percent, sanitize_percent(style.width.value), sanitize_nonneg(style.width.value))
+    h_v = pick_f32(style.height.mode == SizeMode.percent, sanitize_percent(style.height.value), sanitize_nonneg(style.height.value))
+
+    nodes_ptr[idx.to_usize] = LayoutNode.new(
+      parent_idx, -1, -1, -1, 0,
+      style.id,
+      w_v, h_v,
+      sanitize_nonneg(style.width.min_val), sanitize_max(style.width.max_val),
+      sanitize_nonneg(style.height.min_val), sanitize_max(style.height.max_val),
+      sanitize_nonneg(style.pad.l), sanitize_nonneg(style.pad.r),
+      sanitize_nonneg(style.pad.t), sanitize_nonneg(style.pad.b),
+      sanitize_nonneg(style.gap),
+      0.0, 0.0,
+      0.0, 0.0,
+      layout_rect_zero(),
+      dir, style.main_align, style.cross_align,
+      style.width.mode, style.height.mode,
+      is_container, false, false
+    )
+
+    if parent_idx >= 0
+      p = &nodes_ptr[parent_idx.to_usize]
+      if p.first_child < 0
+        p.first_child = idx
+      else
+        nodes_ptr[p.last_child.to_usize].next_sibling = idx
+      end
+      p.last_child = idx
+      p.child_count += 1
+    else
+      if @first_root < 0
+        @first_root = idx
+      else
+        nodes_ptr[@last_root.to_usize].next_sibling = idx
+      end
+      @last_root = idx
+    end
+
+    idx
+  end
+
+  @[nogc]
+  mut def begin_box(dir: FlowDir, style: BoxStyle) -> LayoutHandle
+    if @dropped_depth > 0
+      @dropped_depth += 1
+      @overflowed = true
+      return layout_invalid_handle()
+    end
+    stack_ptr = @stack
+    if stack_ptr == nil or @stack_len >= @stack_cap or @stack_cap <= 0
+      @stack_overflowed = true
+      @dropped_depth += 1
+      return layout_invalid_handle()
+    end
+    idx = self.alloc_node(dir, style, true)
+    if idx < 0
+      @dropped_depth += 1
+      return layout_invalid_handle()
+    end
+    stack_ptr[@stack_len.to_usize] = idx
+    @stack_len += 1
+    LayoutHandle.new(idx)
+  end
+
+  @[nogc]
+  mut def begin_row(style: BoxStyle) -> LayoutHandle
+    self.begin_box(FlowDir.row, style)
+  end
+
+  @[nogc]
+  mut def begin_col(style: BoxStyle) -> LayoutHandle
+    self.begin_box(FlowDir.column, style)
+  end
+
+  @[nogc]
+  mut def begin_overlay(style: BoxStyle) -> LayoutHandle
+    self.begin_box(FlowDir.overlay, style)
+  end
+
+  @[nogc]
+  mut def end_box() -> Void
+    if @dropped_depth > 0
+      @dropped_depth -= 1
+      return
+    end
+    if @stack_len > 0
+      @stack_len -= 1
+    else
+      @unmatched_ends += 1
+    end
+  end
+
+  @[nogc]
+  mut def leaf(style: BoxStyle) -> LayoutHandle
+    idx = self.alloc_node(FlowDir.row, style, false)
+    if idx < 0
+      return layout_invalid_handle()
+    end
+    LayoutHandle.new(idx)
+  end
+
+  @[nogc]
+  mut def leaf_fixed(w: F32, h: F32) -> LayoutHandle
+    self.leaf(box_fixed(w, h))
+  end
+
+  @[nogc]
+  mut def leaf_id(node_id: U64, style: BoxStyle) -> LayoutHandle
+    self.leaf(style.with_id(node_id))
+  end
+
+  @[nogc]
+  mut def spacer(weight: F32) -> LayoutHandle
+    w = sanitize_nonneg(weight)
+    st = box_grow(w, w)
+    nodes_ptr = @nodes
+    stack_ptr = @stack
+    if @dropped_depth == 0 and @stack_len > 0 and nodes_ptr != nil and stack_ptr != nil
+      parent_idx = stack_ptr[(@stack_len - 1).to_usize]
+      pdir = nodes_ptr[parent_idx.to_usize].dir
+      if pdir == FlowDir.row
+        st = box_style().w_grow(w).h_fixed(0.0.to_f32)
+      elsif pdir == FlowDir.column
+        st = box_style().w_fixed(0.0.to_f32).h_grow(w)
+      end
+    end
+    self.leaf(st)
+  end
+
+  @[nogc]
+  mut def spacer_fixed(px: F32) -> LayoutHandle
+    sz = sanitize_nonneg(px)
+    st = box_fixed(sz, sz)
+    nodes_ptr = @nodes
+    stack_ptr = @stack
+    if @dropped_depth == 0 and @stack_len > 0 and nodes_ptr != nil and stack_ptr != nil
+      parent_idx = stack_ptr[(@stack_len - 1).to_usize]
+      pdir = nodes_ptr[parent_idx.to_usize].dir
+      if pdir == FlowDir.row
+        st = box_fixed(sz, 0.0.to_f32)
+      elsif pdir == FlowDir.column
+        st = box_fixed(0.0.to_f32, sz)
+      end
+    end
+    self.leaf(st)
+  end
+
+  # Pass 1: bottom-up intrinsic Fit sizing (reverse pre-order, non-recursive).
+  @[nogc]
+  priv mut def pass1_fit(nodes_ptr: Ptr[LayoutNode], s: F64) -> Void
+    i = @count - 1
+    while i >= 0
+      n = &nodes_ptr[i.to_usize]
+      pl = round_f64_i32(sanitize_nonneg(n.pad_l).to_f64 * s).to_f64
+      pr = round_f64_i32(sanitize_nonneg(n.pad_r).to_f64 * s).to_f64
+      pt = round_f64_i32(sanitize_nonneg(n.pad_t).to_f64 * s).to_f64
+      pb = round_f64_i32(sanitize_nonneg(n.pad_b).to_f64 * s).to_f64
+      g = round_f64_i32(sanitize_nonneg(n.gap).to_f64 * s).to_f64
+      min_w = round_f64_i32(scale_min_f64(n.min_w, s)).to_f64
+      max_w_raw = scale_max_f64(n.max_w, s)
+      max_w = pick_f64(max_w_raw >= 0.0, round_f64_i32(max_w_raw).to_f64, -1.0)
+      min_h = round_f64_i32(scale_min_f64(n.min_h, s)).to_f64
+      max_h_raw = scale_max_f64(n.max_h, s)
+      max_h = pick_f64(max_h_raw >= 0.0, round_f64_i32(max_h_raw).to_f64, -1.0)
+
+      content_w: F64 = 0.0
+      content_h: F64 = 0.0
+      c = n.first_child
+      while c >= 0
+        cn = &nodes_ptr[c.to_usize]
+        if n.dir == FlowDir.row
+          content_w = content_w + cn.fit_w
+          if cn.fit_h > content_h
+            content_h = cn.fit_h
+          end
+        elsif n.dir == FlowDir.column
+          if cn.fit_w > content_w
+            content_w = cn.fit_w
+          end
+          content_h = content_h + cn.fit_h
+        else
+          if cn.fit_w > content_w
+            content_w = cn.fit_w
+          end
+          if cn.fit_h > content_h
+            content_h = cn.fit_h
+          end
+        end
+        c = cn.next_sibling
+      end
+
+      if n.child_count > 1
+        total_gap = g * (n.child_count - 1).to_f64
+        if n.dir == FlowDir.row
+          content_w = content_w + total_gap
+        elsif n.dir == FlowDir.column
+          content_h = content_h + total_gap
+        end
+      end
+
+      raw_w: F64 = 0.0
+      if n.w_mode == SizeMode.fixed
+        raw_w = round_f64_i32(sanitize_nonneg(n.w_val).to_f64 * s).to_f64
+      elsif n.w_mode == SizeMode.fit
+        hint_w = round_f64_i32(sanitize_nonneg(n.w_val).to_f64 * s).to_f64
+        base_w = content_w
+        if hint_w > base_w
+          base_w = hint_w
+        end
+        raw_w = base_w + pl + pr
+      else
+        raw_w = content_w + pl + pr
+      end
+
+      raw_h: F64 = 0.0
+      if n.h_mode == SizeMode.fixed
+        raw_h = round_f64_i32(sanitize_nonneg(n.h_val).to_f64 * s).to_f64
+      elsif n.h_mode == SizeMode.fit
+        hint_h = round_f64_i32(sanitize_nonneg(n.h_val).to_f64 * s).to_f64
+        base_h = content_h
+        if hint_h > base_h
+          base_h = hint_h
+        end
+        raw_h = base_h + pt + pb
+      else
+        raw_h = content_h + pt + pb
+      end
+
+      n.fit_w = clamp_dim_f64(raw_w, min_w, max_w)
+      n.fit_h = clamp_dim_f64(raw_h, min_h, max_h)
+      i -= 1
+    end
+  end
+
+  # Pass 2 helper: lay out children of a Row or Column container with F64
+  # water-filling and deterministic largest-remainder pixel distribution.
+  @[nogc]
+  priv mut def layout_linear_children(nodes_ptr: Ptr[LayoutNode], parent_idx: I32, s: F64) -> Void
+    p = &nodes_ptr[parent_idx.to_usize]
+    is_row = p.dir == FlowDir.row
+
+    pl_px = round_f64_i32(sanitize_nonneg(p.pad_l).to_f64 * s)
+    pr_px = round_f64_i32(sanitize_nonneg(p.pad_r).to_f64 * s)
+    pt_px = round_f64_i32(sanitize_nonneg(p.pad_t).to_f64 * s)
+    pb_px = round_f64_i32(sanitize_nonneg(p.pad_b).to_f64 * s)
+    gap_px = round_f64_i32(sanitize_nonneg(p.gap).to_f64 * s)
+
+    inner_x_i64 = p.rect.x.to_i64 + pl_px.to_i64
+    inner_y_i64 = p.rect.y.to_i64 + pt_px.to_i64
+    inner_w_i64 = p.rect.w.to_i64 - pl_px.to_i64 - pr_px.to_i64
+    if inner_w_i64 < 0
+      inner_w_i64 = 0
+    end
+    inner_h_i64 = p.rect.h.to_i64 - pt_px.to_i64 - pb_px.to_i64
+    if inner_h_i64 < 0
+      inner_h_i64 = 0
+    end
+
+    inner_w_px = clamp_i64_to_i32(inner_w_i64)
+    inner_h_px = clamp_i64_to_i32(inner_h_i64)
+    inner_main_px = pick_i32(is_row, inner_w_px, inner_h_px)
+    inner_cross_px = pick_i32(is_row, inner_h_px, inner_w_px)
+    avail_main = inner_main_px.to_f64
+    avail_cross = inner_cross_px.to_f64
+
+    total_gap_i64: I64 = 0
+    if p.child_count > 1
+      total_gap_i64 = gap_px.to_i64 * (p.child_count - 1).to_i64
+    end
+    total_gap = total_gap_i64.to_f64
+
+    # Step A: resolve non-Grow main sizes and prepare Grow children.
+    used_main: F64 = 0.0
+    unfrozen_count: I32 = 0
+    c = p.first_child
+    while c >= 0
+      cn = &nodes_ptr[c.to_usize]
+      m_mode = pick_mode(is_row, cn.w_mode, cn.h_mode)
+      m_val = pick_f32(is_row, cn.w_val, cn.h_val)
+      m_fit = pick_f64(is_row, cn.fit_w, cn.fit_h)
+      m_min = scale_min_f64(pick_f32(is_row, cn.min_w, cn.min_h), s)
+      m_max = scale_max_f64(pick_f32(is_row, cn.max_w, cn.max_h), s)
+      cn.grow_clamped = false
+
+      if m_mode == SizeMode.grow
+        wt = sanitize_nonneg(m_val).to_f64
+        if wt <= 0.0
+          resolved = clamp_dim_f64(0.0, m_min, m_max)
+          if is_row
+            cn.calc_w = resolved
+          else
+            cn.calc_h = resolved
+          end
+          cn.frozen = true
+          cn.grow_clamped = true
+          used_main = used_main + resolved
+        else
+          cn.frozen = false
+          unfrozen_count += 1
+        end
+      else
+        resolved = resolve_standalone_axis(m_mode, m_val, m_fit, m_min, m_max, avail_main, s)
+        if is_row
+          cn.calc_w = resolved
+        else
+          cn.calc_h = resolved
+        end
+        cn.frozen = true
+        used_main = used_main + resolved
+      end
+      c = cn.next_sibling
+    end
+
+    # Step B: iterative water-filling redistribution for Grow children with min/max clamps.
+    rem = avail_main - used_main - total_gap
+    max_iters = p.child_count + 1
+    iter: I32 = 0
+    while unfrozen_count > 0 and iter < max_iters
+      iter += 1
+      total_weight: F64 = 0.0
+      c = p.first_child
+      while c >= 0
+        cn = &nodes_ptr[c.to_usize]
+        if !cn.frozen
+          wt = sanitize_nonneg(pick_f32(is_row, cn.w_val, cn.h_val)).to_f64
+          total_weight = total_weight + wt
+        end
+        c = cn.next_sibling
+      end
+
+      if total_weight <= 0.0
+        break
+      end
+
+      dist_space = rem
+      if dist_space < 0.0
+        dist_space = 0.0
+      end
+      unit = dist_space / total_weight
+
+      total_violation: F64 = 0.0
+      any_clamped = false
+      c = p.first_child
+      while c >= 0
+        cn = &nodes_ptr[c.to_usize]
+        if !cn.frozen
+          wt = sanitize_nonneg(pick_f32(is_row, cn.w_val, cn.h_val)).to_f64
+          m_min = scale_min_f64(pick_f32(is_row, cn.min_w, cn.min_h), s)
+          m_max = scale_max_f64(pick_f32(is_row, cn.max_w, cn.max_h), s)
+          desired = wt * unit
+          clamped = clamp_dim_f64(desired, m_min, m_max)
+          diff = clamped - desired
+          if abs_f64(diff) > layout_eps_f64
+            any_clamped = true
+          end
+          total_violation = total_violation + diff
+          if is_row
+            cn.calc_w = clamped
+          else
+            cn.calc_h = clamped
+          end
+        end
+        c = cn.next_sibling
+      end
+
+      if !any_clamped or abs_f64(total_violation) <= layout_eps_f64
+        c = p.first_child
+        while c >= 0
+          cn = &nodes_ptr[c.to_usize]
+          if !cn.frozen and any_clamped
+            wt = sanitize_nonneg(pick_f32(is_row, cn.w_val, cn.h_val)).to_f64
+            desired = wt * unit
+            clamped = pick_f64(is_row, cn.calc_w, cn.calc_h)
+            if abs_f64(clamped - desired) > layout_eps_f64
+              cn.grow_clamped = true
+            end
+          end
+          cn.frozen = true
+          c = cn.next_sibling
+        end
+        unfrozen_count = 0
+        break
+      end
+
+      freeze_min = total_violation > 0.0
+      froze_any = false
+      c = p.first_child
+      while c >= 0
+        cn = &nodes_ptr[c.to_usize]
+        if !cn.frozen
+          wt = sanitize_nonneg(pick_f32(is_row, cn.w_val, cn.h_val)).to_f64
+          desired = wt * unit
+          clamped = pick_f64(is_row, cn.calc_w, cn.calc_h)
+          diff = clamped - desired
+          should_freeze = (freeze_min and diff > layout_eps_f64) or (!freeze_min and diff < (0.0 - layout_eps_f64))
+          if should_freeze
+            cn.frozen = true
+            cn.grow_clamped = true
+            rem = rem - clamped
+            unfrozen_count -= 1
+            froze_any = true
+          end
+        end
+        c = cn.next_sibling
+      end
+
+      if !froze_any
+        break
+      end
+    end
+
+    # Step C: snap main sizes to integer pixels and distribute remainder pixels
+    # across unclamped Grow siblings deterministically so sum + gaps == inner_main_px.
+    sum_float_main: F64 = 0.0
+    sum_px_main_i64: I64 = 0
+    unclamped_grow_count: I32 = 0
+    c = p.first_child
+    while c >= 0
+      cn = &nodes_ptr[c.to_usize]
+      m_mode = pick_mode(is_row, cn.w_mode, cn.h_mode)
+      m_val = pick_f32(is_row, cn.w_val, cn.h_val)
+      m_min = scale_min_f64(pick_f32(is_row, cn.min_w, cn.min_h), s)
+      m_max = scale_max_f64(pick_f32(is_row, cn.max_w, cn.max_h), s)
+      min_px = round_f64_i32(m_min)
+      max_px = max_to_px(m_max)
+      f_main = pick_f64(is_row, cn.calc_w, cn.calc_h)
+      sum_float_main = sum_float_main + f_main
+
+      px: I32 = 0
+      if m_mode == SizeMode.grow and sanitize_nonneg(m_val) > 0.0.to_f32 and !cn.grow_clamped
+        px = clamp_i32_dim(floor_nonneg_i32(f_main), min_px, max_px)
+        unclamped_grow_count += 1
+      else
+        px = clamp_i32_dim(round_f64_i32(f_main), min_px, max_px)
+      end
+
+      if is_row
+        cn.rect.w = px
+      else
+        cn.rect.h = px
+      end
+      sum_px_main_i64 += px.to_i64
+      c = cn.next_sibling
+    end
+
+    # Distribute exact pixel remainder across unclamped Grow siblings (largest fractional part first).
+    if unclamped_grow_count > 0
+      target_main_i64 = inner_main_px.to_i64 - total_gap_i64
+      if target_main_i64 > 0 and abs_f64(sum_float_main - target_main_i64.to_f64) <= 0.5
+        diff_i64 = target_main_i64 - sum_px_main_i64
+        steps: I32 = 0
+        while diff_i64 > 0 and steps < p.child_count
+          steps += 1
+          best_idx: I32 = -1
+          best_frac: F64 = -2.0
+          c = p.first_child
+          while c >= 0
+            cn = &nodes_ptr[c.to_usize]
+            m_mode = pick_mode(is_row, cn.w_mode, cn.h_mode)
+            m_val = pick_f32(is_row, cn.w_val, cn.h_val)
+            if m_mode == SizeMode.grow and sanitize_nonneg(m_val) > 0.0.to_f32 and !cn.grow_clamped
+              m_max = scale_max_f64(pick_f32(is_row, cn.max_w, cn.max_h), s)
+              max_px = max_to_px(m_max)
+              cur_px = pick_i32(is_row, cn.rect.w, cn.rect.h)
+              if max_px < 0 or cur_px < max_px
+                f_main = pick_f64(is_row, cn.calc_w, cn.calc_h)
+                frac = f_main - cur_px.to_f64
+                if frac > best_frac
+                  best_frac = frac
+                  best_idx = c
+                end
+              end
+            end
+            c = cn.next_sibling
+          end
+          if best_idx < 0
+            break
+          end
+          bn = &nodes_ptr[best_idx.to_usize]
+          if is_row
+            bn.rect.w += 1
+          else
+            bn.rect.h += 1
+          end
+          sum_px_main_i64 += 1
+          diff_i64 -= 1
+        end
+
+        steps = 0
+        while diff_i64 < 0 and steps < p.child_count
+          steps += 1
+          best_idx: I32 = -1
+          best_frac: F64 = 2.0
+          c = p.first_child
+          while c >= 0
+            cn = &nodes_ptr[c.to_usize]
+            m_mode = pick_mode(is_row, cn.w_mode, cn.h_mode)
+            m_val = pick_f32(is_row, cn.w_val, cn.h_val)
+            if m_mode == SizeMode.grow and sanitize_nonneg(m_val) > 0.0.to_f32 and !cn.grow_clamped
+              m_min = scale_min_f64(pick_f32(is_row, cn.min_w, cn.min_h), s)
+              min_px = round_f64_i32(m_min)
+              cur_px = pick_i32(is_row, cn.rect.w, cn.rect.h)
+              if cur_px > min_px and cur_px > 0
+                f_main = pick_f64(is_row, cn.calc_w, cn.calc_h)
+                frac = f_main - cur_px.to_f64
+                if frac < best_frac
+                  best_frac = frac
+                  best_idx = c
+                end
+              end
+            end
+            c = cn.next_sibling
+          end
+          if best_idx < 0
+            break
+          end
+          bn = &nodes_ptr[best_idx.to_usize]
+          if is_row
+            bn.rect.w -= 1
+          else
+            bn.rect.h -= 1
+          end
+          sum_px_main_i64 -= 1
+          diff_i64 += 1
+        end
+      end
+    end
+
+    # Step D: resolve cross-axis pixel sizes.
+    stretch = p.cross_align == CrossAlign.stretch
+    c = p.first_child
+    while c >= 0
+      cn = &nodes_ptr[c.to_usize]
+      c_mode = pick_mode(is_row, cn.h_mode, cn.w_mode)
+      c_val = pick_f32(is_row, cn.h_val, cn.w_val)
+      c_fit = pick_f64(is_row, cn.fit_h, cn.fit_w)
+      c_min = scale_min_f64(pick_f32(is_row, cn.min_h, cn.min_w), s)
+      c_max = scale_max_f64(pick_f32(is_row, cn.max_h, cn.max_w), s)
+      c_min_px = round_f64_i32(c_min)
+      c_max_px = max_to_px(c_max)
+      resolved_cross = resolve_cross_axis(c_mode, c_val, c_fit, c_min, c_max, avail_cross, stretch, s)
+      cross_px = clamp_i32_dim(round_f64_i32(resolved_cross), c_min_px, c_max_px)
+      if is_row
+        cn.rect.h = cross_px
+      else
+        cn.rect.w = cross_px
+      end
+      c = cn.next_sibling
+    end
+
+    # Step E: position children along main and cross axes in exact I64-safe integer pixels.
+    free_main_i64 = inner_main_px.to_i64 - sum_px_main_i64 - total_gap_i64
+    cursor_i64 = pick_i64(is_row, inner_x_i64, inner_y_i64)
+    base_gap_i64 = gap_px.to_i64
+    rem_gap_i64: I64 = 0
+
+    if p.main_align == MainAlign.center
+      cursor_i64 = cursor_i64 + (free_main_i64 / 2)
+    elsif p.main_align == MainAlign.end_align
+      cursor_i64 = cursor_i64 + free_main_i64
+    elsif p.main_align == MainAlign.space_between
+      if p.child_count > 1
+        between_i64 = inner_main_px.to_i64 - sum_px_main_i64
+        if between_i64 > total_gap_i64
+          gaps_n = (p.child_count - 1).to_i64
+          base_gap_i64 = between_i64 / gaps_n
+          rem_gap_i64 = between_i64 - (base_gap_i64 * gaps_n)
+        end
+      end
+    end
+
+    cross_origin_i64 = pick_i64(is_row, inner_y_i64, inner_x_i64)
+    child_ord: I64 = 0
+    c = p.first_child
+    while c >= 0
+      cn = &nodes_ptr[c.to_usize]
+      child_cross_px = pick_i32(is_row, cn.rect.h, cn.rect.w)
+      pos_cross_i64 = cross_origin_i64
+      if p.cross_align == CrossAlign.center
+        pos_cross_i64 = cross_origin_i64 + ((inner_cross_px.to_i64 - child_cross_px.to_i64) / 2)
+      elsif p.cross_align == CrossAlign.end_align
+        pos_cross_i64 = cross_origin_i64 + (inner_cross_px.to_i64 - child_cross_px.to_i64)
+      end
+
+      extra_gap: I64 = 0
+      if child_ord < rem_gap_i64
+        extra_gap = 1
+      end
+
+      if is_row
+        cn.rect.x = clamp_i64_to_i32(cursor_i64)
+        cn.rect.y = clamp_i64_to_i32(pos_cross_i64)
+        cursor_i64 = cursor_i64 + cn.rect.w.to_i64 + base_gap_i64 + extra_gap
+      else
+        cn.rect.x = clamp_i64_to_i32(pos_cross_i64)
+        cn.rect.y = clamp_i64_to_i32(cursor_i64)
+        cursor_i64 = cursor_i64 + cn.rect.h.to_i64 + base_gap_i64 + extra_gap
+      end
+
+      cn.calc_w = cn.rect.w.to_f64
+      cn.calc_h = cn.rect.h.to_f64
+      child_ord += 1
+      c = cn.next_sibling
+    end
+  end
+
+  # Pass 2 helper: lay out children of an Overlay container (stacked).
+  @[nogc]
+  priv mut def layout_overlay_children(nodes_ptr: Ptr[LayoutNode], parent_idx: I32, s: F64) -> Void
+    p = &nodes_ptr[parent_idx.to_usize]
+    pl_px = round_f64_i32(sanitize_nonneg(p.pad_l).to_f64 * s)
+    pr_px = round_f64_i32(sanitize_nonneg(p.pad_r).to_f64 * s)
+    pt_px = round_f64_i32(sanitize_nonneg(p.pad_t).to_f64 * s)
+    pb_px = round_f64_i32(sanitize_nonneg(p.pad_b).to_f64 * s)
+
+    inner_x_i64 = p.rect.x.to_i64 + pl_px.to_i64
+    inner_y_i64 = p.rect.y.to_i64 + pt_px.to_i64
+    inner_w_i64 = p.rect.w.to_i64 - pl_px.to_i64 - pr_px.to_i64
+    if inner_w_i64 < 0
+      inner_w_i64 = 0
+    end
+    inner_h_i64 = p.rect.h.to_i64 - pt_px.to_i64 - pb_px.to_i64
+    if inner_h_i64 < 0
+      inner_h_i64 = 0
+    end
+    inner_w_px = clamp_i64_to_i32(inner_w_i64)
+    inner_h_px = clamp_i64_to_i32(inner_h_i64)
+    stretch = p.cross_align == CrossAlign.stretch
+
+    c = p.first_child
+    while c >= 0
+      cn = &nodes_ptr[c.to_usize]
+      min_w = scale_min_f64(cn.min_w, s)
+      max_w = scale_max_f64(cn.max_w, s)
+      min_h = scale_min_f64(cn.min_h, s)
+      max_h = scale_max_f64(cn.max_h, s)
+      min_w_px = round_f64_i32(min_w)
+      max_w_px = max_to_px(max_w)
+      min_h_px = round_f64_i32(min_h)
+      max_h_px = max_to_px(max_h)
+
+      cw_f = resolve_cross_axis(cn.w_mode, cn.w_val, cn.fit_w, min_w, max_w, inner_w_px.to_f64, stretch, s)
+      ch_f = resolve_cross_axis(cn.h_mode, cn.h_val, cn.fit_h, min_h, max_h, inner_h_px.to_f64, stretch, s)
+      cw_px = clamp_i32_dim(round_f64_i32(cw_f), min_w_px, max_w_px)
+      ch_px = clamp_i32_dim(round_f64_i32(ch_f), min_h_px, max_h_px)
+
+      cx_i64 = inner_x_i64
+      if p.main_align == MainAlign.center
+        cx_i64 = inner_x_i64 + ((inner_w_px.to_i64 - cw_px.to_i64) / 2)
+      elsif p.main_align == MainAlign.end_align
+        cx_i64 = inner_x_i64 + (inner_w_px.to_i64 - cw_px.to_i64)
+      end
+
+      cy_i64 = inner_y_i64
+      if p.cross_align == CrossAlign.center
+        cy_i64 = inner_y_i64 + ((inner_h_px.to_i64 - ch_px.to_i64) / 2)
+      elsif p.cross_align == CrossAlign.end_align
+        cy_i64 = inner_y_i64 + (inner_h_px.to_i64 - ch_px.to_i64)
+      end
+
+      cn.rect = LayoutRect.new(clamp_i64_to_i32(cx_i64), clamp_i64_to_i32(cy_i64), cw_px, ch_px)
+      cn.calc_w = cw_px.to_f64
+      cn.calc_h = ch_px.to_f64
+      c = cn.next_sibling
+    end
+  end
+
+  @[nogc]
+  mut def solve_in_rect(bounds: LayoutRect) -> Void
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or @count <= 0
+      return
+    end
+    s = layout_clamp_scale(@dpi_scale).to_f64
+    root_x = bounds.x
+    root_y = bounds.y
+    root_w = pick_i32(bounds.w > 0, bounds.w, 0)
+    root_h = pick_i32(bounds.h > 0, bounds.h, 0)
+
+    # Pass 1: bottom-up intrinsic sizing.
+    self.pass1_fit(nodes_ptr, s)
+
+    # Pass 2: top-down distribution & positioning (forward pre-order, non-recursive).
+    i: I32 = 0
+    while i < @count
+      n = &nodes_ptr[i.to_usize]
+      if n.parent < 0
+        min_w = scale_min_f64(n.min_w, s)
+        max_w = scale_max_f64(n.max_w, s)
+        min_h = scale_min_f64(n.min_h, s)
+        max_h = scale_max_f64(n.max_h, s)
+        min_w_px = round_f64_i32(min_w)
+        max_w_px = max_to_px(max_w)
+        min_h_px = round_f64_i32(min_h)
+        max_h_px = max_to_px(max_h)
+
+        rw_f = resolve_standalone_axis(n.w_mode, n.w_val, n.fit_w, min_w, max_w, root_w.to_f64, s)
+        rh_f = resolve_standalone_axis(n.h_mode, n.h_val, n.fit_h, min_h, max_h, root_h.to_f64, s)
+        rw_px = clamp_i32_dim(round_f64_i32(rw_f), min_w_px, max_w_px)
+        rh_px = clamp_i32_dim(round_f64_i32(rh_f), min_h_px, max_h_px)
+
+        n.rect = LayoutRect.new(root_x, root_y, rw_px, rh_px)
+        n.calc_w = rw_px.to_f64
+        n.calc_h = rh_px.to_f64
+      end
+      if n.child_count > 0
+        if n.dir == FlowDir.overlay
+          self.layout_overlay_children(nodes_ptr, i, s)
+        else
+          self.layout_linear_children(nodes_ptr, i, s)
+        end
+      end
+      i += 1
+    end
+  end
+
+  @[nogc]
+  mut def solve(root_w: I32, root_h: I32) -> Void
+    self.solve_in_rect(LayoutRect.new(0, 0, root_w, root_h))
+  end
+
+  @[nogc]
+  mut def solve_logical(logical_w: I32, logical_h: I32) -> Void
+    pw = self.scaled_i32(logical_w)
+    ph = self.scaled_i32(logical_h)
+    self.solve_in_rect(LayoutRect.new(0, 0, pw, ph))
+  end
+
+  @[nogc]
+  def rect_of(h: LayoutHandle) -> LayoutRect
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or h.index < 0 or h.index >= @count
+      return layout_rect_zero()
+    end
+    nodes_ptr[h.index.to_usize].rect
+  end
+
+  @[nogc]
+  def try_rect_of(h: LayoutHandle) -> LayoutRect?
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or h.index < 0 or h.index >= @count
+      return nil
+    end
+    nodes_ptr[h.index.to_usize].rect
+  end
+
+  @[nogc]
+  def find_by_id(node_id: U64) -> LayoutHandle
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or node_id == 0
+      return layout_invalid_handle()
+    end
+    i: I32 = 0
+    while i < @count
+      if nodes_ptr[i.to_usize].id == node_id
+        return LayoutHandle.new(i)
+      end
+      i += 1
+    end
+    layout_invalid_handle()
+  end
+
+  @[nogc]
+  def rect_by_id(node_id: U64) -> LayoutRect
+    h = self.find_by_id(node_id)
+    self.rect_of(h)
+  end
+
+  @[nogc]
+  def try_rect_by_id(node_id: U64) -> LayoutRect?
+    h = self.find_by_id(node_id)
+    self.try_rect_of(h)
+  end
+
+  # Hit-test: returns the deepest (topmost in draw/pre-order) node containing (px, py).
+  @[nogc]
+  def hit_test(px: I32, py: I32) -> LayoutHandle
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or @count <= 0
+      return layout_invalid_handle()
+    end
+    i = @count - 1
+    while i >= 0
+      if layout_rect_contains(nodes_ptr[i.to_usize].rect, px, py)
+        return LayoutHandle.new(i)
+      end
+      i -= 1
+    end
+    layout_invalid_handle()
+  end
+
+  # Hit-test with clip bounds: only considers nodes whose clipped rect contains (px, py).
+  @[nogc]
+  def hit_test_clipped(px: I32, py: I32, clip: LayoutRect) -> LayoutHandle
+    if !layout_rect_contains(clip, px, py)
+      return layout_invalid_handle()
+    end
+    nodes_ptr = @nodes
+    if nodes_ptr == nil or @count <= 0
+      return layout_invalid_handle()
+    end
+    i = @count - 1
+    while i >= 0
+      clipped = layout_rect_intersect(nodes_ptr[i.to_usize].rect, clip)
+      if layout_rect_contains(clipped, px, py)
+        return LayoutHandle.new(i)
+      end
+      i -= 1
+    end
+    layout_invalid_handle()
+  end
+end
+
+@[nogc]
+def layout_engine_from_buffers(nodes: Ptr[LayoutNode], node_cap: I32, stack: Ptr[I32], stack_cap: I32) -> LayoutEngine
+  nc = pick_i32(node_cap > 0, node_cap, 0)
+  sc = pick_i32(stack_cap > 0, stack_cap, 0)
+  LayoutEngine.new(nodes, stack, nc, 0, sc, 0, -1, -1, 0, 0, 1.0.to_f32, false, false, false)
+end
+
+@[nogc]
+def layout_engine_new(node_cap: I32, stack_cap: I32) -> LayoutEngine
+  nc = pick_i32(node_cap > 0, node_cap, 0)
+  sc = pick_i32(stack_cap > 0, stack_cap, 0)
+  if nc == 0 or sc == 0
+    return LayoutEngine.new(nil, nil, 0, 0, 0, 0, -1, -1, 0, 0, 1.0.to_f32, false, false, false)
+  end
+  raw_nodes = layout_c_calloc(nc.to_usize, sizeof[LayoutNode]())
+  if raw_nodes == nil
+    return LayoutEngine.new(nil, nil, 0, 0, 0, 0, -1, -1, 0, 0, 1.0.to_f32, true, false, false)
+  end
+  raw_stack = layout_c_calloc(sc.to_usize, sizeof[I32]())
+  if raw_stack == nil
+    layout_c_free(raw_nodes)
+    return LayoutEngine.new(nil, nil, 0, 0, 0, 0, -1, -1, 0, 0, 1.0.to_f32, true, true, false)
+  end
+  LayoutEngine.new(
+    bitcast[Ptr[LayoutNode]?](raw_nodes),
+    bitcast[Ptr[I32]?](raw_stack),
+    nc, 0, sc, 0,
+    -1, -1, 0, 0,
+    1.0.to_f32,
+    false, false, true
+  )
+end
+
+@[nogc]
+def layout_engine_default() -> LayoutEngine
+  layout_engine_new(layout_cap_default, layout_depth_default)
+end

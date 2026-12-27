@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Concise desktop app showcase using hlgui's high-level app runner.
+# Run interactively or render offline with `--headless /tmp/vstyle_app.ppm`.
+
+import "std/env" as env
+import "app" as app
+import "ui" as ui
+
+class CounterState
+  count: I32
+  level: F32
+  live: Bool
+
+  def initialize()
+    @count = 42
+    @level = 68.0.to_f32
+    @live = false
+  end
+end
+
+def main() -> I32
+  st = CounterState.new()
+  cfg = app.app_config_default("hlgui Quick App").with_size(640, 440).with_theme_name("h-obsidian")
+
+  on_frame = fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
+    u.header_bar("hlgui", "Zero-boilerplate desktop UI in H") do |bar|
+      bar.push_right(220)
+      bar.badge(frame.backend_name, u.theme.accent)
+    end
+    u.panel("Counter & Controls", 316) do |p|
+      p.heading("Count: #{st.count}")
+      p.hstack(36, 8) do |row|
+        if row.accent_button("+1")
+          st.count += 1
+        end
+        if row.button("-1")
+          st.count -= 1
+        end
+        if row.button("Quit")
+          frame.quit()
+        end
+      end
+      st.level = p.slider("Output level", st.level, 0.0.to_f32, 100.0.to_f32)
+      st.live = p.toggle("Continuous animation", st.live)
+      p.progress_bar("Level", st.level / 100.0.to_f32)
+      p.muted_label("#{frame.width}x#{frame.height} @ #{frame.dpi_scale_percent}% DPI | Font: #{frame.font_name}")
+    end
+    if st.live
+      frame.request_redraw()
+    end
+  end
+
+  args = env.args()
+  if args.len >= 2 and args[1] == "--headless"
+    out_path = "/tmp/vstyle_app.ppm"
+    if args.len >= 3
+      out_path = args[2]
+    end
+    res = app.app_render_headless_ppm(cfg, out_path, on_frame)
+    if !res.ok
+      puts("vstyle-app: headless render failed")
+      return 1
+    end
+    puts("VSTYLE_APP_HEADLESS_OK #{out_path} (#{res.width}x#{res.height}) backend=#{res.backend_name} pixels=#{res.non_blank_pixels}")
+    return 0
+  end
+  app.app_run(cfg, on_frame)
+end

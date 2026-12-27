@@ -14,6 +14,10 @@ demo:
 
 test:
 	$(HLC) test -I src tests/hlgui_test.hln
+	$(HLC) test -I src tests/layout_test.hln
+	$(HLC) test --no-gc -I src tests/layout_test.hln
+	$(HLC) test -I src tests/app_test.hln
+	$(HLC) test -I src tests/challenger_test.hln
 
 clean:
 	rm -rf build

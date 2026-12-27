@@ -1,7 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## 0.2.1
 
+- Added pure-H `@[nogc]` 2-pass Flex/Clay-style layout engine (`src/layout.hln`, `tests/layout_test.hln`, verified under both default GC and `--no-gc`): `LayoutEngine` (tiny `<= 128 B` handle supporting explicit `calloc`/`destroy` and caller-provided zero-heap buffers), `Fixed`/`Fit`/`Grow`/`Percent` sizing, `Row`/`Column`/`Overlay` containers, iterative `F64` min/max clamp water-filling, largest-remainder 0px rounding-drift pixel distribution, overflow/non-finite/`I32`-saturation hardening, `hit_test_clipped`, and HiDPI helpers.
+- Added high-level ergonomic app runner (`src/app.hln`, `examples/vstyle_app.hln`, `tests/app_test.hln`, `tests/challenger_test.hln`) unifying `hlwin` (Wayland double-buffered SHM re-fetch per frame, X11, Win32, Cocoa), pinned `FontEngine` with 8x8 fallback, auto-wired clipboard hooks, honest active backend reporting + Vulkan hardware probe metadata, finite positive idle wait with 1-frame immediate-mode settle redraws and pointer/focus tracking, `esc_quits = false` default, and deterministic headless pixel-readback rendering (`app_render_headless`, `app_render_headless_ppm`, `app_render_headless_sequence`). Re-exported core layout and app runner APIs from `src/lib.hln`.
 - Added 6 `@[nogc]` Material 3 Expressive H & HV theme presets at indices `11..16` (`theme_h_daylight()`, `theme_h_obsidian()`, `theme_hv_daylight()`, `theme_hv_midnight()`, `theme_h_wave()`, `theme_h_workbench()`, bringing `theme_preset_count()` to `17`) with slug/alias resolution and matching `ThemeStyle` tokens (`src/theme.hln`, `src/lib.hln`).
 - Added expressive pill widget radii when `@theme.corner_radius >= 16` (leaving all 11 legacy presets pixel-unchanged), added `Ui.header_bar_branded(mark, title, subtitle)` with automatic `"HV"` monogram detection in `Ui.header_bar`, and defaulted `examples/demo.hln` to `H Obsidian` (`src/ui.hln`, `examples/demo.hln`).
 - Shipped 7 reusable external `.toml` theme packs under `themes/` (`h-daylight.toml`, `h-obsidian.toml`, `hv-daylight.toml`, `hv-midnight.toml`, `h-wave.toml`, `h-workbench.toml`, `h-studio-hub.toml`) verified by `tests/hlgui_test.hln`.

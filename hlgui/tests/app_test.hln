@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic headless tests for hlgui's app runner (src/app.hln).
+
+import "std/fs" as fs
+import "std/test" as t
+import "hlgraphics/color" as color
+import "hlwin/events" as events
+import "theme" as th
+import "ui" as ui
+import "app" as app
+
+priv extern "C" def test_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+priv extern "C" def test_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def test_app_config_defaults_and_builders() -> Void
+  cfg = app.app_config_default("Studio")
+  t.assert_eq(cfg.title, "Studio", "default title preserved")
+  t.assert_eq(cfg.width, 800, "default width is 800")
+  t.assert_eq(cfg.height, 600, "default height is 600")
+  t.assert(cfg.backend == app.AppBackend.auto, "default backend is auto")
+  t.assert(cfg.display_backend == events.DisplayBackend.auto, "default display backend is auto")
+  t.assert(cfg.redraw_mode == app.AppRedrawMode.on_event, "default redraw mode is on_event")
+  t.assert_eq(cfg.target_fps, 60, "default target fps is 60")
+  t.assert(cfg.hidpi, "hidpi metadata enabled by default")
+  t.assert(cfg.ui_scale == 1.0.to_f32, "default ui_scale is 1.0 (logical pixels)")
+  t.assert(!cfg.fullscreen, "fullscreen disabled by default")
+  t.assert(!cfg.esc_quits, "esc_quits disabled by default")
+  t.assert_eq(cfg.font_path, "", "default font_path empty for auto-discovery")
+  t.assert_eq(cfg.font_size, 14, "default font size is 14")
+
+  empty_cfg = app.app_config_default("")
+  t.assert_eq(empty_cfg.title, "hlgui App", "empty title falls back to default")
+
+  custom = cfg.with_size(1024, 640).with_theme(th.theme_light()).with_backend(app.AppBackend.software).with_redraw_mode(app.AppRedrawMode.continuous).with_target_fps(120).with_hidpi(false).with_ui_scale(1.5.to_f32).with_font("/nonexistent.ttf", 18).with_esc_quits(true).with_max_frames(4)
+  t.assert_eq(custom.width, 1024, "builder sets width")
+  t.assert_eq(custom.height, 640, "builder sets height")
+  t.assert(!custom.theme.is_dark, "builder sets light theme")
+  t.assert(custom.backend == app.AppBackend.software, "builder sets backend")
+  t.assert(custom.redraw_mode == app.AppRedrawMode.continuous, "builder sets redraw mode")
+  t.assert_eq(custom.target_fps, 120, "builder sets fps")
+  t.assert(!custom.hidpi, "builder disables hidpi")
+  t.assert(custom.ui_scale == 1.5.to_f32, "builder sets explicit ui_scale")
+  t.assert_eq(custom.font_path, "/nonexistent.ttf", "builder sets font_path")
+  t.assert_eq(custom.font_size, 18, "builder sets font_size")
+  t.assert(custom.esc_quits, "builder sets esc_quits")
+  t.assert_eq(custom.max_frames, 4, "builder sets max_frames")
+end
+
+def test_headless_render_pixels_and_ppm_dump() -> Void
+  cfg = app.app_config_default("Pixel Check").with_size(480, 320).with_theme(th.theme_midnight()).with_backend(app.AppBackend.software)
+
+  raw_opt = test_calloc((480 * 320).to_usize, 4)
+  t.assert(raw_opt != nil, "alloc pixel buffer")
+  defer test_free(raw_opt)
+  pixels = bitcast[Ptr[U32]](raw_opt)
+
+  seen_headless = false
+  seen_w: I32 = 0
+  seen_h: I32 = 0
+  seen_headless_p = &seen_headless
+  seen_w_p = &seen_w
+  seen_h_p = &seen_h
+  ppm_path = "/tmp/hlgui_app_test_frame.ppm"
+
+  res = app.app_render_headless_into(cfg, pixels, fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    seen_headless_p.* = f.headless
+    seen_w_p.* = f.width
+    seen_h_p.* = f.height
+    u.panel("Status Panel", 200) do |p|
+      p.heading("Deterministic Render")
+      _ = p.accent_button("Primary Action")
+      p.progress_bar("Load", 0.75.to_f32)
+    end
+  end, ppm_path)
+
+  t.assert(res.ok, "headless render succeeded")
+  t.assert_eq(res.frames_rendered, 1.to_u64, "single deterministic frame rendered")
+  t.assert(seen_headless, "frame reports headless mode")
+  t.assert_eq(seen_w, 480, "frame reports width 480")
+  t.assert_eq(seen_h, 320, "frame reports height 320")
+  t.assert_eq(res.backend_name, "software (headless)", "honest headless backend name")
+  t.assert(res.non_blank_pixels > 4000, "rendered non-blank themed widget pixels")
+  t.assert(res.checksum != 0, "deterministic framebuffer checksum is non-zero")
+
+  # Verify top-left corner matches midnight theme top background color
+  expected_bg = color.color_to_argb(color.Color.new(th.theme_midnight().bg.r, th.theme_midnight().bg.g, th.theme_midnight().bg.b, 255))
+  t.assert_eq(pixels[0], expected_bg, "background cleared with configured theme")
+
+  # Verify PPM header and file size on disk
+  match fs.read_bytes(ppm_path)
+  when .ok(bytes)
+    t.assert(bytes.len > (480 * 320 * 3).to_usize, "ppm contains header plus full RGB payload")
+    t.assert_eq(bytes[0], 80.to_u8, "ppm magic P")
+    t.assert_eq(bytes[1], 54.to_u8, "ppm magic 6")
+  when .err(_)
+    t.assert(false, "ppm output file should be readable")
+  end
+  _ = fs.remove(ppm_path)
+
+  # Invalid dimensions fail safely
+  bad = app.app_render_headless(cfg.with_size(0, 200), fn(_u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+  end)
+  t.assert(!bad.ok, "zero-width config rejected safely")
+  t.assert_eq(bad.frames_rendered, 0.to_u64, "no frames rendered for invalid size")
+end
+
+def test_request_redraw_and_quit_state_transitions() -> Void
+  # 1. on_event mode without request_redraw renders exactly 1 frame even with max_frames=5
+  cfg_idle = app.app_config_default("Idle Test").with_size(240, 180).with_backend(app.AppBackend.software).with_redraw_mode(app.AppRedrawMode.on_event).with_max_frames(5)
+  idle_calls: U64 = 0
+  idle_calls_p = &idle_calls
+  res_idle = app.app_render_headless(cfg_idle, fn(u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    idle_calls_p.* += 1
+    u.label("Static frame")
+  end)
+  t.assert(res_idle.ok, "idle on_event render ok")
+  t.assert_eq(res_idle.frames_rendered, 1.to_u64, "on_event stops after 1 frame when idle")
+  t.assert_eq(idle_calls, 1.to_u64, "callback invoked once when idle")
+  t.assert(!res_idle.redraw_requested, "redraw_requested cleared")
+  t.assert(!res_idle.quit_requested, "quit_requested false")
+
+  # 2. on_event mode with request_redraw renders frames 0, 1, 2 then stops
+  redraw_calls: U64 = 0
+  redraw_calls_p = &redraw_calls
+  res_redraw = app.app_render_headless(cfg_idle, fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    redraw_calls_p.* += 1
+    u.label("Anim frame #{f.frame_index}")
+    if f.frame_index < 2
+      f.request_redraw()
+    end
+  end)
+  t.assert(res_redraw.ok, "request_redraw run ok")
+  t.assert_eq(res_redraw.frames_rendered, 3.to_u64, "rendered 3 frames while redraw requested")
+  t.assert_eq(redraw_calls, 3.to_u64, "callback invoked 3 times")
+  t.assert(!res_redraw.redraw_requested, "final frame stopped requesting redraw")
+
+  # 3. continuous mode stops immediately when quit() is called
+  cfg_cont = app.app_config_default("Quit Test").with_size(240, 180).with_backend(app.AppBackend.software).with_redraw_mode(app.AppRedrawMode.continuous).with_max_frames(10)
+  res_quit = app.app_render_headless(cfg_cont, fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    u.label("Tick #{f.frame_index}")
+    if f.frame_index == 3
+      f.quit()
+    end
+  end)
+  t.assert(res_quit.ok, "quit run ok")
+  t.assert_eq(res_quit.frames_rendered, 4.to_u64, "stopped immediately on frame 3 after quit()")
+  t.assert(res_quit.quit_requested, "quit_requested propagated in result")
+
+  # 4. Idle wait pacing uses positive finite timeout (never -1, avoids 100% CPU spin on X11/Win32/Cocoa)
+  idle_wait = app.app_compute_wait_ms(app.AppRedrawMode.on_event, false, false, 60, 0)
+  t.assert(idle_wait > 0 and idle_wait >= 50, "idle on_event waits in OS poll with positive finite timeout")
+  active_wait = app.app_compute_wait_ms(app.AppRedrawMode.continuous, false, false, 60, 2)
+  t.assert(active_wait > 0 and active_wait <= 16, "continuous 60fps paces remaining frame budget")
+  overrun_wait = app.app_compute_wait_ms(app.AppRedrawMode.continuous, true, false, 60, 25)
+  t.assert_eq(overrun_wait, 0, "overrun frame drains events non-blockingly")
+end
+
+def test_resize_and_hidpi_scale_propagation() -> Void
+  # Default ui_scale stays 1.0 on logical-pixel buffers while dpi_scale_percent tracks display DPI
+  cfg = app.app_config_default("HiDPI Resize").with_backend(app.AppBackend.software).with_hidpi(true)
+  ws = [320.to_i32, 480.to_i32, 480.to_i32]
+  hs = [200.to_i32, 300.to_i32, 300.to_i32]
+  dpis = [100.to_i32, 150.to_i32, 200.to_i32]
+
+  seen_dpis = Array[I32].new()
+  seen_ui_scales = Array[F32].new()
+  seen_resized = Array[Bool].new()
+  seen_scale_changed = Array[Bool].new()
+
+  res = app.app_render_headless_sequence(cfg, ws, hs, dpis, fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    seen_dpis.push(f.dpi_scale_percent)
+    seen_ui_scales.push(u.scale())
+    seen_resized.push(f.resized)
+    seen_scale_changed.push(f.scale_changed)
+    u.panel("HiDPI", 120) do |p|
+      p.label("DPI #{f.dpi_scale_percent}%")
+    end
+  end)
+
+  t.assert(res.ok, "resize/hidpi sequence succeeded")
+  t.assert_eq(res.frames_rendered, 3.to_u64, "rendered all 3 sequence frames")
+  t.assert_eq(res.width, 480, "final width propagated")
+  t.assert_eq(res.height, 300, "final height propagated")
+  t.assert_eq(res.dpi_scale_percent, 200, "final dpi_scale_percent is 200")
+  t.assert(res.scale == 1.0.to_f32, "default ui_scale stays 1.0 on logical-pixel buffers")
+  t.assert_eq(res.resized_frames, 1.to_u64, "detected 1 resize transition")
+  t.assert_eq(res.scale_changed_frames, 2.to_u64, "detected 2 DPI scale transitions")
+
+  t.assert(!seen_resized[0], "frame 0 not marked resized")
+  t.assert(seen_resized[1], "frame 1 marked resized")
+  t.assert(!seen_resized[2], "frame 2 not marked resized")
+  t.assert(!seen_scale_changed[0], "frame 0 not marked scale_changed")
+  t.assert(seen_scale_changed[1], "frame 1 marked scale_changed")
+  t.assert(seen_scale_changed[2], "frame 2 marked scale_changed")
+
+  t.assert_eq(seen_dpis[0], 100, "frame 0 dpi_scale_percent 100")
+  t.assert_eq(seen_dpis[1], 150, "frame 1 dpi_scale_percent 150")
+  t.assert_eq(seen_dpis[2], 200, "frame 2 dpi_scale_percent 200")
+  t.assert(seen_ui_scales[0] == 1.0.to_f32 and seen_ui_scales[2] == 1.0.to_f32, "Ui scale stays 1.0 unless ui_scale opted in")
+
+  # Explicit opt-in ui_scale propagates cleanly to Ui and AppFrame
+  cfg_scaled = cfg.with_ui_scale(1.5.to_f32)
+  opt_in_scale: F32 = 0.0.to_f32
+  opt_in_scale_p = &opt_in_scale
+  res_scaled = app.app_render_headless(cfg_scaled.with_size(320, 200), fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    opt_in_scale_p.* = u.scale()
+    t.assert(f.scale == 1.5.to_f32, "frame.scale reflects explicit ui_scale")
+    u.label("Scaled")
+  end)
+  t.assert(res_scaled.ok, "explicit ui_scale render ok")
+  t.assert(opt_in_scale == 1.5.to_f32, "explicit ui_scale propagated to Ui")
+
+  # Disabling hidpi pins dpi_scale_percent to 100
+  t.assert_eq(app.app_effective_dpi_percent(200, false), 100, "hidpi=false pins dpi_scale_percent to 100")
+  t.assert(app.app_clamp_ui_scale(0.0.to_f32) == 1.0.to_f32, "invalid ui_scale falls back to 1.0")
+  t.assert(app.app_clamp_ui_scale(10.0.to_f32) == 4.0.to_f32, "ui_scale clamped to 4.0 max")
+end
+
+def test_honest_backend_reporting_and_fallback() -> Void
+  # Software stays software; gpu falls back cleanly when GPU 2D canvas is unavailable
+  t.assert(app.app_resolve_backend(app.AppBackend.software, false) == app.AppBackend.software, "software stays software")
+  t.assert(app.app_resolve_backend(app.AppBackend.software, true) == app.AppBackend.software, "explicit software ignores gpu")
+  t.assert(app.app_resolve_backend(app.AppBackend.gpu, false) == app.AppBackend.software, "gpu falls back to software when 2D GPU canvas unavailable")
+  t.assert(app.app_resolve_backend(app.AppBackend.auto, false) == app.AppBackend.software, "auto falls back to software when 2D GPU canvas unavailable")
+  t.assert(app.app_resolve_backend(app.AppBackend.gpu, true) == app.AppBackend.gpu, "gpu selects gpu when 2D GPU backend is ready")
+
+  # Honest backend naming across all display platforms
+  t.assert_eq(app.app_format_backend_name(app.AppBackend.software, events.DisplayBackend.wayland, false), "software (wayland)", "wayland software label")
+  t.assert_eq(app.app_format_backend_name(app.AppBackend.software, events.DisplayBackend.x11, false), "software (x11)", "x11 software label")
+  t.assert_eq(app.app_format_backend_name(app.AppBackend.software, events.DisplayBackend.win32, false), "software (win32)", "win32 software label")
+  t.assert_eq(app.app_format_backend_name(app.AppBackend.software, events.DisplayBackend.cocoa, false), "software (cocoa)", "cocoa software label")
+  t.assert_eq(app.app_format_backend_name(app.AppBackend.software, events.DisplayBackend.auto, true), "software (headless)", "headless software label")
+
+  # End-to-end headless render never falsely claims GPU rendering for software Canvas
+  cfg_auto = app.app_config_default("Auto Backend").with_size(240, 160).with_backend(app.AppBackend.auto)
+  res_auto = app.app_render_headless(cfg_auto, fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    t.assert(!f.is_gpu(), "software Canvas never falsely claims is_gpu")
+    u.label("Auto backend render")
+  end)
+  t.assert(res_auto.ok, "auto backend headless render succeeds")
+  t.assert(res_auto.backend == app.AppBackend.software, "auto resolves honestly to software")
+  t.assert_eq(res_auto.backend_name, "software (headless)", "auto headless backend_name is truthful")
+  t.assert(res_auto.non_blank_pixels > 0, "auto backend renders pixels")
+
+  cfg_gpu = app.app_config_default("GPU Fallback").with_size(240, 160).with_backend(app.AppBackend.gpu)
+  res_gpu = app.app_render_headless(cfg_gpu, fn(u: Ptr[ui.Ui], f: Ptr[app.AppFrame]) -> Void do
+    t.assert(f.requested_backend == app.AppBackend.gpu, "requested_backend preserved")
+    t.assert(f.backend == app.AppBackend.software, "active backend falls back honestly to software")
+    u.label("GPU fallback render")
+  end)
+  t.assert(res_gpu.ok, "gpu backend headless render falls back cleanly")
+  t.assert_eq(res_gpu.backend_name, "software (headless)", "gpu fallback backend_name is truthful")
+  t.assert(res_gpu.non_blank_pixels > 0, "gpu fallback renders pixels")
+end
+
+def test_input_activity_app_handle_and_font_fallback() -> Void
+  # Empty input reports zero activity (stays idle); pointer/key/scroll wakes redraw
+  ev = events.win_input_empty()
+  t.assert(!app.app_input_has_activity(ev), "empty WinInput has no activity")
+  t.assert(!app.app_input_needs_settle(ev, false, false), "empty WinInput needs no settle frame")
+  ev.mouse_dx = 3
+  t.assert(app.app_input_has_activity(ev), "mouse motion wakes redraw")
+  t.assert(!app.app_input_needs_settle(ev, false, false), "pure mouse motion needs no extra settle frame")
+  ev = events.win_input_empty()
+  ev.mouse_released = true
+  t.assert(app.app_input_needs_settle(ev, false, false), "click release triggers 1-frame settle redraw")
+  ev = events.win_input_empty()
+  ev.scroll_y = -1
+  t.assert(app.app_input_has_activity(ev), "scroll wakes redraw")
+  t.assert(app.app_input_needs_settle(ev, false, false), "scroll triggers settle redraw")
+  ev = events.win_input_empty()
+  ev.key_enter = true
+  t.assert(app.app_input_has_activity(ev), "key event wakes redraw")
+  t.assert(app.app_input_needs_settle(ev, false, false), "key press triggers settle redraw")
+  t.assert(app.app_input_needs_settle(events.win_input_empty(), true, false), "resize triggers settle redraw")
+
+  # Pointer enter/leave and focus transitions trigger redraw to clear hover/focus states
+  ev_pf = events.win_input_empty()
+  t.assert(!app.app_pointer_or_focus_changed(ev_pf, 0, 0, false, false), "unchanged pointer/focus stays clean")
+  ev_pf.mouse_inside = true
+  t.assert(app.app_pointer_or_focus_changed(ev_pf, 0, 0, false, false), "pointer enter triggers redraw")
+  ev_pf = events.win_input_empty()
+  ev_pf.window_focused = true
+  t.assert(app.app_pointer_or_focus_changed(ev_pf, 0, 0, false, false), "focus change triggers redraw")
+
+  # Negative render_elapsed_ms clamps safely within frame budget
+  w_neg = app.app_compute_wait_ms(app.AppRedrawMode.continuous, true, false, 60, -5000)
+  t.assert(w_neg >= 0 and w_neg <= 16, "negative render_elapsed_ms clamped to frame budget")
+
+  # Custom font_size affects effective UI scale and rendered output
+  cfg_s = app.app_config_default("Font Small").with_size(240, 120).with_backend(app.AppBackend.software).with_font_size(10)
+  cfg_b = app.app_config_default("Font Big").with_size(240, 120).with_backend(app.AppBackend.software).with_font_size(28)
+  rs = app.app_render_headless(cfg_s, fn(u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    u.label("Scale test")
+  end)
+  rb = app.app_render_headless(cfg_b, fn(u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    u.label("Scale test")
+  end)
+  t.assert(rs.ok and rb.ok, "small and large font_size renders succeed")
+  t.assert(rs.checksum != rb.checksum, "custom font_size visibly changes rendered output")
+
+  # AppHandle alias and invalid custom font_path fall back cleanly without crashing
+  cfg = app.app_config_default("Font Fallback").with_size(300, 180).with_backend(app.AppBackend.software).with_font_path("/nonexistent/missing_font.ttf")
+  res = app.app_render_headless(cfg, fn(u: Ptr[ui.Ui], h: Ptr[app.AppHandle]) -> Void do
+    t.assert(h.font_name.len > 0, "font fallback still provides valid font label")
+    u.label("Fallback text")
+  end)
+  t.assert(res.ok, "invalid custom font_path falls back cleanly")
+  t.assert(res.non_blank_pixels > 0, "text renders with discovered/bitmap fallback font")
+end

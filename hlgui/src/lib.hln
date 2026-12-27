@@ -9,12 +9,30 @@ import "theme" as th
 import "theme_io" as tio
 import "widgets_ext" as wx
 import "ui" as ui
+import "layout" as lay
+import "app" as app
 
 type ThemeStyle = th.ThemeStyle
 type ThemePack = th.ThemePack
 type InputState = ui.InputState
 type Ui = ui.Ui
 type UiCtx = ui.Ui
+type LayoutRect = lay.LayoutRect
+type LayoutHandle = lay.LayoutHandle
+type SizeMode = lay.SizeMode
+type FlowDir = lay.FlowDir
+type MainAlign = lay.MainAlign
+type CrossAlign = lay.CrossAlign
+type SizeSpec = lay.SizeSpec
+type Pad = lay.Pad
+type BoxStyle = lay.BoxStyle
+type LayoutEngine = lay.LayoutEngine
+type AppBackend = app.AppBackend
+type AppRedrawMode = app.AppRedrawMode
+type AppConfig = app.AppConfig
+type AppFrame = app.AppFrame
+type AppHandle = app.AppHandle
+type AppHeadlessResult = app.AppHeadlessResult
 type TableColumn = wx.TableColumn
 type TableResult = wx.TableResult
 type ToastKind = wx.ToastKind
@@ -226,4 +244,37 @@ end
 
 def color_to_hex_string(c: color.Color) -> String
   wx.color_to_hex_string(c)
+end
+
+@[nogc]
+def layout_engine_default() -> LayoutEngine
+  lay.layout_engine_default()
+end
+
+@[nogc]
+def layout_engine_new(node_cap: I32, stack_cap: I32) -> LayoutEngine
+  lay.layout_engine_new(node_cap, stack_cap)
+end
+
+def app_config_default(title: String) -> AppConfig
+  app.app_config_default(title)
+end
+
+def app_run(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> I32
+  app.app_run(cfg, on_frame)
+end
+
+def app_render_headless(
+  cfg: AppConfig,
+  on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void
+) -> AppHeadlessResult
+  app.app_render_headless(cfg, on_frame)
+end
+
+def app_render_headless_ppm(
+  cfg: AppConfig,
+  ppm_path: String,
+  on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void
+) -> AppHeadlessResult
+  app.app_render_headless_ppm(cfg, ppm_path, on_frame)
 end

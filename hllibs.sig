@@ -6758,11 +6758,190 @@ fn hlgraphics.vk_swapchain.vk_win_begin_frame(ctx: Ptr[VkSwapchainRenderer], bg_
 fn hlgraphics.vk_swapchain.vk_win_draw_instanced(ctx: Ptr[VkSwapchainRenderer], pipe: U64, sbuf: Ptr[VkStreamBuffer], vert_count: U32, inst_count: U32, pc_ptr: Ptr[U8]?, pc_bytes: U32) -> Void @[nogc]
 fn hlgraphics.vk_swapchain.vk_win_end_frame(ctx: Ptr[VkSwapchainRenderer]) -> Bool @[nogc]
 fn hlgraphics.vk_swapchain.vk_win_destroy(ctx: Ptr[VkSwapchainRenderer]) -> Void @[nogc]
+enum hlgui.app.AppBackend
+enum hlgui.app.AppRedrawMode
+struct hlgui.app.AppConfig
+method hlgui.app.AppConfig.with_size(w: I32, h: I32) -> AppConfig
+method hlgui.app.AppConfig.with_theme(t: color.Theme) -> AppConfig
+method hlgui.app.AppConfig.with_theme_pack(pack: th.ThemePack) -> AppConfig
+method hlgui.app.AppConfig.with_theme_name(name: String) -> AppConfig
+method hlgui.app.AppConfig.with_backend(b: AppBackend) -> AppConfig
+method hlgui.app.AppConfig.with_display_backend(db: events.DisplayBackend) -> AppConfig
+method hlgui.app.AppConfig.with_redraw_mode(mode: AppRedrawMode) -> AppConfig
+method hlgui.app.AppConfig.with_target_fps(fps: I32) -> AppConfig
+method hlgui.app.AppConfig.with_hidpi(enabled: Bool) -> AppConfig
+method hlgui.app.AppConfig.with_ui_scale(scale: F32) -> AppConfig
+method hlgui.app.AppConfig.with_fullscreen(enabled: Bool) -> AppConfig
+method hlgui.app.AppConfig.with_esc_quits(enabled: Bool) -> AppConfig
+method hlgui.app.AppConfig.with_font(path: String, size: I32) -> AppConfig
+method hlgui.app.AppConfig.with_font_path(path: String) -> AppConfig
+method hlgui.app.AppConfig.with_font_size(size: I32) -> AppConfig
+method hlgui.app.AppConfig.with_max_frames(n: I32) -> AppConfig
+method hlgui.app.AppConfig.with_headless_dpi_percent(pct: I32) -> AppConfig
+fn hlgui.app.app_config_default(title: String) -> AppConfig
+struct hlgui.app.AppFrame
+method hlgui.app.AppFrame.request_redraw() -> Void mut
+method hlgui.app.AppFrame.quit() -> Void mut
+method hlgui.app.AppFrame.dt_sec() -> F32
+method hlgui.app.AppFrame.is_gpu() -> Bool
+method hlgui.app.AppFrame.gpu_vendor() -> String
+method hlgui.app.AppFrame.gpu_device() -> String
+type hlgui.app.AppHandle = AppFrame
+struct hlgui.app.AppHeadlessResult
+fn hlgui.app.app_clamp_fps(fps: I32) -> I32 @[nogc]
+fn hlgui.app.app_clamp_ui_scale(ui_scale: F32) -> F32 @[nogc]
+fn hlgui.app.app_effective_ui_scale(ui_scale: F32, font_size: I32) -> F32 @[nogc]
+fn hlgui.app.app_effective_dpi_percent(raw_percent: I32, hidpi: Bool) -> I32 @[nogc]
+fn hlgui.app.app_resolve_backend(requested: AppBackend, gpu_2d_ready: Bool) -> AppBackend @[nogc]
+fn hlgui.app.app_display_slug(backend: events.DisplayBackend, headless: Bool) -> String
+fn hlgui.app.app_format_backend_name(resolved: AppBackend, display_backend: events.DisplayBackend, headless: Bool) -> String
+fn hlgui.app.app_compute_wait_ms(redraw_mode: AppRedrawMode, pending_redraw: Bool, window_dirty: Bool, target_fps: I32, render_elapsed_ms: I64) -> I32 @[nogc]
+fn hlgui.app.app_input_needs_settle(ev: events.WinInput, size_changed: Bool, scale_changed: Bool) -> Bool @[nogc]
+fn hlgui.app.app_pointer_or_focus_changed(ev: events.WinInput, prev_mx: I32, prev_my: I32, prev_inside: Bool, prev_focused: Bool) -> Bool @[nogc]
+fn hlgui.app.app_input_has_activity(ev: events.WinInput) -> Bool @[nogc]
+fn hlgui.app.app_run(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> I32
+fn hlgui.app.app_render_headless_into(cfg: AppConfig, pixels: Ptr[U32], on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void, ppm_path: String = "") -> AppHeadlessResult
+fn hlgui.app.app_render_headless(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> AppHeadlessResult
+fn hlgui.app.app_render_headless_ppm(cfg: AppConfig, ppm_path: String, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> AppHeadlessResult
+fn hlgui.app.app_render_headless_sequence(cfg: AppConfig, widths: Array[I32], heights: Array[I32], dpi_percents: Array[I32], on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> AppHeadlessResult
+const hlgui.layout.layout_cap_default: I32
+const hlgui.layout.layout_depth_default: I32
+const hlgui.layout.layout_unbounded_sentinel: F32
+const hlgui.layout.layout_max_dim: F32
+const hlgui.layout.layout_max_dim_f64: F64
+const hlgui.layout.layout_eps_f64: F64
+const hlgui.layout.layout_i32_max_i64: I64
+const hlgui.layout.layout_i32_min_i64: I64
+fn hlgui.layout.layout_default_capacity() -> I32 @[nogc]
+fn hlgui.layout.layout_default_max_depth() -> I32 @[nogc]
+fn hlgui.layout.layout_unbounded() -> F32 @[nogc]
+struct hlgui.layout.LayoutRect
+fn hlgui.layout.layout_rect_new(x: I32, y: I32, w: I32, h: I32) -> LayoutRect @[nogc]
+fn hlgui.layout.layout_rect_zero() -> LayoutRect @[nogc]
+fn hlgui.layout.layout_rect_contains(r: LayoutRect, px: I32, py: I32) -> Bool @[nogc]
+fn hlgui.layout.layout_rect_intersect(a: LayoutRect, b: LayoutRect) -> LayoutRect @[nogc]
+fn hlgui.layout.layout_rect_eq(a: LayoutRect, b: LayoutRect) -> Bool @[nogc]
+struct hlgui.layout.LayoutHandle
+method hlgui.layout.LayoutHandle.is_valid() -> Bool @[nogc]
+fn hlgui.layout.layout_invalid_handle() -> LayoutHandle @[nogc]
+enum hlgui.layout.SizeMode
+enum hlgui.layout.FlowDir
+enum hlgui.layout.MainAlign
+enum hlgui.layout.CrossAlign
+fn hlgui.layout.layout_clamp_scale(scale: F32) -> F32 @[nogc]
+fn hlgui.layout.layout_scale_i32(px: I32, scale: F32) -> I32 @[nogc]
+fn hlgui.layout.layout_scale_f32(px: F32, scale: F32) -> F32 @[nogc]
+fn hlgui.layout.layout_scale_rect(r: LayoutRect, scale: F32) -> LayoutRect @[nogc]
+fn hlgui.layout.layout_id(name: String) -> U64 @[nogc]
+fn hlgui.layout.layout_id_child(parent_id: U64, index: I32) -> U64 @[nogc]
+struct hlgui.layout.SizeSpec
+method hlgui.layout.SizeSpec.with_min(min_px: F32) -> SizeSpec @[nogc]
+method hlgui.layout.SizeSpec.with_max(max_px: F32) -> SizeSpec @[nogc]
+method hlgui.layout.SizeSpec.with_bounds(min_px: F32, max_px: F32) -> SizeSpec @[nogc]
+fn hlgui.layout.size_fixed(px: F32) -> SizeSpec @[nogc]
+fn hlgui.layout.size_fixed_i32(px: I32) -> SizeSpec @[nogc]
+fn hlgui.layout.size_fit() -> SizeSpec @[nogc]
+fn hlgui.layout.size_fit_content(px: F32) -> SizeSpec @[nogc]
+fn hlgui.layout.size_grow(weight: F32) -> SizeSpec @[nogc]
+fn hlgui.layout.size_percent(frac: F32) -> SizeSpec @[nogc]
+struct hlgui.layout.Pad
+fn hlgui.layout.pad_zero() -> Pad @[nogc]
+fn hlgui.layout.pad_all(v: F32) -> Pad @[nogc]
+fn hlgui.layout.pad_xy(hx: F32, vy: F32) -> Pad @[nogc]
+fn hlgui.layout.pad_edges(l: F32, r: F32, t: F32, b: F32) -> Pad @[nogc]
+struct hlgui.layout.BoxStyle
+method hlgui.layout.BoxStyle.with_id(node_id: U64) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.with_w(spec: SizeSpec) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.with_h(spec: SizeSpec) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.w_fixed(px: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.h_fixed(px: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.w_fit() -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.h_fit() -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.w_grow(weight: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.h_grow(weight: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.w_percent(frac: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.h_percent(frac: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.min_w(px: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.max_w(px: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.min_h(px: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.max_h(px: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.with_pad(p: Pad) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_all(v: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_xy(hx: F32, vy: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_l(v: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_r(v: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_t(v: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_b(v: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.pad_edges(l: F32, r: F32, t: F32, b: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.with_gap(g: F32) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.main(a: MainAlign) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.cross(a: CrossAlign) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.align(m: MainAlign, c: CrossAlign) -> BoxStyle @[nogc]
+method hlgui.layout.BoxStyle.center() -> BoxStyle @[nogc]
+fn hlgui.layout.box_style() -> BoxStyle @[nogc]
+fn hlgui.layout.box_fit() -> BoxStyle @[nogc]
+fn hlgui.layout.box_fixed(w: F32, h: F32) -> BoxStyle @[nogc]
+fn hlgui.layout.box_grow(w_weight: F32, h_weight: F32) -> BoxStyle @[nogc]
+fn hlgui.layout.box_fill() -> BoxStyle @[nogc]
+fn hlgui.layout.box_percent(wf: F32, hf: F32) -> BoxStyle @[nogc]
+struct hlgui.layout.LayoutNode
+fn hlgui.layout.layout_node_zero() -> LayoutNode @[nogc]
+struct hlgui.layout.LayoutEngine
+method hlgui.layout.LayoutEngine.destroy() -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.reset() -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.set_scale(scale: F32) -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.scale() -> F32 @[nogc]
+method hlgui.layout.LayoutEngine.scaled_i32(px: I32) -> I32 @[nogc]
+method hlgui.layout.LayoutEngine.node_count() -> I32 @[nogc]
+method hlgui.layout.LayoutEngine.node_capacity() -> I32 @[nogc]
+method hlgui.layout.LayoutEngine.depth() -> I32 @[nogc]
+method hlgui.layout.LayoutEngine.max_depth() -> I32 @[nogc]
+method hlgui.layout.LayoutEngine.did_overflow() -> Bool @[nogc]
+method hlgui.layout.LayoutEngine.had_unmatched_end() -> Bool @[nogc]
+method hlgui.layout.LayoutEngine.begin_box(dir: FlowDir, style: BoxStyle) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.begin_row(style: BoxStyle) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.begin_col(style: BoxStyle) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.begin_overlay(style: BoxStyle) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.end_box() -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.leaf(style: BoxStyle) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.leaf_fixed(w: F32, h: F32) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.leaf_id(node_id: U64, style: BoxStyle) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.spacer(weight: F32) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.spacer_fixed(px: F32) -> LayoutHandle mut @[nogc]
+method hlgui.layout.LayoutEngine.solve_in_rect(bounds: LayoutRect) -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.solve(root_w: I32, root_h: I32) -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.solve_logical(logical_w: I32, logical_h: I32) -> Void mut @[nogc]
+method hlgui.layout.LayoutEngine.rect_of(h: LayoutHandle) -> LayoutRect @[nogc]
+method hlgui.layout.LayoutEngine.try_rect_of(h: LayoutHandle) -> LayoutRect? @[nogc]
+method hlgui.layout.LayoutEngine.find_by_id(node_id: U64) -> LayoutHandle @[nogc]
+method hlgui.layout.LayoutEngine.rect_by_id(node_id: U64) -> LayoutRect @[nogc]
+method hlgui.layout.LayoutEngine.try_rect_by_id(node_id: U64) -> LayoutRect? @[nogc]
+method hlgui.layout.LayoutEngine.hit_test(px: I32, py: I32) -> LayoutHandle @[nogc]
+method hlgui.layout.LayoutEngine.hit_test_clipped(px: I32, py: I32, clip: LayoutRect) -> LayoutHandle @[nogc]
+fn hlgui.layout.layout_engine_from_buffers(nodes: Ptr[LayoutNode], node_cap: I32, stack: Ptr[I32], stack_cap: I32) -> LayoutEngine @[nogc]
+fn hlgui.layout.layout_engine_new(node_cap: I32, stack_cap: I32) -> LayoutEngine @[nogc]
+fn hlgui.layout.layout_engine_default() -> LayoutEngine @[nogc]
 type hlgui.lib.ThemeStyle = th.ThemeStyle
 type hlgui.lib.ThemePack = th.ThemePack
 type hlgui.lib.InputState = ui.InputState
 type hlgui.lib.Ui = ui.Ui
 type hlgui.lib.UiCtx = ui.Ui
+type hlgui.lib.LayoutRect = lay.LayoutRect
+type hlgui.lib.LayoutHandle = lay.LayoutHandle
+type hlgui.lib.SizeMode = lay.SizeMode
+type hlgui.lib.FlowDir = lay.FlowDir
+type hlgui.lib.MainAlign = lay.MainAlign
+type hlgui.lib.CrossAlign = lay.CrossAlign
+type hlgui.lib.SizeSpec = lay.SizeSpec
+type hlgui.lib.Pad = lay.Pad
+type hlgui.lib.BoxStyle = lay.BoxStyle
+type hlgui.lib.LayoutEngine = lay.LayoutEngine
+type hlgui.lib.AppBackend = app.AppBackend
+type hlgui.lib.AppRedrawMode = app.AppRedrawMode
+type hlgui.lib.AppConfig = app.AppConfig
+type hlgui.lib.AppFrame = app.AppFrame
+type hlgui.lib.AppHandle = app.AppHandle
+type hlgui.lib.AppHeadlessResult = app.AppHeadlessResult
 type hlgui.lib.TableColumn = wx.TableColumn
 type hlgui.lib.TableResult = wx.TableResult
 type hlgui.lib.ToastKind = wx.ToastKind
@@ -6815,6 +6994,12 @@ fn hlgui.lib.theme_discover_catalog(app_name: String) -> Array[ThemePack]
 fn hlgui.lib.theme_resolve_spec(spec: String, app_name: String) -> res.Result[ThemePack, String]
 fn hlgui.lib.theme_with_accent(t: color.Theme, accent: color.Color) -> color.Theme @[nogc]
 fn hlgui.lib.color_to_hex_string(c: color.Color) -> String
+fn hlgui.lib.layout_engine_default() -> LayoutEngine @[nogc]
+fn hlgui.lib.layout_engine_new(node_cap: I32, stack_cap: I32) -> LayoutEngine @[nogc]
+fn hlgui.lib.app_config_default(title: String) -> AppConfig
+fn hlgui.lib.app_run(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> I32
+fn hlgui.lib.app_render_headless(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> AppHeadlessResult
+fn hlgui.lib.app_render_headless_ppm(cfg: AppConfig, ppm_path: String, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> AppHeadlessResult
 fn hlgui.theme.theme_dark() -> color.Theme @[nogc]
 fn hlgui.theme.theme_light() -> color.Theme @[nogc]
 fn hlgui.theme.theme_midnight() -> color.Theme @[nogc]

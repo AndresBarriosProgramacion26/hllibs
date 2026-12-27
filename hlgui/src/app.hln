@@ -1,0 +1,1062 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Ergonomic application runner for hlgui.
+# Unifies hlwin windowing (Wayland, X11/XWayland, Win32, Cocoa), hlgraphics
+# rendering (2D SDF/FreeType canvas + dynamic Vulkan hardware probe),
+# logical-pixel HiDPI metadata tracking, clipboard hook wiring, idle-friendly
+# event-driven redraw pacing, and deterministic headless rendering.
+
+import "std/time" as time
+import "hlgraphics/color" as color
+import "hlgraphics/font" as font
+import "hlgraphics/canvas" as canvas
+import "hlgraphics/gpu" as gpu
+import "hlwin/events" as events
+import "hlwin/window" as win
+import "theme" as th
+import "ui" as ui
+
+priv extern "C" def app_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+priv extern "C" def app_free(ptr: Ptr[U8]?) -> Void = "free"
+priv extern "C" def app_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+priv const app_max_dim: I32 = 16384
+priv const app_default_font_px: I32 = 14
+priv const app_idle_wait_ms: I32 = 100
+priv const app_ft_off_face_size: Usize = 160
+priv const app_ft_off_size_ascender: Usize = 48
+
+@[repr(U32)]
+enum AppBackend
+  auto = 0
+  gpu = 1
+  software = 2
+end
+
+@[repr(U32)]
+enum AppRedrawMode
+  on_event = 0
+  continuous = 1
+end
+
+struct AppConfig
+  title: String
+  width: I32
+  height: I32
+  theme: color.Theme
+  style: th.ThemeStyle
+  backend: AppBackend
+  display_backend: events.DisplayBackend
+  redraw_mode: AppRedrawMode
+  target_fps: I32
+  hidpi: Bool
+  ui_scale: F32
+  fullscreen: Bool
+  esc_quits: Bool
+  font_path: String
+  font_size: I32
+  max_frames: I32
+  headless_dpi_percent: I32
+
+  def with_size(w: I32, h: I32) -> AppConfig
+    cfg = self
+    cfg.width = w
+    cfg.height = h
+    cfg
+  end
+
+  def with_theme(t: color.Theme) -> AppConfig
+    cfg = self
+    cfg.theme = t
+    cfg
+  end
+
+  def with_theme_pack(pack: th.ThemePack) -> AppConfig
+    cfg = self
+    cfg.theme = pack.theme
+    cfg.style = pack.style
+    cfg
+  end
+
+  def with_theme_name(name: String) -> AppConfig
+    pack = th.theme_pack_by_name(name)
+    self.with_theme_pack(pack)
+  end
+
+  def with_backend(b: AppBackend) -> AppConfig
+    cfg = self
+    cfg.backend = b
+    cfg
+  end
+
+  def with_display_backend(db: events.DisplayBackend) -> AppConfig
+    cfg = self
+    cfg.display_backend = db
+    cfg
+  end
+
+  def with_redraw_mode(mode: AppRedrawMode) -> AppConfig
+    cfg = self
+    cfg.redraw_mode = mode
+    cfg
+  end
+
+  def with_target_fps(fps: I32) -> AppConfig
+    cfg = self
+    cfg.target_fps = fps
+    cfg
+  end
+
+  def with_hidpi(enabled: Bool) -> AppConfig
+    cfg = self
+    cfg.hidpi = enabled
+    cfg
+  end
+
+  def with_ui_scale(scale: F32) -> AppConfig
+    cfg = self
+    cfg.ui_scale = scale
+    cfg
+  end
+
+  def with_fullscreen(enabled: Bool) -> AppConfig
+    cfg = self
+    cfg.fullscreen = enabled
+    cfg
+  end
+
+  def with_esc_quits(enabled: Bool) -> AppConfig
+    cfg = self
+    cfg.esc_quits = enabled
+    cfg
+  end
+
+  def with_font(path: String, size: I32) -> AppConfig
+    cfg = self
+    cfg.font_path = path
+    cfg.font_size = size
+    cfg
+  end
+
+  def with_font_path(path: String) -> AppConfig
+    cfg = self
+    cfg.font_path = path
+    cfg
+  end
+
+  def with_font_size(size: I32) -> AppConfig
+    cfg = self
+    cfg.font_size = size
+    cfg
+  end
+
+  def with_max_frames(n: I32) -> AppConfig
+    cfg = self
+    cfg.max_frames = n
+    cfg
+  end
+
+  def with_headless_dpi_percent(pct: I32) -> AppConfig
+    cfg = self
+    cfg.headless_dpi_percent = pct
+    cfg
+  end
+end
+
+def app_config_default(title: String) -> AppConfig
+  t = title
+  if t.len == 0
+    t = "hlgui App"
+  end
+  AppConfig.new(
+    t,
+    800,
+    600,
+    th.theme_dark(),
+    th.theme_style_default(),
+    AppBackend.auto,
+    events.DisplayBackend.auto,
+    AppRedrawMode.on_event,
+    60,
+    true,
+    1.0.to_f32,
+    false,
+    false,
+    "",
+    app_default_font_px,
+    0,
+    100
+  )
+end
+
+struct AppFrame
+  dt_ms: F32
+  elapsed_ms: I64
+  frame_index: U64
+  width: I32
+  height: I32
+  scale: F32
+  dpi_scale_percent: I32
+  requested_backend: AppBackend
+  backend: AppBackend
+  backend_name: String
+  display_name: String
+  font_name: String
+  has_truetype: Bool
+  gpu_available: Bool
+  gpu_info: gpu.GpuInfo
+  explicit_sync: Bool
+  headless: Bool
+  redraw_requested: Bool
+  should_quit: Bool
+  resized: Bool
+  scale_changed: Bool
+
+  mut def request_redraw() -> Void
+    @redraw_requested = true
+  end
+
+  mut def quit() -> Void
+    @should_quit = true
+  end
+
+  def dt_sec() -> F32
+    @dt_ms / 1000.0.to_f32
+  end
+
+  def is_gpu() -> Bool
+    @backend == AppBackend.gpu
+  end
+
+  def gpu_vendor() -> String
+    gpu.gpu_vendor_name(@gpu_info.vendor)
+  end
+
+  def gpu_device() -> String
+    gi = @gpu_info
+    gpu.gpu_device_name_str(&gi)
+  end
+end
+
+type AppHandle = AppFrame
+
+struct AppHeadlessResult
+  ok: Bool
+  frames_rendered: U64
+  width: I32
+  height: I32
+  scale: F32
+  dpi_scale_percent: I32
+  requested_backend: AppBackend
+  backend: AppBackend
+  backend_name: String
+  font_name: String
+  has_truetype: Bool
+  gpu_available: Bool
+  quit_requested: Bool
+  redraw_requested: Bool
+  resized_frames: U64
+  scale_changed_frames: U64
+  non_blank_pixels: Usize
+  checksum: U64
+end
+
+@[nogc]
+def app_clamp_fps(fps: I32) -> I32
+  if fps <= 0
+    return 60
+  end
+  if fps > 240
+    return 240
+  end
+  fps
+end
+
+# Clamp explicit opt-in UI scale (defaults to 1.0 because hlwin provides
+# logical-pixel buffers on Wayland and Cocoa).
+@[nogc]
+def app_clamp_ui_scale(ui_scale: F32) -> F32
+  if ui_scale != ui_scale or !(ui_scale > 0.0.to_f32)
+    return 1.0.to_f32
+  end
+  if ui_scale < 0.5.to_f32
+    return 0.5.to_f32
+  elsif ui_scale > 4.0.to_f32
+    return 4.0.to_f32
+  end
+  ui_scale
+end
+
+# Compute effective UI scale from explicit ui_scale and optional custom font_size.
+# Defaults to 1.0 when ui_scale == 1.0 and font_size == 14 (preserving logical-pixel
+# buffers on Wayland and Cocoa).
+@[nogc]
+def app_effective_ui_scale(ui_scale: F32, font_size: I32) -> F32
+  s = app_clamp_ui_scale(ui_scale)
+  if font_size > 0 and font_size != app_default_font_px
+    fs = font_size
+    if fs < 8
+      fs = 8
+    elsif fs > 48
+      fs = 48
+    end
+    s = s * (fs.to_f32 / app_default_font_px.to_f32)
+  end
+  app_clamp_ui_scale(s)
+end
+
+@[nogc]
+def app_effective_dpi_percent(raw_percent: I32, hidpi: Bool) -> I32
+  if !hidpi or raw_percent <= 0
+    return 100
+  end
+  raw_percent
+end
+
+# Resolve active 2D UI renderer backend honestly.
+# hlgraphics currently renders 2D UI via the software Canvas; gpu_2d_ready
+# remains false until a dedicated GPU 2D UI canvas backend is wired in.
+@[nogc]
+def app_resolve_backend(requested: AppBackend, gpu_2d_ready: Bool) -> AppBackend
+  if requested == AppBackend.software
+    return AppBackend.software
+  end
+  if gpu_2d_ready
+    return AppBackend.gpu
+  end
+  AppBackend.software
+end
+
+def app_display_slug(backend: events.DisplayBackend, headless: Bool) -> String
+  if headless
+    return "headless"
+  end
+  if backend == events.DisplayBackend.wayland
+    return "wayland"
+  elsif backend == events.DisplayBackend.x11
+    return "x11"
+  elsif backend == events.DisplayBackend.win32
+    return "win32"
+  elsif backend == events.DisplayBackend.cocoa
+    return "cocoa"
+  end
+  "headless"
+end
+
+def app_format_backend_name(
+  resolved: AppBackend,
+  display_backend: events.DisplayBackend,
+  headless: Bool
+) -> String
+  slug = app_display_slug(display_backend, headless)
+  if resolved == AppBackend.gpu
+    return "gpu (#{slug})"
+  end
+  "software (#{slug})"
+end
+
+# Compute a finite positive OS poll timeout for hlwin backends.
+# Never returns negative timeouts (x11/win32/cocoa guard waiting with timeout_ms > 0).
+@[nogc]
+def app_compute_wait_ms(
+  redraw_mode: AppRedrawMode,
+  pending_redraw: Bool,
+  window_dirty: Bool,
+  target_fps: I32,
+  render_elapsed_ms: I64
+) -> I32
+  if pending_redraw or window_dirty or redraw_mode == AppRedrawMode.continuous
+    fps = app_clamp_fps(target_fps)
+    budget_ms = (1000 / fps).to_i64
+    elapsed = render_elapsed_ms
+    if elapsed < 0
+      elapsed = 0
+    end
+    rem = budget_ms - elapsed
+    if rem > 0
+      return rem.to_i32
+    end
+    return 0
+  end
+  app_idle_wait_ms
+end
+
+# Discrete state-mutating inputs require 1 follow-up settle frame in immediate mode
+# so widgets rendered before a button/control mutation display updated state immediately.
+@[nogc]
+def app_input_needs_settle(ev: events.WinInput, size_changed: Bool, scale_changed: Bool) -> Bool
+  size_changed or scale_changed or \
+    ev.mouse_pressed or ev.mouse_released or \
+    ev.right_pressed or ev.right_released or \
+    ev.middle_pressed or ev.middle_released or \
+    ev.scroll_x != 0 or ev.scroll_y != 0 or \
+    ev.text_len > 0 or ev.key_char_count > 0 or \
+    ev.backspace_count > 0 or ev.enter_pressed or \
+    ev.escape_pressed or ev.tab_pressed or ev.f11_pressed or \
+    ev.key_enter or ev.key_backspace or ev.key_delete or \
+    ev.key_tab or ev.key_left or ev.key_right or \
+    ev.key_up or ev.key_down or ev.key_home or ev.key_end or \
+    ev.key_escape or ev.ctrl_key != 0
+end
+
+@[nogc]
+def app_pointer_or_focus_changed(
+  ev: events.WinInput,
+  prev_mx: I32,
+  prev_my: I32,
+  prev_inside: Bool,
+  prev_focused: Bool
+) -> Bool
+  ev.mouse_x != prev_mx or ev.mouse_y != prev_my or \
+    ev.mouse_inside != prev_inside or ev.window_focused != prev_focused
+end
+
+@[nogc]
+def app_input_has_activity(ev: events.WinInput) -> Bool
+  ev.mouse_dx != 0 or ev.mouse_dy != 0 or app_input_needs_settle(ev, false, false)
+end
+
+priv def app_resolve_display_backend(requested: events.DisplayBackend) -> events.DisplayBackend
+  if requested != events.DisplayBackend.auto
+    return requested
+  end
+  env_opt = app_getenv("HLGUI_BACKEND")
+  if env_opt == nil
+    return events.DisplayBackend.auto
+  end
+  p: Ptr[U8] = env_opt
+  buf = Array[U8].new()
+  i: Usize = 0
+  while p[i] != 0 and i < 32
+    buf.push(p[i])
+    i += 1
+  end
+  win.parse_backend_name(buf.as_slice.to_string)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def app_ft_ascender_for_face(fp: Ptr[U8], px: I32) -> I32
+  if sizeof[Ptr[U8]]() == 8
+    sz_opt = font.ft_read_ptr(fp, app_ft_off_face_size)
+    if sz_opt != nil
+      szp: Ptr[U8] = sz_opt
+      asc = (font.ft_read_i64(szp, app_ft_off_size_ascender) >> 6).to_i32
+      if asc > 0
+        return asc
+      end
+    end
+  end
+  (px * 4) / 5
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def app_ft_ascender_for_face(fp: Ptr[U8], px: I32) -> I32
+  _ = fp
+  (px * 4) / 5
+end
+
+priv def app_init_font(fe: Ptr[font.FontEngine], font_path: String) -> Bool
+  ok = font.font_engine_init(fe)
+  if ok and fe.has_truetype and font_path.len > 0
+    custom_face: Ptr[U8]? = nil
+    if font.ft_try_open_face(fe, font_path.cstr, &custom_face)
+      if custom_face != nil
+        fp: Ptr[U8] = custom_face
+        df_opt = fe.fn_done_face
+        if df_opt != nil
+          done_face = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](df_opt)
+          old_reg_opt = fe.face_regular
+          if old_reg_opt != nil
+            old_rp: Ptr[U8] = old_reg_opt
+            _ = done_face(old_rp)
+          end
+          # Release prior system bold face so bold buckets inherit the custom face consistently
+          old_bold_opt = fe.face_bold
+          if old_bold_opt != nil
+            old_bp: Ptr[U8] = old_bold_opt
+            _ = done_face(old_bp)
+          end
+        end
+        fe.face_regular = fp
+        fe.face_bold = nil
+        f_sizes_opt = fe.fn_set_pixel_sizes
+        bi: Usize = 0
+        while bi < 16
+          px = font.ft_bucket_px(bi)
+          asc = (px * 4) / 5
+          if f_sizes_opt != nil
+            set_sz = bitcast[@[nogc] Fn(Ptr[U8], U32, U32) -> I32](f_sizes_opt)
+            if set_sz(fp, 0, px.to_u32) == 0
+              asc = app_ft_ascender_for_face(fp, px)
+            end
+          end
+          fe.ascenders[bi] = asc
+          fe.ascenders[bi + 16] = asc
+          bi += 1
+        end
+        font.ft_copy_label(fe, font_path.cstr)
+      end
+    end
+  end
+  fe.has_truetype
+end
+
+priv def app_probe_gpu(requested: AppBackend, explicit_sync: Bool) -> gpu.GpuInfo
+  if requested == AppBackend.software
+    info = gpu.GpuInfo.zero()
+    info.vendor = gpu.GpuVendor.software
+    info.driver = gpu.GpuDriver.software_shm
+    return info
+  end
+  gpu.gpu_probe_system(explicit_sync)
+end
+
+priv def app_frame_empty() -> AppFrame
+  AppFrame.new(
+    16.6667.to_f32,
+    0,
+    0,
+    0,
+    0,
+    1.0.to_f32,
+    100,
+    AppBackend.auto,
+    AppBackend.software,
+    "software (headless)",
+    "Headless",
+    "Built-in 8x8 Bitmap",
+    false,
+    false,
+    gpu.GpuInfo.zero(),
+    false,
+    false,
+    false,
+    false,
+    false,
+    false
+  )
+end
+
+priv def app_headless_result_empty() -> AppHeadlessResult
+  AppHeadlessResult.new(
+    false,
+    0,
+    0,
+    0,
+    1.0.to_f32,
+    100,
+    AppBackend.auto,
+    AppBackend.software,
+    "software (headless)",
+    "Built-in 8x8 Bitmap",
+    false,
+    false,
+    false,
+    false,
+    0,
+    0,
+    0,
+    0
+  )
+end
+
+@[nogc]
+priv def app_analyze_pixels(
+  pixels: Ptr[U32],
+  w: I32,
+  h: I32,
+  out_non_blank: Ptr[Usize],
+  out_checksum: Ptr[U64]
+) -> Void
+  non_blank: Usize = 0
+  hash: U64 = 14695981039346656037.to_u64
+  if w <= 0 or h <= 0
+    out_non_blank.* = 0
+    out_checksum.* = hash
+    return
+  end
+  bg_px = pixels[0]
+  total = w.to_usize * h.to_usize
+  i: Usize = 0
+  while i < total
+    px = pixels[i]
+    if px != bg_px
+      non_blank += 1
+    end
+    hash = (hash ^ px.to_u64) * 1099511628211.to_u64
+    i += 1
+  end
+  out_non_blank.* = non_blank
+  out_checksum.* = hash
+end
+
+# Run an interactive windowed hlgui application with automatic display backend
+# discovery, pinned FreeType font engine with 8x8 fallback, Vulkan hardware
+# probing, per-frame double-buffered canvas refresh, clipboard integration,
+# and idle-friendly event-driven redraw pacing.
+def app_run(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> I32
+  if cfg.width <= 0 or cfg.height <= 0 or cfg.width > app_max_dim or cfg.height > app_max_dim
+    return 1
+  end
+
+  # Pinned for the full app lifetime (never moved after canvas_set_font)
+  fe = font.font_engine_empty()
+  _ = app_init_font(&fe, cfg.font_path)
+  defer font.font_engine_close(&fe)
+
+  requested_display = app_resolve_display_backend(cfg.display_backend)
+  w = win.window_empty()
+  if !win.window_open_mode(&w, cfg.title.cstr, cfg.width, cfg.height, requested_display, cfg.fullscreen)
+    return 1
+  end
+  defer win.window_close(&w)
+
+  display_name = win.window_backend_label(&w)
+  explicit_sync = win.window_has_explicit_sync(&w)
+  gpu_info = app_probe_gpu(cfg.backend, explicit_sync)
+  resolved_backend = app_resolve_backend(cfg.backend, false)
+  backend_name = app_format_backend_name(resolved_backend, w.active_backend, false)
+  eff_ui_scale = app_effective_ui_scale(cfg.ui_scale, cfg.font_size)
+
+  pb0 = win.window_pixel_buffer(&w)
+  p0_opt = pb0.pixels
+  if p0_opt == nil
+    return 1
+  end
+  c0 = canvas.canvas_init(p0_opt, pb0.width, pb0.height)
+  canvas.canvas_set_font(&c0, &fe)
+  inp = ui.InputState.new()
+  u = ui.Ui.new(c0, cfg.theme, inp)
+  u.set_style(cfg.style)
+  u.set_scale(eff_ui_scale)
+
+  win_ptr = &w
+  u.set_clipboard_hooks(
+    fn(s: String) -> Void do
+      _ = win.window_set_clipboard(win_ptr, s)
+    end,
+    fn() -> String do
+      win.window_get_clipboard(win_ptr)
+    end
+  )
+  defer u.clear_clipboard_hooks()
+
+  frame = app_frame_empty()
+  frame.requested_backend = cfg.backend
+  frame.backend = resolved_backend
+  frame.backend_name = backend_name
+  frame.display_name = display_name
+  frame.font_name = font.font_engine_label(&fe)
+  frame.has_truetype = fe.has_truetype
+  frame.gpu_available = gpu_info.vulkan_available
+  frame.gpu_info = gpu_info
+  frame.explicit_sync = explicit_sync
+  frame.headless = false
+
+  fps = app_clamp_fps(cfg.target_fps)
+  default_dt = 1000.0.to_f32 / fps.to_f32
+  start_ns = time.monotonic_ns()
+  last_frame_ns = start_ns
+  frames_rendered: U64 = 0
+  prev_w: I32 = pb0.width
+  prev_h: I32 = pb0.height
+  prev_dpi_pct: I32 = app_effective_dpi_percent(win.window_scale_percent(&w), cfg.hidpi)
+  ev0 = win.window_input(&w)
+  prev_mx: I32 = ev0.mouse_x
+  prev_my: I32 = ev0.mouse_y
+  prev_mouse_inside: Bool = ev0.mouse_inside
+  prev_window_focused: Bool = ev0.window_focused
+  pending_redraw = true
+  last_render_ms: I64 = 0
+
+  while !win.window_is_closed(&w)
+    cur_ev = win.window_input(&w)
+    cur_dpi_pct = app_effective_dpi_percent(win.window_scale_percent(&w), cfg.hidpi)
+    # Re-fetch pixel buffer every frame (Wayland alternates SHM slots 0 and 1)
+    cur_pb = win.window_pixel_buffer(&w)
+    size_changed = frames_rendered > 0 and (cur_pb.width != prev_w or cur_pb.height != prev_h)
+    scale_changed = frames_rendered > 0 and cur_dpi_pct != prev_dpi_pct
+    ptr_focus_changed = frames_rendered > 0 and app_pointer_or_focus_changed(
+      cur_ev, prev_mx, prev_my, prev_mouse_inside, prev_window_focused
+    )
+    win_dirty = win.window_needs_redraw(&w) or app_input_has_activity(cur_ev) or \
+      size_changed or scale_changed or ptr_focus_changed
+
+    should_draw = frames_rendered == 0 or pending_redraw or win_dirty or \
+      cfg.redraw_mode == AppRedrawMode.continuous or cfg.max_frames > 0
+
+    if should_draw
+      t_start = time.monotonic_ns()
+      dt_ms = default_dt
+      if frames_rendered > 0
+        dt_ns = t_start - last_frame_ns
+        if dt_ns < 0
+          dt_ns = 0
+        end
+        dt_ms = dt_ns.to_f32 / 1000000.0.to_f32
+        if dt_ms > 250.0.to_f32
+          dt_ms = 250.0.to_f32
+        end
+      end
+      last_frame_ns = t_start
+
+      inp.sync_from_win(cur_ev)
+      px_opt = cur_pb.pixels
+      if px_opt != nil and cur_pb.width > 0 and cur_pb.height > 0
+        frame.dt_ms = dt_ms
+        frame.elapsed_ms = (t_start - start_ns) / 1000000
+        frame.frame_index = frames_rendered
+        frame.width = cur_pb.width
+        frame.height = cur_pb.height
+        frame.scale = eff_ui_scale
+        frame.dpi_scale_percent = cur_dpi_pct
+        frame.resized = size_changed
+        frame.scale_changed = scale_changed
+        frame.redraw_requested = false
+        frame.should_quit = false
+
+        c = canvas.canvas_init(px_opt, cur_pb.width, cur_pb.height)
+        canvas.canvas_set_font(&c, &fe)
+        u.set_scale(eff_ui_scale)
+        u.begin_frame_styled(c, cfg.theme, cfg.style, inp)
+        on_frame(&u, &frame)
+        u.end_frame()
+        win.window_set_cursor(&w, u.cursor_hint)
+        _ = win.window_present(&w)
+
+        prev_w = cur_pb.width
+        prev_h = cur_pb.height
+        prev_dpi_pct = cur_dpi_pct
+        prev_mx = cur_ev.mouse_x
+        prev_my = cur_ev.mouse_y
+        prev_mouse_inside = cur_ev.mouse_inside
+        prev_window_focused = cur_ev.window_focused
+        frames_rendered += 1
+        # Schedule 1 settle frame after discrete input so immediate-mode state
+        # mutations performed during this frame become visible before sleeping.
+        settle_redraw = app_input_needs_settle(cur_ev, size_changed, scale_changed)
+        pending_redraw = frame.redraw_requested or settle_redraw
+        last_render_ms = (time.monotonic_ns() - t_start) / 1000000
+
+        if frame.should_quit
+          break
+        end
+        if cfg.esc_quits and inp.escape_pressed
+          break
+        end
+        if cfg.max_frames > 0 and frames_rendered >= cfg.max_frames.to_u64
+          break
+        end
+      else
+        pending_redraw = false
+        last_render_ms = 0
+      end
+    else
+      last_render_ms = 0
+    end
+
+    win.window_begin_frame_input(&w)
+    wait_ms = app_compute_wait_ms(
+      cfg.redraw_mode,
+      pending_redraw,
+      win.window_needs_redraw(&w),
+      fps,
+      last_render_ms
+    )
+    if !win.window_pump_events(&w, wait_ms)
+      break
+    end
+    after_ev = win.window_input(&w)
+    if cfg.esc_quits and after_ev.escape_pressed
+      break
+    end
+  end
+
+  0
+end
+
+# Deterministic offscreen rendering into a caller-supplied ARGB8888 pixel buffer.
+# Optionally writes a binary PPM (P6) image if ppm_path is non-empty.
+def app_render_headless_into(
+  cfg: AppConfig,
+  pixels: Ptr[U32],
+  on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void,
+  ppm_path: String = ""
+) -> AppHeadlessResult
+  res = app_headless_result_empty()
+  if cfg.width <= 0 or cfg.height <= 0 or cfg.width > app_max_dim or cfg.height > app_max_dim
+    return res
+  end
+
+  fe = font.font_engine_empty()
+  _ = app_init_font(&fe, cfg.font_path)
+  defer font.font_engine_close(&fe)
+
+  gpu_info = app_probe_gpu(cfg.backend, false)
+  resolved_backend = app_resolve_backend(cfg.backend, false)
+  backend_name = app_format_backend_name(resolved_backend, events.DisplayBackend.auto, true)
+
+  dpi_pct = app_effective_dpi_percent(cfg.headless_dpi_percent, cfg.hidpi)
+  eff_ui_scale = app_effective_ui_scale(cfg.ui_scale, cfg.font_size)
+  fps = app_clamp_fps(cfg.target_fps)
+  dt_ms = 1000.0.to_f32 / fps.to_f32
+  step_ms = (1000 / fps).to_i64
+
+  c = canvas.canvas_init(pixels, cfg.width, cfg.height)
+  canvas.canvas_set_font(&c, &fe)
+  inp = ui.InputState.new()
+  u = ui.Ui.new(c, cfg.theme, inp)
+  u.set_style(cfg.style)
+  u.set_scale(eff_ui_scale)
+
+  frame = app_frame_empty()
+  frame.width = cfg.width
+  frame.height = cfg.height
+  frame.scale = eff_ui_scale
+  frame.dpi_scale_percent = dpi_pct
+  frame.requested_backend = cfg.backend
+  frame.backend = resolved_backend
+  frame.backend_name = backend_name
+  frame.display_name = "Headless"
+  frame.font_name = font.font_engine_label(&fe)
+  frame.has_truetype = fe.has_truetype
+  frame.gpu_available = gpu_info.vulkan_available
+  frame.gpu_info = gpu_info
+  frame.explicit_sync = false
+  frame.headless = true
+
+  limit: U64 = 1
+  if cfg.max_frames > 0
+    limit = cfg.max_frames.to_u64
+  end
+
+  rendered: U64 = 0
+  while rendered < limit
+    frame.dt_ms = dt_ms
+    frame.elapsed_ms = rendered.to_i64 * step_ms
+    frame.frame_index = rendered
+    frame.redraw_requested = false
+    frame.should_quit = false
+    frame.resized = false
+    frame.scale_changed = false
+
+    c_frame = canvas.canvas_init(pixels, cfg.width, cfg.height)
+    canvas.canvas_set_font(&c_frame, &fe)
+    u.set_scale(eff_ui_scale)
+    u.begin_frame_styled(c_frame, cfg.theme, cfg.style, inp)
+    on_frame(&u, &frame)
+    u.end_frame()
+    inp.clear_frame_edges()
+    rendered += 1
+
+    if frame.should_quit
+      break
+    end
+    if cfg.redraw_mode == AppRedrawMode.on_event and !frame.redraw_requested
+      break
+    end
+  end
+
+  saved = true
+  if ppm_path.len > 0
+    c_out = canvas.canvas_init(pixels, cfg.width, cfg.height)
+    saved = canvas.canvas_save_ppm(&c_out, ppm_path)
+  end
+
+  non_blank: Usize = 0
+  checksum: U64 = 0
+  app_analyze_pixels(pixels, cfg.width, cfg.height, &non_blank, &checksum)
+
+  res.ok = saved and rendered > 0
+  res.frames_rendered = rendered
+  res.width = cfg.width
+  res.height = cfg.height
+  res.scale = eff_ui_scale
+  res.dpi_scale_percent = dpi_pct
+  res.requested_backend = cfg.backend
+  res.backend = resolved_backend
+  res.backend_name = backend_name
+  res.font_name = frame.font_name
+  res.has_truetype = frame.has_truetype
+  res.gpu_available = frame.gpu_available
+  res.quit_requested = frame.should_quit
+  res.redraw_requested = frame.redraw_requested
+  res.non_blank_pixels = non_blank
+  res.checksum = checksum
+  res
+end
+
+# Render an app deterministically offline without a display server.
+def app_render_headless(
+  cfg: AppConfig,
+  on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void
+) -> AppHeadlessResult
+  app_render_headless_ppm(cfg, "", on_frame)
+end
+
+# Render an app deterministically offline and optionally dump a PPM (P6) image.
+def app_render_headless_ppm(
+  cfg: AppConfig,
+  ppm_path: String,
+  on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void
+) -> AppHeadlessResult
+  if cfg.width <= 0 or cfg.height <= 0 or cfg.width > app_max_dim or cfg.height > app_max_dim
+    return app_headless_result_empty()
+  end
+  count = cfg.width.to_usize * cfg.height.to_usize
+  raw_opt = app_calloc(count, 4)
+  if raw_opt == nil
+    return app_headless_result_empty()
+  end
+  defer app_free(raw_opt)
+  app_render_headless_into(cfg, bitcast[Ptr[U32]](raw_opt), on_frame, ppm_path)
+end
+
+# Render a multi-frame headless sequence with per-frame window dimensions and
+# HiDPI scale percentages so resize and DPI propagation can be verified offline.
+def app_render_headless_sequence(
+  cfg: AppConfig,
+  widths: Array[I32],
+  heights: Array[I32],
+  dpi_percents: Array[I32],
+  on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void
+) -> AppHeadlessResult
+  res = app_headless_result_empty()
+  n = widths.len
+  if n == 0 or heights.len != n or dpi_percents.len != n
+    return res
+  end
+
+  # Validate all frame dimensions before initializing FreeType or probing GPU
+  max_pixels: Usize = 0
+  k: Usize = 0
+  while k < n
+    wk = widths[k]
+    hk = heights[k]
+    if wk <= 0 or hk <= 0 or wk > app_max_dim or hk > app_max_dim
+      return res
+    end
+    area = wk.to_usize * hk.to_usize
+    if area > max_pixels
+      max_pixels = area
+    end
+    k += 1
+  end
+
+  fe = font.font_engine_empty()
+  _ = app_init_font(&fe, cfg.font_path)
+  defer font.font_engine_close(&fe)
+
+  gpu_info = app_probe_gpu(cfg.backend, false)
+  resolved_backend = app_resolve_backend(cfg.backend, false)
+  backend_name = app_format_backend_name(resolved_backend, events.DisplayBackend.auto, true)
+  eff_ui_scale = app_effective_ui_scale(cfg.ui_scale, cfg.font_size)
+
+  raw_opt = app_calloc(max_pixels, 4)
+  if raw_opt == nil
+    return res
+  end
+  defer app_free(raw_opt)
+  pixels = bitcast[Ptr[U32]](raw_opt)
+
+  fps = app_clamp_fps(cfg.target_fps)
+  dt_ms = 1000.0.to_f32 / fps.to_f32
+  step_ms = (1000 / fps).to_i64
+
+  c0 = canvas.canvas_init(pixels, widths[0], heights[0])
+  canvas.canvas_set_font(&c0, &fe)
+  inp = ui.InputState.new()
+  u = ui.Ui.new(c0, cfg.theme, inp)
+  u.set_style(cfg.style)
+  u.set_scale(eff_ui_scale)
+
+  frame = app_frame_empty()
+  frame.requested_backend = cfg.backend
+  frame.backend = resolved_backend
+  frame.backend_name = backend_name
+  frame.display_name = "Headless"
+  frame.font_name = font.font_engine_label(&fe)
+  frame.has_truetype = fe.has_truetype
+  frame.gpu_available = gpu_info.vulkan_available
+  frame.gpu_info = gpu_info
+  frame.headless = true
+
+  prev_w: I32 = widths[0]
+  prev_h: I32 = heights[0]
+  prev_dpi: I32 = app_effective_dpi_percent(dpi_percents[0], cfg.hidpi)
+  rendered: U64 = 0
+  resized_cnt: U64 = 0
+  scaled_cnt: U64 = 0
+
+  i: Usize = 0
+  while i < n
+    cw = widths[i]
+    ch = heights[i]
+    dp = app_effective_dpi_percent(dpi_percents[i], cfg.hidpi)
+    did_resize = i > 0 and (cw != prev_w or ch != prev_h)
+    did_scale = i > 0 and dp != prev_dpi
+    if did_resize
+      resized_cnt += 1
+    end
+    if did_scale
+      scaled_cnt += 1
+    end
+
+    frame.dt_ms = dt_ms
+    frame.elapsed_ms = rendered.to_i64 * step_ms
+    frame.frame_index = rendered
+    frame.width = cw
+    frame.height = ch
+    frame.scale = eff_ui_scale
+    frame.dpi_scale_percent = dp
+    frame.resized = did_resize
+    frame.scale_changed = did_scale
+    frame.redraw_requested = false
+    frame.should_quit = false
+
+    c_frame = canvas.canvas_init(pixels, cw, ch)
+    canvas.canvas_set_font(&c_frame, &fe)
+    u.set_scale(eff_ui_scale)
+    u.begin_frame_styled(c_frame, cfg.theme, cfg.style, inp)
+    on_frame(&u, &frame)
+    u.end_frame()
+    inp.clear_frame_edges()
+
+    prev_w = cw
+    prev_h = ch
+    prev_dpi = dp
+    rendered += 1
+
+    if frame.should_quit
+      break
+    end
+    i += 1
+  end
+
+  non_blank: Usize = 0
+  checksum: U64 = 0
+  app_analyze_pixels(pixels, prev_w, prev_h, &non_blank, &checksum)
+
+  res.ok = rendered > 0
+  res.frames_rendered = rendered
+  res.width = prev_w
+  res.height = prev_h
+  res.scale = eff_ui_scale
+  res.dpi_scale_percent = prev_dpi
+  res.requested_backend = cfg.backend
+  res.backend = resolved_backend
+  res.backend_name = backend_name
+  res.font_name = frame.font_name
+  res.has_truetype = frame.has_truetype
+  res.gpu_available = frame.gpu_available
+  res.quit_requested = frame.should_quit
+  res.redraw_requested = frame.redraw_requested
+  res.resized_frames = resized_cnt
+  res.scale_changed_frames = scaled_cnt
+  res.non_blank_pixels = non_blank
+  res.checksum = checksum
+  res
+end

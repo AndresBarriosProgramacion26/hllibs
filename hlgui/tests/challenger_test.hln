@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Adversarial stress tests for hlgui layout engine (src/layout.hln)
+# and application runner (src/app.hln).
+
+import "std/test" as t
+import "hlgraphics/color" as color
+import "hlwin/events" as events
+import "layout"
+import "ui" as ui
+import "app" as app
+
+def test_layout_nested_fit_grow_fit() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # Single Grow inside Fit wrapping Fit wrapping Fixed converges in Pass 1 + Pass 2
+  outer = eng.begin_col(box_fit().pad_all(8.0.to_f32).with_gap(6.0.to_f32))
+    mid = eng.begin_row(box_style().w_grow(1.0.to_f32).h_fit().pad_all(4.0.to_f32).with_gap(4.0.to_f32))
+      inner = eng.begin_col(box_fit().pad_all(2.0.to_f32).with_gap(2.0.to_f32))
+        l1 = eng.leaf_fixed(80.0.to_f32, 20.0.to_f32)
+        l2 = eng.leaf_fixed(40.0.to_f32, 30.0.to_f32)
+      eng.end_box()
+      l3 = eng.leaf_fixed(25.0.to_f32, 15.0.to_f32)
+    eng.end_box()
+    ftr = eng.leaf_fixed(50.0.to_f32, 10.0.to_f32)
+  eng.end_box()
+
+  eng.solve(800, 600)
+
+  # inner: w = max(80, 40) + 4 = 84; h = 20 + 2 + 30 + 4 = 56
+  ri = eng.rect_of(inner)
+  t.assert_eq(ri.w, 84, "inner fit width == 84")
+  t.assert_eq(ri.h, 56, "inner fit height == 56")
+
+  # mid: w = 84 + 4 + 25 + 8 = 121; h = max(56, 15) + 8 = 64
+  rm = eng.rect_of(mid)
+  t.assert_eq(rm.w, 121, "mid grow-in-fit width == 121")
+  t.assert_eq(rm.h, 64, "mid fit height == 64")
+
+  # outer: w = max(121, 50) + 16 = 137; h = 64 + 6 + 10 + 16 = 96
+  ro = eng.rect_of(outer)
+  t.assert_eq(ro.w, 137, "outer fit width == 137")
+  t.assert_eq(ro.h, 96, "outer fit height == 96")
+  t.assert_eq(eng.rect_of(l1).w, 80, "l1 preserved")
+  t.assert_eq(eng.rect_of(l2).h, 30, "l2 preserved")
+  t.assert_eq(eng.rect_of(l3).x, ri.x + ri.w + 4, "l3 flush after inner + gap")
+  t.assert_eq(eng.rect_of(ftr).y, rm.y + rm.h + 6, "ftr flush after mid + gap")
+end
+
+def test_layout_overflow_and_overconstrained_grow() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # 3 fixed children totaling 400px inside a 200px container
+  _ = eng.begin_row(box_fixed(200.0.to_f32, 50.0.to_f32))
+    f0 = eng.leaf_fixed(150.0.to_f32, 50.0.to_f32)
+    f1 = eng.leaf_fixed(150.0.to_f32, 50.0.to_f32)
+    f2 = eng.leaf_fixed(100.0.to_f32, 50.0.to_f32)
+  eng.end_box()
+  eng.solve(200, 50)
+
+  t.assert_eq(eng.rect_of(f0).x, 0, "overflow f0 x")
+  t.assert_eq(eng.rect_of(f0).w, 150, "overflow f0 w")
+  t.assert_eq(eng.rect_of(f1).x, 150, "overflow f1 x")
+  t.assert_eq(eng.rect_of(f1).w, 150, "overflow f1 w")
+  t.assert_eq(eng.rect_of(f2).x, 300, "overflow f2 x")
+  t.assert_eq(eng.rect_of(f2).w, 100, "overflow f2 w")
+
+  # Grow children with min_w sum (240) > container width (200) + unbounded Grow sibling
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    g0 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(120.0.to_f32))
+    g1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(120.0.to_f32))
+    g2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(200, 40)
+
+  t.assert_eq(eng.rect_of(g0).w, 120, "overconstrained grow g0 keeps min_w 120")
+  t.assert_eq(eng.rect_of(g1).w, 120, "overconstrained grow g1 keeps min_w 120")
+  t.assert_eq(eng.rect_of(g2).w, 0, "unbounded grow g2 clamps cleanly to 0")
+  t.assert_eq(eng.rect_of(g2).x, 240, "g2 positioned after g0 + g1")
+end
+
+def test_layout_percent_edge_cases() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+  pinf = 1.0.to_f32 / 0.0.to_f32
+  ninf = -1.0.to_f32 / 0.0.to_f32
+
+  _ = eng.begin_col(box_fill())
+    p0 = eng.leaf(box_style().w_percent(0.0.to_f32).h_fixed(10.0.to_f32))
+    p100 = eng.leaf(box_style().w_percent(1.0.to_f32).h_fixed(10.0.to_f32))
+    p_over = eng.leaf(box_style().w_percent(2.5.to_f32).h_fixed(10.0.to_f32))
+    p_neg = eng.leaf(box_style().w_percent(-0.5.to_f32).h_fixed(10.0.to_f32))
+    p_nan = eng.leaf(box_style().w_percent(nan_v).h_fixed(10.0.to_f32))
+    p_pinf = eng.leaf(box_style().w_percent(pinf).h_fixed(10.0.to_f32))
+    p_ninf = eng.leaf(box_style().w_percent(ninf).h_fixed(10.0.to_f32))
+    p_clamp = eng.leaf(box_style().w_percent(0.1.to_f32).min_w(50.0.to_f32).max_w(120.0.to_f32).h_fixed(10.0.to_f32))
+    p_max = eng.leaf(box_style().w_percent(0.9.to_f32).max_w(100.0.to_f32).h_fixed(10.0.to_f32))
+  eng.end_box()
+  eng.solve(200, 200)
+
+  t.assert_eq(eng.rect_of(p0).w, 0, "0% == 0")
+  t.assert_eq(eng.rect_of(p100).w, 200, "100% == 200")
+  t.assert_eq(eng.rect_of(p_over).w, 200, ">100% clamped to 200")
+  t.assert_eq(eng.rect_of(p_neg).w, 0, "negative % clamped to 0")
+  t.assert_eq(eng.rect_of(p_nan).w, 0, "NaN % clamped to 0")
+  t.assert_eq(eng.rect_of(p_pinf).w, 200, "+Inf % clamped to 200")
+  t.assert_eq(eng.rect_of(p_ninf).w, 0, "-Inf % clamped to 0")
+  t.assert_eq(eng.rect_of(p_clamp).w, 50, "Percent + min_w clamp")
+  t.assert_eq(eng.rect_of(p_max).w, 100, "Percent + max_w clamp")
+
+  # Percent inside Fit parent
+  eng.reset()
+  fp = eng.begin_row(box_fit())
+    fa = eng.leaf_fixed(100.0.to_f32, 30.0.to_f32)
+    fb = eng.leaf(box_style().w_percent(0.5.to_f32).h_fixed(30.0.to_f32))
+  eng.end_box()
+  eng.solve(400, 200)
+  t.assert_eq(eng.rect_of(fp).w, 100, "Fit parent ignores cyclic Percent in Pass 1")
+  t.assert_eq(eng.rect_of(fa).w, 100, "Fixed sibling stays 100")
+  t.assert_eq(eng.rect_of(fb).w, 50, "Percent child resolves 50% of Fit parent width")
+end
+
+def test_layout_overlay_fit_and_alignment() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # Overlay Fit sizing must be max(children) + padding, NOT sum and NOT adding gap
+  ov = eng.begin_overlay(box_fit().pad_edges(6.0.to_f32, 8.0.to_f32, 4.0.to_f32, 10.0.to_f32).with_gap(50.0.to_f32).align(MainAlign.end_align, CrossAlign.center))
+    a = eng.leaf_fixed(100.0.to_f32, 40.0.to_f32)
+    b = eng.leaf_fixed(60.0.to_f32, 80.0.to_f32)
+  eng.end_box()
+  eng.solve(500, 500)
+
+  # max w = 100, + pad(6+8) = 114; max h = 80, + pad(4+10) = 94
+  rov = eng.rect_of(ov)
+  t.assert_eq(rov.w, 114, "Overlay fit width is max(children) + pad_l + pad_r")
+  t.assert_eq(rov.h, 94, "Overlay fit height is max(children) + pad_t + pad_b")
+  # inner: x=6, y=4, w=100, h=80
+  # a (100x40): end X -> 6 + 0 = 6, center Y -> 4 + (80-40)/2 = 24
+  # b (60x80): end X -> 6 + 40 = 46, center Y -> 4 + 0 = 4
+  ra = eng.rect_of(a)
+  rb = eng.rect_of(b)
+  t.assert_eq(ra.x, 6, "overlay a end x")
+  t.assert_eq(ra.y, 24, "overlay a center y")
+  t.assert_eq(rb.x, 46, "overlay b end x")
+  t.assert_eq(rb.y, 4, "overlay b center y")
+end
+
+def test_layout_space_between_edge_cases() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # 0 children
+  _ = eng.begin_row(box_fill().main(MainAlign.space_between))
+  eng.end_box()
+  eng.solve(200, 40)
+
+  # 1 child -> anchored at start
+  eng.reset()
+  _ = eng.begin_row(box_fill().main(MainAlign.space_between))
+    one = eng.leaf_fixed(30.0.to_f32, 20.0.to_f32)
+  eng.end_box()
+  eng.solve(200, 40)
+  t.assert_eq(eng.rect_of(one).x, 0, "space_between 1 child starts at 0")
+
+  # 2 children
+  eng.reset()
+  _ = eng.begin_row(box_fill().main(MainAlign.space_between))
+    t0 = eng.leaf_fixed(30.0.to_f32, 20.0.to_f32)
+    t1 = eng.leaf_fixed(40.0.to_f32, 20.0.to_f32)
+  eng.end_box()
+  eng.solve(200, 40)
+  t.assert_eq(eng.rect_of(t0).x, 0, "space_between 2 children first at 0")
+  t.assert_eq(eng.rect_of(t1).x, 160, "space_between 2 children last flush at 200")
+
+  # 5 children with remainder: 5*10 = 50 in 203 -> 153 / 4 = 38 rem 1 -> gaps 39, 38, 38, 38
+  eng.reset()
+  _ = eng.begin_row(box_fill().main(MainAlign.space_between))
+    c0 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    c1 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    c2 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    c3 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+    c4 = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+  eng.end_box()
+  eng.solve(203, 20)
+  t.assert_eq(eng.rect_of(c0).x, 0, "sb5 c0")
+  t.assert_eq(eng.rect_of(c1).x, 49, "sb5 c1 gap=39")
+  t.assert_eq(eng.rect_of(c2).x, 97, "sb5 c2 gap=38")
+  t.assert_eq(eng.rect_of(c3).x, 145, "sb5 c3 gap=38")
+  t.assert_eq(eng.rect_of(c4).x, 193, "sb5 c4 flush at 203")
+
+  # Overflow: 3 children totaling 400px inside 200px container with gap=5 must NOT produce negative spacing
+  eng.reset()
+  _ = eng.begin_row(box_fill().with_gap(5.0.to_f32).main(MainAlign.space_between))
+    o0 = eng.leaf_fixed(150.0.to_f32, 20.0.to_f32)
+    o1 = eng.leaf_fixed(150.0.to_f32, 20.0.to_f32)
+    o2 = eng.leaf_fixed(100.0.to_f32, 20.0.to_f32)
+  eng.end_box()
+  eng.solve(200, 40)
+  t.assert_eq(eng.rect_of(o0).x, 0, "sb overflow o0 at 0")
+  t.assert_eq(eng.rect_of(o1).x, 155, "sb overflow preserves non-negative gap=5")
+  t.assert_eq(eng.rect_of(o2).x, 310, "sb overflow o2 non-negative gap=5")
+end
+
+def test_layout_hit_test_and_nested_clips() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  # Parent 100x100 with overflowing child 200x60 + overlapping later sibling
+  parent = eng.begin_overlay(box_fixed(100.0.to_f32, 100.0.to_f32))
+    first_box = eng.begin_row(box_fixed(200.0.to_f32, 60.0.to_f32))
+      overflow_leaf = eng.leaf_fixed(200.0.to_f32, 60.0.to_f32)
+    eng.end_box()
+    later_sibling = eng.leaf_fixed(80.0.to_f32, 80.0.to_f32)
+  eng.end_box()
+  eng.solve(300, 300)
+
+  # Later sibling beats earlier sibling subtree in overlapping region
+  t.assert_eq(eng.hit_test(40, 40).index, later_sibling.index, "later sibling wins over earlier nested leaf")
+  # Unclipped hit_test hits overflow_leaf outside parent bounds
+  t.assert_eq(eng.hit_test(150, 30).index, overflow_leaf.index, "unclipped hit_test hits overflowing child")
+  # Clipped to parent rect rejects hit outside parent
+  p_rect = eng.rect_of(parent)
+  t.assert(!eng.hit_test_clipped(150, 30, p_rect).is_valid(), "clipped hit_test rejects overflow outside parent")
+  # Nested clip intersection
+  nested_clip = layout_rect_intersect(p_rect, layout_rect_new(85, 0, 50, 50))
+  t.assert_eq(eng.hit_test_clipped(90, 30, nested_clip).index, overflow_leaf.index, "nested clip hits visible slice of overflow_leaf")
+  t.assert(!eng.hit_test_clipped(40, 40, nested_clip).is_valid(), "nested clip excludes later_sibling outside inner clip")
+  _ = first_box
+end
+
+def test_layout_5000_frames_and_post_destroy_safety() -> Void
+  eng = layout_engine_default()
+  frame: I32 = 0
+  while frame < 5000
+    eng.reset()
+    _ = eng.begin_row(box_fill().pad_all(8.0.to_f32).with_gap(4.0.to_f32))
+      a = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32).min_w(40.0.to_f32))
+      b = eng.leaf(box_grow(2.0.to_f32, 1.0.to_f32).max_w(200.0.to_f32))
+      c = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    eng.end_box()
+    eng.solve(500, 100)
+    if frame == 0 or frame == 4999
+      sum_w = eng.rect_of(a).w + eng.rect_of(b).w + eng.rect_of(c).w + 8 + 16
+      t.assert_eq(sum_w, 500, "5000-frame invariant sum == 500")
+    end
+    frame += 1
+  end
+
+  eng.destroy()
+  eng.destroy()
+  # Post-destroy calls must be safe no-ops
+  eng.reset()
+  bad_h = eng.leaf_fixed(10.0.to_f32, 10.0.to_f32)
+  t.assert(!bad_h.is_valid(), "leaf after destroy returns invalid handle")
+  eng.solve(100, 100)
+  t.assert(!eng.hit_test(5, 5).is_valid(), "hit_test after destroy returns invalid")
+end
+
+# Adversarial bug-hunter tests for layout.hln (Infinity, I32 overflow, Grow(0) cross-axis)
+def test_layout_adversarial_inf_and_i32_overflow() -> Void
+  eng = layout_engine_default()
+  defer eng.destroy()
+
+  pinf = 1.0.to_f32 / 0.0.to_f32
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+
+  # 1. +Inf padding, gap, fixed size, min_w, and weight must NEVER produce negative dimensions (INT32_MIN)
+  _ = eng.begin_row(box_fill().pad_all(pinf).with_gap(pinf))
+    inf_fixed = eng.leaf(box_fixed(pinf, pinf))
+    inf_grow = eng.leaf(box_grow(pinf, 1.0.to_f32))
+    ok_grow = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(300, 100)
+
+  r_fix = eng.rect_of(inf_fixed)
+  r_ig = eng.rect_of(inf_grow)
+  r_og = eng.rect_of(ok_grow)
+  t.assert(r_fix.w >= 0 and r_fix.h >= 0, "+Inf fixed size non-negative")
+  t.assert(r_fix.x >= 0 and r_fix.y >= 0, "+Inf padding must not wrap x/y negative via fptosi INT32_MIN")
+  t.assert(r_ig.w >= 0 and r_og.w >= 0, "+Inf grow weight non-negative")
+
+  # 2. Huge finite gap causing I32 overflow in gap_px * (child_count - 1)
+  eng.reset()
+  _ = eng.begin_row(box_fill().with_gap(1000000000.0.to_f32))
+    g0 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g1 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g2 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+    g3 = eng.leaf(box_grow(1.0.to_f32, 1.0.to_f32))
+  eng.end_box()
+  eng.solve(400, 50)
+  # 3 gaps of 1e9 exceed 400px -> grow children must get 0px, NOT huge wrapped positive widths!
+  t.assert_eq(eng.rect_of(g0).w, 0, "huge gap must not overflow I32 and inflate grow child width")
+  _ = g1
+  _ = g2
+  _ = g3
+
+  # 3. Grow(0.0) / Grow(NaN) consistency across main axis vs cross axis
+  eng.reset()
+  _ = eng.begin_row(box_fill())
+    zero_g = eng.leaf(box_grow(0.0.to_f32, 0.0.to_f32))
+    nan_g = eng.leaf(box_grow(nan_v, nan_v))
+  eng.end_box()
+  eng.solve(200, 100)
+  t.assert_eq(eng.rect_of(zero_g).w, 0, "Grow(0) main axis is 0")
+  t.assert_eq(eng.rect_of(zero_g).h, 0, "Grow(0) cross axis should match main axis (0, not 100)")
+  t.assert_eq(eng.rect_of(nan_g).w, 0, "Grow(NaN) main axis is 0")
+  t.assert_eq(eng.rect_of(nan_g).h, 0, "Grow(NaN) cross axis should match main axis (0, not 100)")
+
+  # 4. layout_rect_contains I32 overflow safety
+  huge_r = layout_rect_new(2000000000, 0, 1000000000, 100)
+  t.assert(layout_rect_contains(huge_r, 2000000050, 50), "layout_rect_contains must not fail via I32 x+w overflow")
+end
+
+def test_app_tiny_invalid_dims_and_vstyle_resize() -> Void
+  # Invalid dimensions rejected cleanly without crash
+  for dims in [[0, 100], [100, 0], [-10, 100], [100, -10], [16385, 10], [10, 16385]]
+    bad_cfg = app.app_config_default("Bad").with_size(dims[0].to_i32, dims[1].to_i32).with_backend(app.AppBackend.software)
+    r = app.app_render_headless(bad_cfg, fn(_u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    end)
+    t.assert(!r.ok, "invalid headless dim rejected")
+    t.assert_eq(app.app_run(bad_cfg, fn(_u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    end), 1, "app_run rejects invalid dims before opening display")
+  end
+
+  # Tiny 1x1, 2x2, 16x16, 64x64 resize stress with full vstyle_app widget tree
+  ws = [640.to_i32, 1.to_i32, 2.to_i32, 16.to_i32, 64.to_i32, 320.to_i32]
+  hs = [440.to_i32, 1.to_i32, 2.to_i32, 16.to_i32, 64.to_i32, 200.to_i32]
+  dpis = [100.to_i32, 100.to_i32, 150.to_i32, 200.to_i32, 100.to_i32, 125.to_i32]
+
+  cfg = app.app_config_default("Tiny Stress").with_backend(app.AppBackend.software).with_theme_name("h-obsidian")
+  res = app.app_render_headless_sequence(cfg, ws, hs, dpis, fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
+    u.header_bar("hlgui", "Resize stress") do |bar|
+      bar.push_right(160)
+      bar.badge(frame.backend_name, u.theme.accent)
+    end
+    u.panel("Controls", 316) do |p|
+      p.heading("Count: #{frame.frame_index}")
+      p.hstack(36, 8) do |row|
+        _ = row.accent_button("+1")
+        _ = row.button("-1")
+      end
+      _ = p.slider("Level", 50.0.to_f32, 0.0.to_f32, 100.0.to_f32)
+      _ = p.toggle("Live", false)
+      p.progress_bar("Prog", 0.5.to_f32)
+      p.muted_label("#{frame.width}x#{frame.height}")
+    end
+  end)
+  t.assert(res.ok, "1x1..640x440 vstyle widget sequence rendered without crash")
+  t.assert_eq(res.frames_rendered, 6.to_u64, "all 6 resize frames rendered")
+  t.assert_eq(res.resized_frames, 5.to_u64, "all 5 resize transitions tracked")
+
+  # Invalid mid-sequence dimension fails cleanly
+  bad_seq = app.app_render_headless_sequence(cfg, [100.to_i32, 0.to_i32], [100.to_i32, 100.to_i32], [100.to_i32, 100.to_i32], fn(_u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+  end)
+  t.assert(!bad_seq.ok, "sequence with 0-width frame fails cleanly")
+
+  # Mismatched sequence lengths fail cleanly
+  mis_seq = app.app_render_headless_sequence(cfg, [100.to_i32], [100.to_i32, 100.to_i32], [100.to_i32], fn(_u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+  end)
+  t.assert(!mis_seq.ok, "mismatched sequence lengths fail cleanly")
+
+  # Scale & wait_ms edge values
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+  pinf = 1.0.to_f32 / 0.0.to_f32
+  ninf = -1.0.to_f32 / 0.0.to_f32
+  t.assert(app.app_clamp_ui_scale(nan_v) == 1.0.to_f32, "ui_scale NaN -> 1.0")
+  t.assert(app.app_clamp_ui_scale(pinf) == 4.0.to_f32, "ui_scale +Inf -> 4.0")
+  t.assert(app.app_clamp_ui_scale(ninf) == 1.0.to_f32, "ui_scale -Inf -> 1.0")
+
+  w_neg = app.app_compute_wait_ms(app.AppRedrawMode.continuous, true, false, 60, -5000)
+  t.assert(w_neg >= 0 and w_neg <= 16, "negative render_elapsed_ms must not inflate wait_ms beyond frame budget")
+end
+
+def test_app_font_size_and_pixel_analysis_checks() -> Void
+  # Verify whether cfg.font_size actually has any effect on rendering
+  cfg_small = app.app_config_default("FontSz").with_size(240, 120).with_backend(app.AppBackend.software).with_font_size(10)
+  cfg_big = app.app_config_default("FontSz").with_size(240, 120).with_backend(app.AppBackend.software).with_font_size(32)
+  r_small = app.app_render_headless(cfg_small, fn(u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    u.label("Font size test")
+  end)
+  r_big = app.app_render_headless(cfg_big, fn(u: Ptr[ui.Ui], _f: Ptr[app.AppFrame]) -> Void do
+    u.label("Font size test")
+  end)
+  t.assert(r_small.ok and r_big.ok, "both font_size renders succeed")
+  t.assert(r_small.checksum != r_big.checksum, "cfg.font_size(10) vs cfg.font_size(32) should affect rendered output (currently dead field!)")
+end
