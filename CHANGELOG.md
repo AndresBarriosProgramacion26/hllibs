@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- `hlqlora`: Guarded `test_lora_2layer_parity_grad_overfit_and_io` and `test_lora_q4k_rep_256_grad_check` in `tests/lora_grad_test.hln` with `open_tensor_gpu(-1, false)` so headless CI environments without a hardware Vulkan GPU skip cleanly, matching `test_rope_bwd_roundtrip_live`.
+
 ## 0.5.7
 
 ### Added

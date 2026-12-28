@@ -586,6 +586,12 @@ def test_rope_bwd_roundtrip_live() -> Void
 end
 
 def test_lora_2layer_parity_grad_overfit_and_io() -> Void
+  probe = hltgpu.open_tensor_gpu(-1, false)
+  if probe == nil
+    return
+  end
+  probe.destroy()
+
   dim: Usize = 32
   hdim: Usize = 64
   nh: Usize = 4
@@ -721,6 +727,12 @@ def test_lora_2layer_parity_grad_overfit_and_io() -> Void
 end
 
 def test_lora_q4k_rep_256_grad_check() -> Void
+  probe = hltgpu.open_tensor_gpu(-1, false)
+  if probe == nil
+    return
+  end
+  probe.destroy()
+
   dim: Usize = 256
   hdim: Usize = 256
   nh: Usize = 4
