@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_glob.
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/test" as t
+import "std/result" as result
+import "lib" as gl
+
+def test_glob_matching() -> Void
+  t.assert(gl.glob_match("*.hln", "main.hln"), "*.hln matches file")
+  t.assert(!gl.glob_match("*.hln", "src/main.hln"), "* does not cross /")
+  t.assert(gl.glob_match("src/**/*.hln", "src/main.hln"), "**/ matches zero dirs")
+  t.assert(gl.glob_match("src/**/*.hln", "src/a/b/main.hln"), "**/ matches nested dirs")
+  t.assert(gl.glob_match("**/*.o", "foo.o"), "leading **/ matches root")
+  t.assert(gl.glob_match("file?.txt", "file1.txt"), "? matches single char")
+  t.assert(!gl.glob_match("file?.txt", "file/.txt"), "? does not cross /")
+  t.assert(gl.glob_match("test_[a-c].hln", "test_b.hln"), "char range match")
+  t.assert(!gl.glob_match("test_[!a-c].hln", "test_b.hln"), "negated char range")
+  t.assert(gl.glob_match("test_[!a-c].hln", "test_z.hln"), "negated char range pass")
+  t.assert(gl.glob_match("a\\*b.txt", "a*b.txt"), "escaped star literal")
+  t.assert(!gl.glob_match("a\\*b.txt", "axxxb.txt"), "escaped star rejects wildcard")
+end
+
+def test_gitignore_rules() -> Void
+  gi = gl.parse_gitignore("# comment\n*.log\n!keep.log\nbuild/\n/root_only.txt\ndocs/*.tmp\n")
+  t.assert(gi.is_ignored("app.log", false), "*.log ignored")
+  t.assert(gi.is_ignored("sub/app.log", false), "nested *.log ignored")
+  t.assert(!gi.is_ignored("keep.log", false), "!keep.log unignored")
+  t.assert(gi.is_ignored("build", true), "build/ ignores dir")
+  t.assert(gi.is_ignored("build/out.o", false), "build/ ignores children")
+  t.assert(!gi.is_ignored("build", false), "build/ does not ignore file")
+  t.assert(gi.is_ignored("root_only.txt", false), "anchored root file ignored")
+  t.assert(!gi.is_ignored("sub/root_only.txt", false), "anchored root file not nested")
+  t.assert(gi.is_ignored("docs/a.tmp", false), "path rule matches")
+  t.assert(!gi.is_ignored("other/docs/a.tmp", false), "path rule anchored")
+end
+
+def test_glob_walk_tempdir() -> Void
+  base = path.join(fs.temp_dir(), "hl_glob_test_dir")
+  _ = fs.remove_all(base)
+  defer fs.remove_all(base)
+  t.assert(fs.mkdir_all(path.join(base, "src/sub")), "mkdir src/sub")
+  t.assert(fs.mkdir_all(path.join(base, "build")), "mkdir build")
+  t.assert(fs.write_file(path.join(base, "src/a.hln"), "a"), "write a.hln")
+  t.assert(fs.write_file(path.join(base, "src/sub/b.hln"), "b"), "write b.hln")
+  t.assert(fs.write_file(path.join(base, "src/ignore.log"), "x"), "write ignore.log")
+  t.assert(fs.write_file(path.join(base, "build/out.hln"), "c"), "write out.hln")
+
+  gi = gl.parse_gitignore("*.log\nbuild/\n")
+  match gl.glob_walk(base, "**/*.hln", gi)
+  when .ok(files)
+    t.assert_eq_i64(files.len.to_i64, 2, "2 non-ignored .hln files")
+    t.assert_eq_str(files[0], "src/a.hln", "first walked file")
+    t.assert_eq_str(files[1], "src/sub/b.hln", "second walked file")
+  when .err(e)
+    t.fail(e)
+  end
+end

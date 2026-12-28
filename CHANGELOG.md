@@ -2,8 +2,25 @@
 
 ## [Unreleased]
 
+## 0.5.7
+
 ### Added
+- `hl_math_big` (`0.1.0`): Added arbitrary-precision signed `BigInt` (base-`2^32` arithmetic, Knuth Algorithm D division, shifts, two's-complement bitwise ops, `modpow`, `gcd`, decimal/hex parse & format) and exact base-10 scaled `Decimal` (scientific notation parsing, `normalize`, `rescale`, `div_scale`, and 6 rounding modes).
+- `hl_diff` (`0.1.0`): Added Myers O((N+M)D) line diff, unified diff formatter/parser/patch applier, and 3-way merge (`merge3`) with conflict markers.
+- `hl_cron` (`0.1.0`): Added 5-field UTC cron expression parser (`@yearly`/`@daily`/etc., ranges, steps, lists, month/weekday names, Sunday `0`/`7`, Vixie DOM/DOW semantics), `matches_epoch`, and `next_fire`.
+- `hl_glob` (`0.1.0`): Added glob matcher (`*`, `?`, `**`, character classes, escapes), `.gitignore` rule matcher (negation, dir-only, anchoring), and recursive `walk_dir` / `glob_walk` over `std/fs`.
+- `hl_prop` (`0.1.0`): Added deterministic SplitMix64/xoshiro256** property-based testing PRNG, generators, `for_all_*` runners, greedy shrinking, and seed replay.
+- `hl_metrics` (`0.1.0`): Added `Counter`, `Gauge`, `Histogram`, Prometheus text exposition formatter, and W3C Trace Context (`traceparent`/`tracestate`) parser and generator.
+- `hl_mime` (`0.1.0`): Added RFC 2045/2046 MIME header parsing/folding with CRLF rejection, quoted-printable encode/decode, boundary-checked multipart encode/decode, and RFC 5322 email message builder.
+- `hl_svg` (`0.1.0`): Added typed SVG scene builder and XML-escaped serializer/parser built on `hl_xml`.
+- `hl_pdf` (`0.1.0`): Added multi-page PDF 1.4 writer with Base-14 Type1 fonts, vector primitives, RGB image XObjects, string escaping, and exact byte-offset `xref` table generation.
+- `hl_auth` (`0.1.0`): Added JWT/JWS (`HS256`, `HS512`, `EdDSA`) built on `hl_crypto` with `alg: none` and algorithm-confusion rejection, claims validation, JWKS parsing, RFC 4226/6238 HOTP/TOTP, and RFC 7636 PKCE S256 helpers.
+- `hl_dns` (`0.1.0`): Added RFC 1035 DNS wire codec (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `SRV`, `NS`, `PTR`) with compression-pointer loop guards, `/etc/resolv.conf` parsing, and UDP client with TCP fallback on `TC=1`.
+- `hl_pg` (`0.1.0`): Added PostgreSQL v3 wire framing, `SSLRequest` + `std/tls` upgrade, cleartext and SCRAM-SHA-256 (RFC 5802/7677) auth via `hl_crypto`, simple and extended (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) query APIs, typed row decoding, and literal escaping.
 - `hlqlora` (`0.1.0`): Added pure-H Vulkan LoRA/QLoRA SFT fine-tuning library and CLI package (`src/lib.hln`, `src/main.hln`, `src/math_rng.hln`, `src/sft_data.hln`, `src/lora_train.hln`, `tests/lora_grad_test.hln`) supporting frozen `Q4_K_REP`/`Q8_K_REP`/`F32` base weights, FP32 rank-r adapters, ChatML assistant-only `-100` masking, batched per-layer submissions, VRAM-budgeted activation caching with recompute fallback, automatic `VK_KHR_cooperative_matrix` WMMA acceleration, chunked cross-entropy, fused AdamW, and atomic `.safetensors` export. Added `hlqlora` to `Makefile` `PACKAGES`.
+
+### Changed
+- Bumped `h.toml` version to `0.5.7` and regenerated `hllibs.sig` (`45 packages, 199 modules, 9,411 symbols`) via `make sig`.
 
 ## 0.5.6
 

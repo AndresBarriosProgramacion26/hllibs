@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_dns (wire codec, compression loop guard, resolv.conf, loopback UDP mock).
+
+import "std/net" as net
+import "std/test" as t
+import "std/thread" as thread
+import "std/result" as result
+import "lib" as dns
+
+def str_to_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def test_dns_wire_codec_and_records() -> Void
+  match dns.encode_response_a(0x1234, "example.invalid", 300, 192, 0, 2, 10)
+  when .ok(pkt)
+    match dns.decode_message(pkt.as_slice)
+    when .ok(msg)
+      t.assert_eq_u64(msg.header.id.to_u64, 0x1234, "header id")
+      t.assert(msg.header.is_response(), "QR=1 response")
+      t.assert_eq_i64(msg.answers.len.to_i64, 1, "1 answer")
+      t.assert_eq_str(msg.answers[0].name, "example.invalid", "compressed owner name")
+      t.assert_eq_str(msg.answers[0].ipv4, "192.0.2.10", "decoded A ipv4")
+      t.assert_eq_u64(msg.answers[0].ttl.to_u64, 300, "ttl 300")
+    when .err(e)
+      t.fail(e)
+    end
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Reject self-referential compression pointer loop at offset 12.
+  loop_pkt: Array[U8] = [
+    0x00, 0x01, 0x01, 0x00,
+    0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0xc0, 0x0c,
+    0x00, 0x01, 0x00, 0x01
+  ]
+  match dns.decode_message(loop_pkt.as_slice)
+  when .ok(_)
+    t.fail("expected compression loop error")
+  when .err(_)
+    t.assert(true, "compression pointer loop rejected")
+  end
+end
+
+def test_resolv_conf_parser() -> Void
+  txt = "# comment\n; semicolon\nnameserver 192.0.2.53\nsearch local\nnameserver 198.51.100.53\n"
+  ns = dns.parse_resolv_conf(txt)
+  t.assert_eq_i64(ns.len.to_i64, 2, "2 nameservers")
+  t.assert_eq_str(ns[0], "192.0.2.53", "first ns")
+  t.assert_eq_str(ns[1], "198.51.100.53", "second ns")
+end
+
+def test_dns_loopback_udp_mock() -> Void
+  # Single-shot loopback UDP mock server (avoids external network).
+  srv_sock_res = net.udp_bind("127.0.0.1", 0)
+  match srv_sock_res
+  when .err(e)
+    t.fail(e)
+    return
+  when .ok(srv)
+    port = srv.local_port()
+    cli_sock = match net.udp_bind("127.0.0.1", 0)
+    when .ok(s)
+      s
+    when .err(e)
+      srv.close()
+      t.fail(e)
+      return
+    end
+    cli_port = cli_sock.local_port()
+    _ = srv.set_timeout_ms(1000)
+    _ = cli_sock.set_timeout_ms(1000)
+    q = match dns.encode_query(0x4242, "host.example.invalid", dns.qtype_a())
+    when .ok(b)
+      b
+    when .err(e)
+      cli_sock.close()
+      srv.close()
+      t.fail(e)
+      return
+    end
+    _ = cli_sock.send_to("127.0.0.1", port, String.from_bytes(q.as_slice.ptr, q.len))
+    match srv.recv(1024)
+    when .ok(req_s)
+      req_b = str_to_bytes(req_s)
+      match dns.decode_message(req_b.as_slice)
+      when .ok(req)
+        t.assert_eq_u64(req.header.id.to_u64, 0x4242, "mock got id")
+        t.assert_eq_str(req.questions[0].name, "host.example.invalid", "mock got name")
+        match dns.encode_response_a(req.header.id, req.questions[0].name, 60, 127, 0, 0, 1)
+        when .ok(resp)
+          _ = srv.send_to("127.0.0.1", cli_port, String.from_bytes(resp.as_slice.ptr, resp.len))
+        when .err(e)
+          t.fail(e)
+        end
+      when .err(e)
+        t.fail(e)
+      end
+    when .err(e)
+      t.fail(e)
+    end
+    match cli_sock.recv(1024)
+    when .ok(ans_s)
+      ans_b = str_to_bytes(ans_s)
+      match dns.decode_message(ans_b.as_slice)
+      when .ok(ans)
+        t.assert_eq_str(ans.answers[0].ipv4, "127.0.0.1", "loopback A reply")
+      when .err(e)
+        t.fail(e)
+      end
+    when .err(e)
+      t.fail(e)
+    end
+    cli_sock.close()
+    srv.close()
+  end
+end

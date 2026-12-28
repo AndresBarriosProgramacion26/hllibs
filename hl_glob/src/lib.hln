@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Glob pattern matcher, .gitignore rule engine, and recursive directory walker.
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/result" as result
+import "std/str" as str
+
+struct CharClassMatch
+  matched: Bool
+  next_pos: Usize
+end
+
+priv def match_char_class(pat: String, start: Usize, ch: U8) -> CharClassMatch?
+  if start >= pat.len or pat[start] != 91
+    return nil
+  end
+  i = start + 1
+  if i >= pat.len
+    return nil
+  end
+  negate = false
+  if pat[i] == 33 or pat[i] == 94
+    negate = true
+    i += 1
+  end
+  matched = false
+  first = true
+  while i < pat.len and (first or pat[i] != 93)
+    first = false
+    c = pat[i]
+    if c == 92 and i + 1 < pat.len
+      i += 1
+      c = pat[i]
+    end
+    if i + 2 < pat.len and pat[i + 1] == 45 and pat[i + 2] != 93
+      hi = pat[i + 2]
+      i += 3
+      if ch >= c and ch <= hi
+        matched = true
+      end
+    else
+      if ch == c
+        matched = true
+      end
+      i += 1
+    end
+  end
+  if i >= pat.len or pat[i] != 93
+    return nil
+  end
+  if negate
+    matched = !matched
+  end
+  CharClassMatch { matched: matched, next_pos: i + 1 }
+end
+
+priv def glob_match_at(pat: String, pi: Usize, text: String, ti: Usize, star_slash: Bool) -> Bool
+  p = pi
+  t = ti
+  while p < pat.len
+    ch = pat[p]
+    if ch == 42
+      if !star_slash and p + 1 < pat.len and pat[p + 1] == 42
+        # Collapse consecutive '*' characters.
+        np = p + 2
+        while np < pat.len and pat[np] == 42
+          np += 1
+        end
+        # Special case: "**/" may match zero directories.
+        if np < pat.len and pat[np] == 47
+          np_skip = np + 1
+          if glob_match_at(pat, np_skip, text, t, star_slash)
+            return true
+          end
+        end
+        k = t
+        while k <= text.len
+          if glob_match_at(pat, np, text, k, star_slash)
+            return true
+          end
+          k += 1
+        end
+        return false
+      end
+      # Single '*' matches any bytes except '/'.
+      np = p + 1
+      while np < pat.len and pat[np] == 42
+        np += 1
+      end
+      k = t
+      while k <= text.len
+        if glob_match_at(pat, np, text, k, star_slash)
+          return true
+        end
+        if k == text.len or text[k] == 47
+          break
+        end
+        k += 1
+      end
+      return false
+    elsif ch == 63
+      if t >= text.len or (!star_slash and text[t] == 47)
+        return false
+      end
+      p += 1
+      t += 1
+    elsif ch == 91
+      if t >= text.len or (!star_slash and text[t] == 47)
+        return false
+      end
+      ccm = match_char_class(pat, p, text[t])
+      if ccm != nil
+        if !ccm.matched
+          return false
+        end
+        p = ccm.next_pos
+        t += 1
+      else
+        if pat[p] != text[t]
+          return false
+        end
+        p += 1
+        t += 1
+      end
+    elsif ch == 92 and p + 1 < pat.len
+      p += 1
+      if t >= text.len or pat[p] != text[t]
+        return false
+      end
+      p += 1
+      t += 1
+    else
+      if t >= text.len or ch != text[t]
+        return false
+      end
+      p += 1
+      t += 1
+    end
+  end
+  t == text.len
+end
+
+def glob_match(pattern: String, text: String) -> Bool
+  glob_match_at(pattern, 0, text, 0, false)
+end
+
+def normalize_slashes(p: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  if p.len >= 2 and p[0] == 46 and (p[1] == 47 or p[1] == 92)
+    i = 2
+  end
+  while i < p.len
+    if p[i] == 92
+      buf.push(47)
+    else
+      buf.push(p[i])
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return ""
+  end
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+def glob_match_path(pattern: String, p: String) -> Bool
+  glob_match(normalize_slashes(pattern), normalize_slashes(p))
+end
+
+struct GitignoreRule
+  pattern: String
+  negated: Bool
+  dir_only: Bool
+  anchored: Bool
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  a = start
+  b = end_i
+  if a > s.len
+    a = s.len
+  end
+  if b > s.len
+    b = s.len
+  end
+  if b <= a
+    return ""
+  end
+  sl = s.slice(a, b)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+priv def trim_gitignore_line(raw: String) -> String
+  end_i = raw.len
+  while end_i > 0 and raw[end_i - 1] == 13
+    end_i -= 1
+  end
+  while end_i > 0 and (raw[end_i - 1] == 32 or raw[end_i - 1] == 9)
+    # Keep trailing space if escaped with an odd number of backslashes.
+    bs: Usize = 0
+    k = end_i - 1
+    while k > 0 and raw[k - 1] == 92
+      bs += 1
+      k -= 1
+    end
+    if (bs % 2) == 1
+      break
+    end
+    end_i -= 1
+  end
+  substr(raw, 0, end_i)
+end
+
+class GitignoreMatcher
+  rules: Array[GitignoreRule]
+
+  def initialize()
+    @rules = Array[GitignoreRule].new()
+  end
+
+  def add_pattern(raw_line: String) -> Void
+    line = trim_gitignore_line(raw_line)
+    if line.len == 0
+      return
+    end
+    if line[0] == 35
+      return
+    end
+    negated = false
+    start: Usize = 0
+    if line[0] == 33
+      negated = true
+      start = 1
+    elsif line.len >= 2 and line[0] == 92 and (line[1] == 35 or line[1] == 33)
+      start = 1
+    end
+    pat = substr(line, start, line.len)
+    if pat.len == 0
+      return
+    end
+    dir_only = false
+    if pat[pat.len - 1] == 47
+      dir_only = true
+      pat = substr(pat, 0, pat.len - 1)
+    end
+    if pat.len == 0
+      return
+    end
+    anchored = false
+    if pat[0] == 47
+      anchored = true
+      pat = substr(pat, 1, pat.len)
+    elsif str.contains(pat, "/")
+      anchored = true
+    end
+    @rules.push(GitignoreRule { pattern: pat, negated: negated, dir_only: dir_only, anchored: anchored })
+  end
+
+  def add_text(gitignore_content: String) -> Void
+    lines = str.split(gitignore_content, 10)
+    i: Usize = 0
+    while i < lines.len
+      self.add_pattern(lines[i])
+      i += 1
+    end
+  end
+
+  def is_ignored(rel_path: String, is_dir: Bool = false) -> Bool
+    norm = normalize_slashes(rel_path)
+    while norm.len > 0 and norm[0] == 47
+      norm = substr(norm, 1, norm.len)
+    end
+    while norm.len > 0 and norm[norm.len - 1] == 47
+      norm = substr(norm, 0, norm.len - 1)
+    end
+    if norm.len == 0
+      return false
+    end
+    base = path.basename(norm)
+    ignored = false
+    i: Usize = 0
+    while i < @rules.len
+      r = @rules[i]
+      if r.dir_only and !is_dir
+        # Check if any parent directory segment matches this dir-only rule.
+        parts = str.split(norm, 47)
+        matched_parent = false
+        if parts.len > 1
+          prefix = ""
+          j: Usize = 0
+          while j + 1 < parts.len
+            if j == 0
+              prefix = parts[j]
+            else
+              prefix = prefix + "/" + parts[j]
+            end
+            if r.anchored
+              if glob_match(r.pattern, prefix)
+                matched_parent = true
+                break
+              end
+            else
+              if glob_match(r.pattern, parts[j])
+                matched_parent = true
+                break
+              end
+            end
+            j += 1
+          end
+        end
+        if matched_parent
+          ignored = !r.negated
+        end
+      else
+        matched = false
+        if r.anchored
+          matched = glob_match(r.pattern, norm)
+        else
+          matched = glob_match(r.pattern, base)
+        end
+        if matched
+          ignored = !r.negated
+        end
+      end
+      i += 1
+    end
+    ignored
+  end
+end
+
+def parse_gitignore(content: String) -> GitignoreMatcher
+  m = GitignoreMatcher.new()
+  m.add_text(content)
+  m
+end
+
+priv def walk_rec(root: String, rel: String, gi: GitignoreMatcher?, out: Array[String]) -> Result[Bool, String]
+  full = root
+  if rel.len > 0
+    full = path.join(root, rel)
+  end
+  entries = fs.list_dir(full)?
+  i: Usize = 0
+  while i < entries.len
+    ent = entries[i]
+    if ent.name != "." and ent.name != ".."
+      child_rel = ent.name
+      if rel.len > 0
+        child_rel = rel + "/" + ent.name
+      end
+      is_d = ent.kind == fs.DirEntryKind.dir
+      skip = false
+      if gi != nil
+        if gi.is_ignored(child_rel, is_d)
+          skip = true
+        end
+      end
+      if !skip
+        if is_d
+          walk_rec(root, child_rel, gi, out)?
+        else
+          out.push(child_rel)
+        end
+      end
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def walk_dir(root: String, gi: GitignoreMatcher? = nil) -> Result[Array[String], String]
+  out = Array[String].new()
+  walk_rec(root, "", gi, out)?
+  Result[Array[String], String].ok(out)
+end
+
+def glob_walk(root: String, pattern: String, gi: GitignoreMatcher? = nil) -> Result[Array[String], String]
+  all = walk_dir(root, gi)?
+  norm_pat = normalize_slashes(pattern)
+  out = Array[String].new()
+  i: Usize = 0
+  while i < all.len
+    if glob_match(norm_pat, all[i])
+      out.push(all[i])
+    end
+    i += 1
+  end
+  Result[Array[String], String].ok(out)
+end

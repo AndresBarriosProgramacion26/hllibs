@@ -1,0 +1,1293 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Arbitrary-precision signed integers (BigInt) and exact scaled base-10 Decimal.
+
+import "std/result" as result
+
+priv const limb_base: U64 = 4294967296
+
+class BigInt
+  neg: Bool
+  limbs: Array[U32]
+
+  def initialize(@neg: Bool, @limbs: Array[U32])
+    self.normalize()
+  end
+
+  def normalize() -> Void
+    while @limbs.len > 0 and @limbs[@limbs.len - 1] == 0
+      _ = @limbs.pop()
+    end
+    if @limbs.len == 0
+      @neg = false
+    end
+  end
+
+  def clone() -> BigInt
+    out = Array[U32].new()
+    i: Usize = 0
+    while i < @limbs.len
+      out.push(@limbs[i])
+      i += 1
+    end
+    BigInt.new(@neg, out)
+  end
+
+  def is_zero() -> Bool
+    @limbs.len == 0
+  end
+
+  def is_neg() -> Bool
+    @neg and @limbs.len > 0
+  end
+
+  def is_pos() -> Bool
+    !@neg and @limbs.len > 0
+  end
+
+  def is_odd() -> Bool
+    @limbs.len > 0 and (@limbs[0] & 1) == 1
+  end
+
+  def negate() -> BigInt
+    if @limbs.len == 0
+      return big_zero()
+    end
+    c = self.clone()
+    c.neg = !c.neg
+    c
+  end
+
+  def abs() -> BigInt
+    c = self.clone()
+    c.neg = false
+    c
+  end
+
+  def cmp_mag(other: BigInt) -> I32
+    if @limbs.len < other.limbs.len
+      return -1
+    elsif @limbs.len > other.limbs.len
+      return 1
+    end
+    i = @limbs.len
+    while i > 0
+      i -= 1
+      a = @limbs[i]
+      b = other.limbs[i]
+      if a < b
+        return -1
+      elsif a > b
+        return 1
+      end
+    end
+    0
+  end
+
+  def cmp(other: BigInt) -> I32
+    if @limbs.len == 0 and other.limbs.len == 0
+      return 0
+    end
+    if @neg and !other.neg
+      return -1
+    elsif !@neg and other.neg
+      return 1
+    end
+    m = self.cmp_mag(other)
+    if @neg
+      return -m
+    end
+    m
+  end
+
+  def ==(other: BigInt) -> Bool
+    self.cmp(other) == 0
+  end
+
+  def !=(other: BigInt) -> Bool
+    self.cmp(other) != 0
+  end
+
+  def <(other: BigInt) -> Bool
+    self.cmp(other) < 0
+  end
+
+  def <=(other: BigInt) -> Bool
+    self.cmp(other) <= 0
+  end
+
+  def >(other: BigInt) -> Bool
+    self.cmp(other) > 0
+  end
+
+  def >=(other: BigInt) -> Bool
+    self.cmp(other) >= 0
+  end
+
+  def bit_len() -> Usize
+    if @limbs.len == 0
+      return 0
+    end
+    top = @limbs[@limbs.len - 1]
+    bits: Usize = (@limbs.len - 1) * 32
+    v = top
+    while v > 0
+      bits += 1
+      v = v >> 1
+    end
+    bits
+  end
+
+  def get_bit(idx: Usize) -> Bool
+    wi = idx / 32
+    bi = (idx % 32).to_u32
+    if wi >= @limbs.len
+      return false
+    end
+    ((@limbs[wi] >> bi) & 1) == 1
+  end
+
+  def to_u64() -> U64?
+    if @neg or @limbs.len > 2
+      return nil
+    end
+    if @limbs.len == 0
+      return 0.to_u64
+    elsif @limbs.len == 1
+      return @limbs[0].to_u64
+    end
+    (@limbs[1].to_u64 << 32) | @limbs[0].to_u64
+  end
+
+  def to_i64() -> I64?
+    if @limbs.len > 2
+      return nil
+    end
+    mag: U64 = 0
+    if @limbs.len >= 1
+      mag = @limbs[0].to_u64
+    end
+    if @limbs.len == 2
+      mag = mag | (@limbs[1].to_u64 << 32)
+    end
+    if !@neg
+      if mag > 9223372036854775807
+        return nil
+      end
+      return mag.to_i64
+    end
+    if mag > 9223372036854775808
+      return nil
+    end
+    if mag == 9223372036854775808
+      return -9223372036854775807 - 1
+    end
+    -(mag.to_i64)
+  end
+
+  def add(other: BigInt) -> BigInt
+    if @neg == other.neg
+      return BigInt.new(@neg, add_mag(@limbs, other.limbs))
+    end
+    c = self.cmp_mag(other)
+    if c == 0
+      return big_zero()
+    elsif c > 0
+      return BigInt.new(@neg, sub_mag(@limbs, other.limbs))
+    end
+    BigInt.new(other.neg, sub_mag(other.limbs, @limbs))
+  end
+
+  def sub(other: BigInt) -> BigInt
+    if other.is_zero()
+      return self.clone()
+    end
+    self.add(other.negate())
+  end
+
+  def mul(other: BigInt) -> BigInt
+    if @limbs.len == 0 or other.limbs.len == 0
+      return big_zero()
+    end
+    BigInt.new(@neg != other.neg, mul_mag(@limbs, other.limbs))
+  end
+
+  def divmod(other: BigInt) -> Result[BigDivMod, String]
+    if other.is_zero()
+      return Result[BigDivMod, String].err("division by zero")
+    end
+    if self.is_zero()
+      return Result[BigDivMod, String].ok(BigDivMod.new(big_zero(), big_zero()))
+    end
+    qr = divmod_mag(@limbs, other.limbs)
+    q = BigInt.new(@neg != other.neg, qr.quot)
+    r = BigInt.new(@neg, qr.rem)
+    Result[BigDivMod, String].ok(BigDivMod.new(q, r))
+  end
+
+  def div(other: BigInt) -> Result[BigInt, String]
+    dm = self.divmod(other)?
+    Result[BigInt, String].ok(dm.quot)
+  end
+
+  def rem(other: BigInt) -> Result[BigInt, String]
+    dm = self.divmod(other)?
+    Result[BigInt, String].ok(dm.rem)
+  end
+
+  def shl(bits: Usize) -> BigInt
+    if @limbs.len == 0 or bits == 0
+      return self.clone()
+    end
+    BigInt.new(@neg, shl_mag(@limbs, bits))
+  end
+
+  def shr(bits: Usize) -> BigInt
+    if @limbs.len == 0 or bits == 0
+      return self.clone()
+    end
+    BigInt.new(@neg, shr_mag(@limbs, bits))
+  end
+
+  def bit_and(other: BigInt) -> BigInt
+    n = @limbs.len
+    if other.limbs.len > n
+      n = other.limbs.len
+    end
+    if n == 0
+      return big_zero()
+    end
+    a_tc = to_twos_comp_limbs(self, n + 1)
+    b_tc = to_twos_comp_limbs(other, n + 1)
+    res = Array[U32].new()
+    i: Usize = 0
+    while i < n + 1
+      res.push(a_tc[i] & b_tc[i])
+      i += 1
+    end
+    from_twos_comp_limbs(res)
+  end
+
+  def bit_or(other: BigInt) -> BigInt
+    n = @limbs.len
+    if other.limbs.len > n
+      n = other.limbs.len
+    end
+    if n == 0
+      return big_zero()
+    end
+    a_tc = to_twos_comp_limbs(self, n + 1)
+    b_tc = to_twos_comp_limbs(other, n + 1)
+    res = Array[U32].new()
+    i: Usize = 0
+    while i < n + 1
+      res.push(a_tc[i] | b_tc[i])
+      i += 1
+    end
+    from_twos_comp_limbs(res)
+  end
+
+  def bit_xor(other: BigInt) -> BigInt
+    n = @limbs.len
+    if other.limbs.len > n
+      n = other.limbs.len
+    end
+    if n == 0
+      return big_zero()
+    end
+    a_tc = to_twos_comp_limbs(self, n + 1)
+    b_tc = to_twos_comp_limbs(other, n + 1)
+    res = Array[U32].new()
+    i: Usize = 0
+    while i < n + 1
+      res.push(a_tc[i] ^ b_tc[i])
+      i += 1
+    end
+    from_twos_comp_limbs(res)
+  end
+
+  def pow(exp: U64) -> BigInt
+    res = big_one()
+    base = self.clone()
+    e = exp
+    while e > 0
+      if (e & 1) == 1
+        res = res.mul(base)
+      end
+      e = e >> 1
+      if e > 0
+        base = base.mul(base)
+      end
+    end
+    res
+  end
+
+  def modpow(exp: BigInt, modulus: BigInt) -> Result[BigInt, String]
+    if modulus.is_zero() or modulus.is_neg()
+      return Result[BigInt, String].err("modulus must be positive")
+    end
+    if exp.is_neg()
+      return Result[BigInt, String].err("negative exponent not supported")
+    end
+    if modulus.cmp(big_one()) == 0
+      return Result[BigInt, String].ok(big_zero())
+    end
+    # Normalize base to [0, modulus).
+    b_dm = self.divmod(modulus)?
+    base = b_dm.rem
+    if base.is_neg()
+      base = base.add(modulus)
+    end
+    res = big_one()
+    nbits = exp.bit_len()
+    i: Usize = 0
+    while i < nbits
+      if exp.get_bit(i)
+        p = res.mul(base)
+        dm = p.divmod(modulus)?
+        res = dm.rem
+      end
+      i += 1
+      if i < nbits
+        sq = base.mul(base)
+        dm2 = sq.divmod(modulus)?
+        base = dm2.rem
+      end
+    end
+    Result[BigInt, String].ok(res)
+  end
+
+  def gcd(other: BigInt) -> BigInt
+    a = self.abs()
+    b = other.abs()
+    while !b.is_zero()
+      dm = divmod_mag(a.limbs, b.limbs)
+      a = b
+      b = BigInt.new(false, dm.rem)
+    end
+    a
+  end
+
+  def to_dec() -> String
+    if @limbs.len == 0
+      return "0"
+    end
+    cur = clone_limbs(@limbs)
+    digits = Array[U8].new()
+    while cur.len > 0
+      dr = div_rem_u32_mag(cur, 1000000000)
+      cur = dr.quot
+      chunk = dr.rem
+      if cur.len == 0
+        while chunk > 0
+          d = (chunk % 10).to_u8
+          digits.push(48 + d)
+          chunk = chunk / 10
+        end
+      else
+        k: I32 = 0
+        while k < 9
+          d = (chunk % 10).to_u8
+          digits.push(48 + d)
+          chunk = chunk / 10
+          k += 1
+        end
+      end
+    end
+    if @neg
+      digits.push(45)
+    end
+    reverse_bytes_to_str(digits)
+  end
+
+  def to_hex(prefix: Bool = false) -> String
+    if @limbs.len == 0
+      if prefix
+        return "0x0"
+      end
+      return "0"
+    end
+    out = Array[U8].new()
+    if @neg
+      out.push(45)
+    end
+    if prefix
+      out.push(48)
+      out.push(120)
+    end
+    i = @limbs.len
+    first = true
+    while i > 0
+      i -= 1
+      w = @limbs[i]
+      s: I32 = 28
+      while s >= 0
+        nib = ((w >> s.to_u32) & 15).to_u8
+        if !first or nib != 0
+          first = false
+          if nib < 10
+            out.push(48 + nib)
+          else
+            out.push(87 + nib)
+          end
+        end
+        s -= 4
+      end
+    end
+    String.from_bytes(out.as_slice.ptr, out.len)
+  end
+end
+
+struct BigDivMod
+  quot: BigInt
+  rem: BigInt
+end
+
+priv struct MagDivMod
+  quot: Array[U32]
+  rem: Array[U32]
+end
+
+priv struct MagDivU32
+  quot: Array[U32]
+  rem: U32
+end
+
+priv def clone_limbs(src: Array[U32]) -> Array[U32]
+  out = Array[U32].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+  out
+end
+
+priv def trim_limbs(xs: Array[U32]) -> Void
+  while xs.len > 0 and xs[xs.len - 1] == 0
+    _ = xs.pop()
+  end
+end
+
+priv def cmp_limbs(a: Array[U32], b: Array[U32]) -> I32
+  if a.len < b.len
+    return -1
+  elsif a.len > b.len
+    return 1
+  end
+  i = a.len
+  while i > 0
+    i -= 1
+    if a[i] < b[i]
+      return -1
+    elsif a[i] > b[i]
+      return 1
+    end
+  end
+  0
+end
+
+priv def add_mag(a: Array[U32], b: Array[U32]) -> Array[U32]
+  n = a.len
+  if b.len > n
+    n = b.len
+  end
+  out = Array[U32].new()
+  carry: U64 = 0
+  i: Usize = 0
+  while i < n
+    sum = carry
+    if i < a.len
+      sum += a[i].to_u64
+    end
+    if i < b.len
+      sum += b[i].to_u64
+    end
+    out.push((sum & 0xffffffff).to_u32)
+    carry = sum >> 32
+    i += 1
+  end
+  if carry > 0
+    out.push(carry.to_u32)
+  end
+  out
+end
+
+# Precondition: a >= b in magnitude.
+priv def sub_mag(a: Array[U32], b: Array[U32]) -> Array[U32]
+  out = Array[U32].new()
+  borrow: U64 = 0
+  i: Usize = 0
+  while i < a.len
+    av = a[i].to_u64
+    bv: U64 = 0
+    if i < b.len
+      bv = b[i].to_u64
+    end
+    sub_v = bv + borrow
+    if av >= sub_v
+      out.push((av - sub_v).to_u32)
+      borrow = 0
+    else
+      out.push((av + limb_base - sub_v).to_u32)
+      borrow = 1
+    end
+    i += 1
+  end
+  trim_limbs(out)
+  out
+end
+
+priv def mul_mag(a: Array[U32], b: Array[U32]) -> Array[U32]
+  out = Array[U32].new()
+  total = a.len + b.len
+  k: Usize = 0
+  while k < total
+    out.push(0)
+    k += 1
+  end
+  i: Usize = 0
+  while i < a.len
+    carry: U64 = 0
+    ai = a[i].to_u64
+    j: Usize = 0
+    while j < b.len
+      prod = ai * b[j].to_u64 + out[i + j].to_u64 + carry
+      out[i + j] = (prod & 0xffffffff).to_u32
+      carry = prod >> 32
+      j += 1
+    end
+    out[i + b.len] = (out[i + b.len].to_u64 + carry).to_u32
+    i += 1
+  end
+  trim_limbs(out)
+  out
+end
+
+priv def mul_u32_mag(a: Array[U32], m: U32) -> Array[U32]
+  if a.len == 0 or m == 0
+    return Array[U32].new()
+  end
+  out = Array[U32].new()
+  carry: U64 = 0
+  mu = m.to_u64
+  i: Usize = 0
+  while i < a.len
+    p = a[i].to_u64 * mu + carry
+    out.push((p & 0xffffffff).to_u32)
+    carry = p >> 32
+    i += 1
+  end
+  if carry > 0
+    out.push(carry.to_u32)
+  end
+  out
+end
+
+priv def div_rem_u32_mag(a: Array[U32], d: U32) -> MagDivU32
+  q = Array[U32].new()
+  k: Usize = 0
+  while k < a.len
+    q.push(0)
+    k += 1
+  end
+  rem: U64 = 0
+  du = d.to_u64
+  i = a.len
+  while i > 0
+    i -= 1
+    cur = (rem << 32) | a[i].to_u64
+    q[i] = (cur / du).to_u32
+    rem = cur % du
+  end
+  trim_limbs(q)
+  MagDivU32 { quot: q, rem: rem.to_u32 }
+end
+
+priv def shl_mag(a: Array[U32], bits: Usize) -> Array[U32]
+  word_shift = bits / 32
+  bit_shift = (bits % 32).to_u32
+  out = Array[U32].new()
+  k: Usize = 0
+  while k < word_shift
+    out.push(0)
+    k += 1
+  end
+  if bit_shift == 0
+    i: Usize = 0
+    while i < a.len
+      out.push(a[i])
+      i += 1
+    end
+    return out
+  end
+  rshift = 32 - bit_shift
+  carry: U32 = 0
+  i: Usize = 0
+  while i < a.len
+    w = a[i]
+    out.push((w << bit_shift) | carry)
+    carry = w >> rshift
+    i += 1
+  end
+  if carry > 0
+    out.push(carry)
+  end
+  out
+end
+
+priv def shr_mag(a: Array[U32], bits: Usize) -> Array[U32]
+  word_shift = bits / 32
+  if word_shift >= a.len
+    return Array[U32].new()
+  end
+  bit_shift = (bits % 32).to_u32
+  out = Array[U32].new()
+  if bit_shift == 0
+    i = word_shift
+    while i < a.len
+      out.push(a[i])
+      i += 1
+    end
+    trim_limbs(out)
+    return out
+  end
+  lshift = 32 - bit_shift
+  i = word_shift
+  while i < a.len
+    lo = a[i] >> bit_shift
+    hi: U32 = 0
+    if i + 1 < a.len
+      hi = a[i + 1] << lshift
+    end
+    out.push(lo | hi)
+    i += 1
+  end
+  trim_limbs(out)
+  out
+end
+
+# Knuth Algorithm D (TAOCP Vol. 2, 4.3.1) for base-2^32 unsigned limbs.
+priv def divmod_mag(u_in: Array[U32], v_in: Array[U32]) -> MagDivMod
+  c = cmp_limbs(u_in, v_in)
+  if c < 0
+    return MagDivMod { quot: Array[U32].new(), rem: clone_limbs(u_in) }
+  elsif c == 0
+    one = Array[U32].new()
+    one.push(1)
+    return MagDivMod { quot: one, rem: Array[U32].new() }
+  end
+  if v_in.len == 1
+    dr = div_rem_u32_mag(u_in, v_in[0])
+    r = Array[U32].new()
+    if dr.rem > 0
+      r.push(dr.rem)
+    end
+    return MagDivMod { quot: dr.quot, rem: r }
+  end
+
+  n = v_in.len
+  m = u_in.len - n
+  # Normalize so top limb of v has its MSB set.
+  top = v_in[n - 1]
+  shift: Usize = 0
+  t = top
+  while (t & 0x80000000) == 0
+    shift += 1
+    t = t << 1
+  end
+
+  v = shl_mag(v_in, shift)
+  u = shl_mag(u_in, shift)
+  while u.len <= m + n
+    u.push(0)
+  end
+
+  q = Array[U32].new()
+  k: Usize = 0
+  while k <= m
+    q.push(0)
+    k += 1
+  end
+
+  v_top = v[n - 1].to_u64
+  v_sec = v[n - 2].to_u64
+  j = m + 1
+  while j > 0
+    j -= 1
+    num = (u[j + n].to_u64 << 32) | u[j + n - 1].to_u64
+    qhat = num / v_top
+    rhat = num % v_top
+    while qhat >= limb_base or qhat * v_sec > ((rhat << 32) | u[j + n - 2].to_u64)
+      qhat -= 1
+      rhat += v_top
+      if rhat >= limb_base
+        break
+      end
+    end
+
+    # Multiply and subtract qhat * v from u[j .. j + n].
+    borrow: U64 = 0
+    i: Usize = 0
+    while i < n
+      p = qhat * v[i].to_u64
+      p_lo = p & 0xffffffff
+      p_hi = p >> 32
+      sub_v = p_lo + borrow
+      cur = u[j + i].to_u64
+      if cur >= sub_v
+        u[j + i] = (cur - sub_v).to_u32
+        borrow = p_hi
+      else
+        u[j + i] = (cur + limb_base - sub_v).to_u32
+        borrow = p_hi + 1
+      end
+      i += 1
+    end
+    top_cur = u[j + n].to_u64
+    if top_cur < borrow
+      # qhat was 1 too large; add v back.
+      u[j + n] = (top_cur + limb_base - borrow).to_u32
+      qhat -= 1
+      carry: U64 = 0
+      i = 0
+      while i < n
+        s = u[j + i].to_u64 + v[i].to_u64 + carry
+        u[j + i] = (s & 0xffffffff).to_u32
+        carry = s >> 32
+        i += 1
+      end
+      u[j + n] = (u[j + n].to_u64 + carry).to_u32
+    else
+      u[j + n] = (top_cur - borrow).to_u32
+    end
+    q[j] = qhat.to_u32
+  end
+
+  rem_norm = Array[U32].new()
+  k = 0
+  while k < n
+    rem_norm.push(u[k])
+    k += 1
+  end
+  rem = shr_mag(rem_norm, shift)
+  trim_limbs(q)
+  MagDivMod { quot: q, rem: rem }
+end
+
+priv def to_twos_comp_limbs(x: BigInt, width: Usize) -> Array[U32]
+  out = Array[U32].new()
+  i: Usize = 0
+  if !x.neg
+    while i < width
+      if i < x.limbs.len
+        out.push(x.limbs[i])
+      else
+        out.push(0)
+      end
+      i += 1
+    end
+    return out
+  end
+  carry: U64 = 1
+  while i < width
+    w: U32 = 0
+    if i < x.limbs.len
+      w = x.limbs[i]
+    end
+    s = (~w).to_u64 + carry
+    out.push((s & 0xffffffff).to_u32)
+    carry = s >> 32
+    i += 1
+  end
+  out
+end
+
+priv def from_twos_comp_limbs(words: Array[U32]) -> BigInt
+  if words.len == 0
+    return big_zero()
+  end
+  is_neg = (words[words.len - 1] & 0x80000000) != 0
+  if !is_neg
+    return BigInt.new(false, words)
+  end
+  mag = Array[U32].new()
+  carry: U64 = 1
+  i: Usize = 0
+  while i < words.len
+    s = (~words[i]).to_u64 + carry
+    mag.push((s & 0xffffffff).to_u32)
+    carry = s >> 32
+    i += 1
+  end
+  BigInt.new(true, mag)
+end
+
+priv def reverse_bytes_to_str(buf: Array[U8]) -> String
+  if buf.len == 0
+    return ""
+  end
+  out = Array[U8].new()
+  i = buf.len
+  while i > 0
+    i -= 1
+    out.push(buf[i])
+  end
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+def big_zero() -> BigInt
+  BigInt.new(false, Array[U32].new())
+end
+
+def big_one() -> BigInt
+  xs = Array[U32].new()
+  xs.push(1)
+  BigInt.new(false, xs)
+end
+
+def big_from_u64(v: U64) -> BigInt
+  xs = Array[U32].new()
+  if v == 0
+    return BigInt.new(false, xs)
+  end
+  xs.push((v & 0xffffffff).to_u32)
+  hi = (v >> 32).to_u32
+  if hi != 0
+    xs.push(hi)
+  end
+  BigInt.new(false, xs)
+end
+
+def big_from_i64(v: I64) -> BigInt
+  if v >= 0
+    return big_from_u64(v.to_u64)
+  end
+  if v == -9223372036854775807 - 1
+    b = big_from_u64(9223372036854775808)
+    b.neg = true
+    return b
+  end
+  b = big_from_u64((-v).to_u64)
+  b.neg = true
+  b
+end
+
+def big_parse_dec(s: String) -> Result[BigInt, String]
+  if s.len == 0
+    return Result[BigInt, String].err("empty decimal integer")
+  end
+  pos: Usize = 0
+  neg = false
+  if s[0] == 45
+    neg = true
+    pos = 1
+  elsif s[0] == 43
+    pos = 1
+  end
+  if pos >= s.len
+    return Result[BigInt, String].err("missing digits")
+  end
+  limbs = Array[U32].new()
+  while pos < s.len
+    take: Usize = 0
+    chunk: U32 = 0
+    mult: U32 = 1
+    while pos < s.len and take < 9
+      ch = s[pos]
+      if ch < 48 or ch > 57
+        return Result[BigInt, String].err("invalid decimal digit")
+      end
+      chunk = chunk * 10 + (ch - 48).to_u32
+      mult = mult * 10
+      pos += 1
+      take += 1
+    end
+    limbs = mul_u32_mag(limbs, mult)
+    if chunk > 0
+      c_arr = Array[U32].new()
+      c_arr.push(chunk)
+      limbs = add_mag(limbs, c_arr)
+    end
+  end
+  Result[BigInt, String].ok(BigInt.new(neg, limbs))
+end
+
+def big_parse_hex(s: String) -> Result[BigInt, String]
+  if s.len == 0
+    return Result[BigInt, String].err("empty hex integer")
+  end
+  pos: Usize = 0
+  neg = false
+  if s[0] == 45
+    neg = true
+    pos = 1
+  elsif s[0] == 43
+    pos = 1
+  end
+  if pos + 2 <= s.len and s[pos] == 48 and (s[pos + 1] == 120 or s[pos + 1] == 88)
+    pos += 2
+  end
+  if pos >= s.len
+    return Result[BigInt, String].err("missing hex digits")
+  end
+  limbs = Array[U32].new()
+  while pos < s.len
+    ch = s[pos]
+    nib: U32 = 0
+    if ch >= 48 and ch <= 57
+      nib = (ch - 48).to_u32
+    elsif ch >= 97 and ch <= 102
+      nib = (ch - 87).to_u32
+    elsif ch >= 65 and ch <= 70
+      nib = (ch - 55).to_u32
+    else
+      return Result[BigInt, String].err("invalid hex digit")
+    end
+    limbs = shl_mag(limbs, 4)
+    if nib > 0
+      n_arr = Array[U32].new()
+      n_arr.push(nib)
+      limbs = add_mag(limbs, n_arr)
+    end
+    pos += 1
+  end
+  Result[BigInt, String].ok(BigInt.new(neg, limbs))
+end
+
+def big_parse(s: String) -> Result[BigInt, String]
+  if s.len == 0
+    return Result[BigInt, String].err("empty integer")
+  end
+  p: Usize = 0
+  if s[0] == 45 or s[0] == 43
+    p = 1
+  end
+  if p + 2 <= s.len and s[p] == 48 and (s[p + 1] == 120 or s[p + 1] == 88)
+    return big_parse_hex(s)
+  end
+  big_parse_dec(s)
+end
+
+# ---- Exact base-10 scaled Decimal ----
+
+enum RoundMode
+  half_even
+  half_up
+  down
+  up
+  floor_mode
+  ceil_mode
+end
+
+priv def pow10_big(exp: I32) -> BigInt
+  if exp <= 0
+    return big_one()
+  end
+  big_from_u64(10).pow(exp.to_u64)
+end
+
+priv def round_div_big(num: BigInt, den: BigInt, mode: RoundMode) -> BigInt
+  if num.is_zero()
+    return big_zero()
+  end
+  dm = divmod_mag(num.limbs, den.limbs)
+  q = BigInt.new(num.neg, dm.quot)
+  rem = dm.rem
+  if rem.len == 0
+    return q
+  end
+  inc = false
+  match mode
+  when RoundMode.down
+    inc = false
+  when RoundMode.up
+    inc = true
+  when RoundMode.floor_mode
+    inc = num.neg
+  when RoundMode.ceil_mode
+    inc = !num.neg
+  when RoundMode.half_up
+    two_r = shl_mag(rem, 1)
+    if cmp_limbs(two_r, den.limbs) >= 0
+      inc = true
+    end
+  when RoundMode.half_even
+    two_r = shl_mag(rem, 1)
+    c = cmp_limbs(two_r, den.limbs)
+    if c > 0
+      inc = true
+    elsif c == 0 and q.is_odd()
+      inc = true
+    end
+  end
+  if inc
+    if num.neg
+      q = q.sub(big_one())
+    else
+      q = q.add(big_one())
+    end
+  end
+  q
+end
+
+struct Decimal
+  coeff: BigInt
+  scale: I32
+
+  def is_zero() -> Bool
+    @coeff.is_zero()
+  end
+
+  def is_neg() -> Bool
+    @coeff.is_neg()
+  end
+
+  def normalize() -> Decimal
+    if @coeff.is_zero()
+      return Decimal { coeff: big_zero(), scale: 0 }
+    end
+    c = @coeff.clone()
+    sc = @scale
+    ten = big_from_u64(10)
+    while sc > 0
+      dr = div_rem_u32_mag(c.limbs, 10)
+      if dr.rem != 0
+        break
+      end
+      c = BigInt.new(c.neg, dr.quot)
+      sc -= 1
+    end
+    _ = ten
+    Decimal { coeff: c, scale: sc }
+  end
+
+  def rescale(new_scale: I32, mode: RoundMode = RoundMode.half_even) -> Decimal
+    target = new_scale
+    if target < 0
+      target = 0
+    end
+    if target == @scale
+      return Decimal { coeff: @coeff.clone(), scale: @scale }
+    elsif target > @scale
+      factor = pow10_big(target - @scale)
+      return Decimal { coeff: @coeff.mul(factor), scale: target }
+    end
+    factor = pow10_big(@scale - target)
+    Decimal { coeff: round_div_big(@coeff, factor, mode), scale: target }
+  end
+
+  def cmp(other: Decimal) -> I32
+    sc = @scale
+    if other.scale > sc
+      sc = other.scale
+    end
+    a = @coeff.mul(pow10_big(sc - @scale))
+    b = other.coeff.mul(pow10_big(sc - other.scale))
+    a.cmp(b)
+  end
+
+  def ==(other: Decimal) -> Bool
+    self.cmp(other) == 0
+  end
+
+  def add(other: Decimal) -> Decimal
+    sc = @scale
+    if other.scale > sc
+      sc = other.scale
+    end
+    a = @coeff.mul(pow10_big(sc - @scale))
+    b = other.coeff.mul(pow10_big(sc - other.scale))
+    Decimal { coeff: a.add(b), scale: sc }
+  end
+
+  def sub(other: Decimal) -> Decimal
+    sc = @scale
+    if other.scale > sc
+      sc = other.scale
+    end
+    a = @coeff.mul(pow10_big(sc - @scale))
+    b = other.coeff.mul(pow10_big(sc - other.scale))
+    Decimal { coeff: a.sub(b), scale: sc }
+  end
+
+  def mul(other: Decimal) -> Decimal
+    Decimal { coeff: @coeff.mul(other.coeff), scale: @scale + other.scale }
+  end
+
+  def div_scale(other: Decimal, out_scale: I32, mode: RoundMode = RoundMode.half_even) -> Result[Decimal, String]
+    if other.coeff.is_zero()
+      return Result[Decimal, String].err("division by zero")
+    end
+    sc = out_scale
+    if sc < 0
+      sc = 0
+    end
+    shift = sc + other.scale - @scale
+    num = @coeff.clone()
+    den = other.coeff.clone()
+    if shift > 0
+      num = num.mul(pow10_big(shift))
+    elsif shift < 0
+      den = den.mul(pow10_big(-shift))
+    end
+    if den.is_neg()
+      num = num.negate()
+      den = den.negate()
+    end
+    Result[Decimal, String].ok(Decimal { coeff: round_div_big(num, den, mode), scale: sc })
+  end
+
+  def round(new_scale: I32, mode: RoundMode = RoundMode.half_even) -> Decimal
+    self.rescale(new_scale, mode)
+  end
+
+  def to_string() -> String
+    if @coeff.is_zero()
+      if @scale <= 0
+        return "0"
+      end
+      out = Array[U8].new()
+      out.push(48)
+      out.push(46)
+      k: I32 = 0
+      while k < @scale
+        out.push(48)
+        k += 1
+      end
+      return String.from_bytes(out.as_slice.ptr, out.len)
+    end
+    neg = @coeff.is_neg()
+    digits = @coeff.abs().to_dec()
+    if @scale <= 0
+      if neg
+        return "-" + digits
+      end
+      return digits
+    end
+    sc = @scale.to_usize
+    out = Array[U8].new()
+    if neg
+      out.push(45)
+    end
+    if digits.len <= sc
+      out.push(48)
+      out.push(46)
+      pad = sc - digits.len
+      p: Usize = 0
+      while p < pad
+        out.push(48)
+        p += 1
+      end
+      i: Usize = 0
+      while i < digits.len
+        out.push(digits[i])
+        i += 1
+      end
+    else
+      split = digits.len - sc
+      i: Usize = 0
+      while i < digits.len
+        if i == split
+          out.push(46)
+        end
+        out.push(digits[i])
+        i += 1
+      end
+    end
+    String.from_bytes(out.as_slice.ptr, out.len)
+  end
+end
+
+def dec_zero() -> Decimal
+  Decimal { coeff: big_zero(), scale: 0 }
+end
+
+def dec_from_i64(v: I64) -> Decimal
+  Decimal { coeff: big_from_i64(v), scale: 0 }
+end
+
+def dec_from_scaled(coeff: BigInt, scale: I32) -> Decimal
+  sc = scale
+  if sc < 0
+    sc = 0
+  end
+  Decimal { coeff: coeff, scale: sc }
+end
+
+def dec_parse(s: String) -> Result[Decimal, String]
+  if s.len == 0
+    return Result[Decimal, String].err("empty decimal")
+  end
+  pos: Usize = 0
+  neg = false
+  if s[0] == 45
+    neg = true
+    pos = 1
+  elsif s[0] == 43
+    pos = 1
+  end
+  digits = Array[U8].new()
+  seen_dot = false
+  frac_digits: I32 = 0
+  while pos < s.len
+    ch = s[pos]
+    if ch >= 48 and ch <= 57
+      digits.push(ch)
+      if seen_dot
+        frac_digits += 1
+      end
+      pos += 1
+    elsif ch == 46 and !seen_dot
+      seen_dot = true
+      pos += 1
+    elsif ch == 101 or ch == 69
+      pos += 1
+      break
+    else
+      return Result[Decimal, String].err("invalid character in decimal")
+    end
+  end
+  if digits.len == 0
+    return Result[Decimal, String].err("no digits in decimal")
+  end
+  exp: I32 = 0
+  if pos < s.len
+    exp_neg = false
+    if s[pos] == 45
+      exp_neg = true
+      pos += 1
+    elsif s[pos] == 43
+      pos += 1
+    end
+    if pos >= s.len
+      return Result[Decimal, String].err("missing exponent digits")
+    end
+    while pos < s.len
+      ch = s[pos]
+      if ch < 48 or ch > 57
+        return Result[Decimal, String].err("invalid exponent digit")
+      end
+      if exp > 100000
+        return Result[Decimal, String].err("exponent out of range")
+      end
+      exp = exp * 10 + (ch - 48).to_i32
+      pos += 1
+    end
+    if exp_neg
+      exp = -exp
+    end
+  end
+  d_str = String.from_bytes(digits.as_slice.ptr, digits.len)
+  coeff = big_parse_dec(d_str)?
+  if neg and !coeff.is_zero()
+    coeff.neg = true
+  end
+  scale = frac_digits - exp
+  if scale < 0
+    coeff = coeff.mul(pow10_big(-scale))
+    scale = 0
+  end
+  Result[Decimal, String].ok(Decimal { coeff: coeff, scale: scale })
+end

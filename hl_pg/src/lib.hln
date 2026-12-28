@@ -1,0 +1,703 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# PostgreSQL v3 wire protocol codec, SCRAM-SHA-256 (RFC 5802/7677), SSLRequest,
+# Simple & Extended query framing, typed row decoding, and client over std/net + std/tls.
+
+import "std/base64" as b64
+import "std/binary" as binary
+import "std/hash/sha256" as sha256
+import "std/net" as net
+import "std/rand" as rand
+import "std/result" as result
+import "std/str" as str
+import "std/tls" as tls
+import "hl_crypto/lib" as crypto
+
+enum PgSslMode
+  disable
+  require
+  require_insecure
+end
+
+struct PgFrame
+  tag: U8
+  payload: Array[U8]
+end
+
+struct PgColumn
+  name: String
+  table_oid: U32
+  col_attr: U16
+  type_oid: U32
+  type_len: I16
+  type_mod: I32
+  format: U16
+end
+
+struct PgRow
+  values: Array[String?]
+end
+
+struct PgResult
+  columns: Array[PgColumn]
+  rows: Array[PgRow]
+  command_tag: String
+end
+
+struct ScramClientFinal
+  client_final_msg: String
+  expected_server_sig_b64: String
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  if end_i <= start
+    return ""
+  end
+  sl = s.slice(start, end_i)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+priv def push_u16_be(out: Array[U8], v: U16) -> Void
+  out.push(((v >> 8) & 255).to_u8)
+  out.push((v & 255).to_u8)
+end
+
+priv def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 255).to_u8)
+  out.push(((v >> 16) & 255).to_u8)
+  out.push(((v >> 8) & 255).to_u8)
+  out.push((v & 255).to_u8)
+end
+
+priv def push_i32_be(out: Array[U8], v: I32) -> Void
+  push_u32_be(out, v.to_u32)
+end
+
+priv def push_cstr(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out.push(0)
+end
+
+priv def bytes_of_str(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def encode_packet(tag: U8, payload: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  out.push(tag)
+  push_u32_be(out, (payload.len + 4).to_u32)
+  i: Usize = 0
+  while i < payload.len
+    out.push(payload[i])
+    i += 1
+  end
+  out
+end
+
+def encode_ssl_request() -> Array[U8]
+  out = Array[U8].new()
+  push_u32_be(out, 8)
+  push_u32_be(out, 80877103)
+  out
+end
+
+def encode_startup_message(user: String, database: String) -> Array[U8]
+  body = Array[U8].new()
+  push_u32_be(body, 196608)
+  push_cstr(body, "user")
+  push_cstr(body, user)
+  if database.len > 0
+    push_cstr(body, "database")
+    push_cstr(body, database)
+  end
+  push_cstr(body, "client_encoding")
+  push_cstr(body, "UTF8")
+  body.push(0)
+
+  out = Array[U8].new()
+  push_u32_be(out, (body.len + 4).to_u32)
+  i: Usize = 0
+  while i < body.len
+    out.push(body[i])
+    i += 1
+  end
+  out
+end
+
+def encode_query(sql: String) -> Array[U8]
+  p = Array[U8].new()
+  push_cstr(p, sql)
+  encode_packet(81, p.as_slice)
+end
+
+def encode_password(pw: String) -> Array[U8]
+  p = Array[U8].new()
+  push_cstr(p, pw)
+  encode_packet(112, p.as_slice)
+end
+
+def encode_sasl_initial(mechanism: String, client_first: String) -> Array[U8]
+  p = Array[U8].new()
+  push_cstr(p, mechanism)
+  push_i32_be(p, client_first.len.to_i32)
+  i: Usize = 0
+  while i < client_first.len
+    p.push(client_first[i])
+    i += 1
+  end
+  encode_packet(112, p.as_slice)
+end
+
+def encode_sasl_response(client_final: String) -> Array[U8]
+  b = bytes_of_str(client_final)
+  encode_packet(112, b.as_slice)
+end
+
+def encode_parse(stmt_name: String, sql: String, param_oids: Array[U32]) -> Array[U8]
+  p = Array[U8].new()
+  push_cstr(p, stmt_name)
+  push_cstr(p, sql)
+  push_u16_be(p, param_oids.len.to_u16)
+  i: Usize = 0
+  while i < param_oids.len
+    push_u32_be(p, param_oids[i])
+    i += 1
+  end
+  encode_packet(80, p.as_slice)
+end
+
+def encode_bind(portal_name: String, stmt_name: String, params: Array[String?]) -> Array[U8]
+  p = Array[U8].new()
+  push_cstr(p, portal_name)
+  push_cstr(p, stmt_name)
+  # 0 parameter format codes -> all text.
+  push_u16_be(p, 0)
+  push_u16_be(p, params.len.to_u16)
+  i: Usize = 0
+  while i < params.len
+    pv = params[i]
+    if pv == nil
+      push_i32_be(p, -1)
+    else
+      push_i32_be(p, pv.len.to_i32)
+      j: Usize = 0
+      while j < pv.len
+        p.push(pv[j])
+        j += 1
+      end
+    end
+    i += 1
+  end
+  # 0 result format codes -> all text.
+  push_u16_be(p, 0)
+  encode_packet(66, p.as_slice)
+end
+
+def encode_describe(kind: U8, name: String) -> Array[U8]
+  p = Array[U8].new()
+  p.push(kind)
+  push_cstr(p, name)
+  encode_packet(68, p.as_slice)
+end
+
+def encode_execute(portal_name: String, max_rows: I32 = 0) -> Array[U8]
+  p = Array[U8].new()
+  push_cstr(p, portal_name)
+  push_i32_be(p, max_rows)
+  encode_packet(69, p.as_slice)
+end
+
+def encode_sync() -> Array[U8]
+  encode_packet(83, Array[U8].new().as_slice)
+end
+
+def encode_terminate() -> Array[U8]
+  encode_packet(88, Array[U8].new().as_slice)
+end
+
+priv def read_cstr(buf: Slice[U8], off: Usize) -> Result[CstrStep, String]
+  p = off
+  while p < buf.len and buf[p] != 0
+    p += 1
+  end
+  if p >= buf.len
+    return Result[CstrStep, String].err("unterminated C-string in PostgreSQL packet")
+  end
+  Result[CstrStep, String].ok(CstrStep { s: String.from_bytes(&buf[off], p - off), next_off: p + 1 })
+end
+
+priv struct CstrStep
+  s: String
+  next_off: Usize
+end
+
+def decode_row_description(payload: Slice[U8]) -> Result[Array[PgColumn], String]
+  if payload.len < 2
+    return Result[Array[PgColumn], String].err("truncated RowDescription")
+  end
+  n = binary.get_u16_be(payload, 0).to_usize
+  off: Usize = 2
+  cols = Array[PgColumn].new()
+  i: Usize = 0
+  while i < n
+    nm = read_cstr(payload, off)?
+    off = nm.next_off
+    if off + 18 > payload.len
+      return Result[Array[PgColumn], String].err("truncated RowDescription column")
+    end
+    cols.push(PgColumn {
+      name: nm.s,
+      table_oid: binary.get_u32_be(payload, off),
+      col_attr: binary.get_u16_be(payload, off + 4),
+      type_oid: binary.get_u32_be(payload, off + 6),
+      type_len: binary.get_u16_be(payload, off + 10).to_i16,
+      type_mod: binary.get_u32_be(payload, off + 12).to_i32,
+      format: binary.get_u16_be(payload, off + 16)
+    })
+    off += 18
+    i += 1
+  end
+  Result[Array[PgColumn], String].ok(cols)
+end
+
+def decode_data_row(payload: Slice[U8]) -> Result[PgRow, String]
+  if payload.len < 2
+    return Result[PgRow, String].err("truncated DataRow")
+  end
+  n = binary.get_u16_be(payload, 0).to_usize
+  off: Usize = 2
+  vals = Array[String?].new()
+  i: Usize = 0
+  while i < n
+    if off + 4 > payload.len
+      return Result[PgRow, String].err("truncated DataRow length")
+    end
+    flen = binary.get_u32_be(payload, off).to_i32
+    off += 4
+    if flen < 0
+      vals.push(nil)
+    else
+      ul = flen.to_usize
+      if off + ul > payload.len
+        return Result[PgRow, String].err("truncated DataRow field")
+      end
+      vals.push(String.from_bytes(&payload[off], ul))
+      off += ul
+    end
+    i += 1
+  end
+  Result[PgRow, String].ok(PgRow { values: vals })
+end
+
+def decode_error_response(payload: Slice[U8]) -> String
+  msg = ""
+  off: Usize = 0
+  while off < payload.len and payload[off] != 0
+    kind = payload[off]
+    off += 1
+    match read_cstr(payload, off)
+    when .ok(cs)
+      if kind == 77
+        msg = cs.s
+      end
+      off = cs.next_off
+    when .err(_)
+      break
+    end
+  end
+  if msg.len == 0
+    return "PostgreSQL server error"
+  end
+  msg
+end
+
+# ---- Typed column decoders & literal escaping ----
+
+def decode_col_i64(val: String?) -> I64?
+  if val == nil
+    return nil
+  end
+  str.parse_i64(val)
+end
+
+def decode_col_bool(val: String?) -> Bool?
+  if val == nil
+    return nil
+  end
+  if val == "t" or val == "true" or val == "1"
+    return true
+  elsif val == "f" or val == "false" or val == "0"
+    return false
+  end
+  nil
+end
+
+def escape_literal(s: String) -> String
+  out = Array[U8].new()
+  out.push(39)
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 39
+      out.push(39)
+      out.push(39)
+    else
+      out.push(s[i])
+    end
+    i += 1
+  end
+  out.push(39)
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+# ---- SCRAM-SHA-256 (RFC 5802 / RFC 7677) ----
+
+priv def scram_escape_name(name: String) -> String
+  if name.len == 0
+    return ""
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < name.len
+    ch = name[i]
+    if ch == 61
+      out.push(61)
+      out.push(51)
+      out.push(68)
+    elsif ch == 44
+      out.push(61)
+      out.push(50)
+      out.push(67)
+    else
+      out.push(ch)
+    end
+    i += 1
+  end
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+def scram_client_first_bare(user: String, client_nonce: String) -> String
+  "n=" + scram_escape_name(user) + ",r=" + client_nonce
+end
+
+def scram_client_first(user: String, client_nonce: String) -> String
+  "n,," + scram_client_first_bare(user, client_nonce)
+end
+
+def scram_compute_final(
+  password: String,
+  client_first_bare: String,
+  server_first: String,
+  client_nonce: String
+) -> Result[ScramClientFinal, String]
+  # Parse server-first-message: r=<nonce>,s=<salt_b64>,i=<iter>
+  r_val = ""
+  s_val = ""
+  i_val = ""
+  parts = str.split(server_first, 44)
+  pi: Usize = 0
+  while pi < parts.len
+    p = parts[pi]
+    if str.starts_with(p, "r=")
+      r_val = substr(p, 2, p.len)
+    elsif str.starts_with(p, "s=")
+      s_val = substr(p, 2, p.len)
+    elsif str.starts_with(p, "i=")
+      i_val = substr(p, 2, p.len)
+    end
+    pi += 1
+  end
+  if r_val.len == 0 or s_val.len == 0 or i_val.len == 0
+    return Result[ScramClientFinal, String].err("malformed SCRAM server-first-message")
+  end
+  if !str.starts_with(r_val, client_nonce) or r_val.len <= client_nonce.len
+    return Result[ScramClientFinal, String].err("SCRAM server nonce does not extend client nonce")
+  end
+  salt = b64.decode(s_val)?
+  iter_opt = str.parse_u64(i_val)
+  if iter_opt == nil or iter_opt < 1 or iter_opt > 1000000
+    return Result[ScramClientFinal, String].err("invalid SCRAM iteration count")
+  end
+  pw_b = bytes_of_str(password)
+  salted = crypto.pbkdf2_hmac_sha256(pw_b.as_slice, salt.as_slice, iter_opt.to_u32, 32)?
+  defer crypto.secure_zero(salted.as_slice)
+
+  ck_label = bytes_of_str("Client Key")
+  sk_label = bytes_of_str("Server Key")
+  client_key = crypto.hmac_sha256(salted.as_slice, ck_label.as_slice)
+  stored_key = sha256.digest(client_key.as_slice)
+  server_key = crypto.hmac_sha256(salted.as_slice, sk_label.as_slice)
+
+  cf_without_proof = "c=biws,r=" + r_val
+  auth_msg = client_first_bare + "," + server_first + "," + cf_without_proof
+  am_b = bytes_of_str(auth_msg)
+  client_sig = crypto.hmac_sha256(stored_key.as_slice, am_b.as_slice)
+  server_sig = crypto.hmac_sha256(server_key.as_slice, am_b.as_slice)
+
+  proof = StaticArray[U8, 32].zero()
+  k: Usize = 0
+  while k < 32
+    proof[k] = client_key[k] ^ client_sig[k]
+    k += 1
+  end
+  final_msg = cf_without_proof + ",p=" + b64.encode(proof.as_slice)
+  Result[ScramClientFinal, String].ok(ScramClientFinal {
+    client_final_msg: final_msg,
+    expected_server_sig_b64: b64.encode(server_sig.as_slice)
+  })
+end
+
+def scram_verify_server_final(server_final: String, expected_sig_b64: String) -> Bool
+  if !str.starts_with(server_final, "v=")
+    return false
+  end
+  got = substr(server_final, 2, server_final.len)
+  gb = bytes_of_str(got)
+  eb = bytes_of_str(expected_sig_b64)
+  crypto.constant_time_eq(gb.as_slice, eb.as_slice)
+end
+
+# ---- Transport wrapper (TCP or TLS) & PgClient ----
+
+class PgConn
+  tcp: net.TcpStream?
+  tls_s: tls.TlsStream?
+
+  def initialize(@tcp: net.TcpStream?, @tls_s: tls.TlsStream?)
+  end
+
+  def write_all(data: Slice[U8]) -> Result[Usize, String]
+    ts = @tls_s
+    if ts != nil
+      return ts.write_bytes(data)
+    end
+    t = @tcp
+    if t != nil
+      return t.write_bytes(data)
+    end
+    Result[Usize, String].err("PostgreSQL connection closed")
+  end
+
+  def read_exact(need: Usize) -> Result[Array[U8], String]
+    out = Array[U8].new()
+    if need == 0
+      return Result[Array[U8], String].ok(out)
+    end
+    tmp = Array[U8].new()
+    k: Usize = 0
+    cap: Usize = 4096
+    if need < cap
+      cap = need
+    end
+    while k < cap
+      tmp.push(0)
+      k += 1
+    end
+    while out.len < need
+      want = need - out.len
+      if want > tmp.len
+        want = tmp.len
+      end
+      n: Usize = 0
+      ts = @tls_s
+      if ts != nil
+        n = ts.read_bytes(tmp.as_slice.slice(0, want))?
+      else
+        t = @tcp
+        if t != nil
+          n = t.read_bytes(tmp.as_slice.slice(0, want))?
+        else
+          return Result[Array[U8], String].err("PostgreSQL connection closed")
+        end
+      end
+      if n == 0
+        return Result[Array[U8], String].err("unexpected EOF from PostgreSQL server")
+      end
+      i: Usize = 0
+      while i < n
+        out.push(tmp[i])
+        i += 1
+      end
+    end
+    Result[Array[U8], String].ok(out)
+  end
+
+  def read_frame() -> Result[PgFrame, String]
+    hdr = self.read_exact(5)?
+    tag = hdr[0]
+    flen = binary.get_u32_be(hdr.as_slice, 1).to_usize
+    if flen < 4 or flen > 67108864
+      return Result[PgFrame, String].err("invalid PostgreSQL frame length")
+    end
+    payload = self.read_exact(flen - 4)?
+    Result[PgFrame, String].ok(PgFrame { tag: tag, payload: payload })
+  end
+
+  def close() -> Void
+    ts = @tls_s
+    if ts != nil
+      ts.close()
+      @tls_s = nil
+    end
+    t = @tcp
+    if t != nil
+      t.close()
+      @tcp = nil
+    end
+  end
+end
+
+class PgClient
+  conn: PgConn
+
+  def initialize(@conn: PgConn)
+  end
+
+  def read_query_result() -> Result[PgResult, String]
+    cols = Array[PgColumn].new()
+    rows = Array[PgRow].new()
+    cmd_tag = ""
+    err_msg = ""
+    while true
+      fr = @conn.read_frame()?
+      if fr.tag == 84
+        cols = decode_row_description(fr.payload.as_slice)?
+      elsif fr.tag == 68
+        rows.push(decode_data_row(fr.payload.as_slice)?)
+      elsif fr.tag == 67
+        if fr.payload.len > 0
+          cmd_tag = String.from_bytes(fr.payload.as_slice.ptr, fr.payload.len - 1)
+        end
+      elsif fr.tag == 69
+        err_msg = decode_error_response(fr.payload.as_slice)
+      elsif fr.tag == 90
+        if err_msg.len > 0
+          return Result[PgResult, String].err(err_msg)
+        end
+        return Result[PgResult, String].ok(PgResult { columns: cols, rows: rows, command_tag: cmd_tag })
+      end
+    end
+    Result[PgResult, String].err("unreachable")
+  end
+
+  def query(sql: String) -> Result[PgResult, String]
+    pkt = encode_query(sql)
+    _ = @conn.write_all(pkt.as_slice)?
+    self.read_query_result()
+  end
+
+  def query_params(sql: String, params: Array[String?]) -> Result[PgResult, String]
+    p_pkt = encode_parse("", sql, Array[U32].new())
+    b_pkt = encode_bind("", "", params)
+    d_pkt = encode_describe(80, "")
+    e_pkt = encode_execute("", 0)
+    s_pkt = encode_sync()
+    _ = @conn.write_all(p_pkt.as_slice)?
+    _ = @conn.write_all(b_pkt.as_slice)?
+    _ = @conn.write_all(d_pkt.as_slice)?
+    _ = @conn.write_all(e_pkt.as_slice)?
+    _ = @conn.write_all(s_pkt.as_slice)?
+    self.read_query_result()
+  end
+
+  def close() -> Void
+    term = encode_terminate()
+    _ = @conn.write_all(term.as_slice)
+    @conn.close()
+  end
+end
+
+def connect(
+  host: String,
+  port: U16,
+  user: String,
+  password: String,
+  database: String,
+  ssl_mode: PgSslMode = PgSslMode.disable,
+  timeout_ms: I64 = 5000
+) -> Result[PgClient, String]
+  tcp = net.tcp_connect_timeout(host, port, timeout_ms)?
+  _ = tcp.set_timeout_ms(timeout_ms)
+  conn = PgConn.new(tcp, nil)
+  if ssl_mode != PgSslMode.disable
+    ssl_req = encode_ssl_request()
+    _ = conn.write_all(ssl_req.as_slice)?
+    reply = conn.read_exact(1)?
+    if reply[0] != 83
+      conn.close()
+      return Result[PgClient, String].err("PostgreSQL server refused SSL")
+    end
+    insecure = ssl_mode == PgSslMode.require_insecure
+    t_s = tls.wrap_client(tcp, host, insecure)?
+    conn = PgConn.new(nil, t_s)
+  end
+
+  startup = encode_startup_message(user, database)
+  _ = conn.write_all(startup.as_slice)?
+
+  scram_expected_sig = ""
+  scram_cf_bare = ""
+  scram_nonce = ""
+  while true
+    fr = conn.read_frame()?
+    if fr.tag == 82
+      if fr.payload.len < 4
+        conn.close()
+        return Result[PgClient, String].err("truncated Authentication message")
+      end
+      code = binary.get_u32_be(fr.payload.as_slice, 0)
+      if code == 0
+        # AuthenticationOk
+      elsif code == 3
+        pw_pkt = encode_password(password)
+        _ = conn.write_all(pw_pkt.as_slice)?
+      elsif code == 10
+        # AuthenticationSASL
+        mechs = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
+        if !str.contains(mechs, "SCRAM-SHA-256")
+          conn.close()
+          return Result[PgClient, String].err("server did not offer SCRAM-SHA-256")
+        end
+        nb = rand.bytes(18)?
+        scram_nonce = b64.encode(nb.as_slice)
+        scram_cf_bare = scram_client_first_bare(user, scram_nonce)
+        pkt = encode_sasl_initial("SCRAM-SHA-256", scram_client_first(user, scram_nonce))
+        _ = conn.write_all(pkt.as_slice)?
+      elsif code == 11
+        # AuthenticationSASLContinue
+        sf = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
+        cf = scram_compute_final(password, scram_cf_bare, sf, scram_nonce)?
+        scram_expected_sig = cf.expected_server_sig_b64
+        pkt = encode_sasl_response(cf.client_final_msg)
+        _ = conn.write_all(pkt.as_slice)?
+      elsif code == 12
+        # AuthenticationSASLFinal
+        sfin = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
+        if !scram_verify_server_final(sfin, scram_expected_sig)
+          conn.close()
+          return Result[PgClient, String].err("SCRAM-SHA-256 server signature verification failed")
+        end
+      else
+        conn.close()
+        return Result[PgClient, String].err("unsupported PostgreSQL auth mechanism")
+      end
+    elsif fr.tag == 69
+      err_s = decode_error_response(fr.payload.as_slice)
+      conn.close()
+      return Result[PgClient, String].err(err_s)
+    elsif fr.tag == 90
+      return Result[PgClient, String].ok(PgClient.new(conn))
+    end
+  end
+  Result[PgClient, String].err("unreachable")
+end

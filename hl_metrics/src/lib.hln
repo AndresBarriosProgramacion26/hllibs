@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Counters, gauges, histograms, Prometheus text exposition, and W3C Trace Context.
+
+import "std/hex" as hex
+import "std/rand" as rand
+import "std/result" as result
+import "std/str" as str
+
+struct MetricLabel
+  name: String
+  value: String
+end
+
+priv def escape_prom_help(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == 92
+      buf.push(92)
+      buf.push(92)
+    elsif ch == 10
+      buf.push(92)
+      buf.push(110)
+    else
+      buf.push(ch)
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return ""
+  end
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+priv def escape_prom_label(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == 92
+      buf.push(92)
+      buf.push(92)
+    elsif ch == 34
+      buf.push(92)
+      buf.push(34)
+    elsif ch == 10
+      buf.push(92)
+      buf.push(110)
+    else
+      buf.push(ch)
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return ""
+  end
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+priv def labels_key(labels: Array[MetricLabel]) -> String
+  if labels.len == 0
+    return ""
+  end
+  out = ""
+  i: Usize = 0
+  while i < labels.len
+    if i > 0
+      out = out + ","
+    end
+    out = out + labels[i].name + "=\"" + escape_prom_label(labels[i].value) + "\""
+    i += 1
+  end
+  out
+end
+
+priv def format_labels_block(labels_k: String, extra: String) -> String
+  if labels_k.len == 0 and extra.len == 0
+    return ""
+  elsif labels_k.len == 0
+    return "{" + extra + "}"
+  elsif extra.len == 0
+    return "{" + labels_k + "}"
+  end
+  "{" + labels_k + "," + extra + "}"
+end
+
+class CounterSeries
+  key: String
+  val: F64
+
+  def initialize(@key: String, @val: F64)
+  end
+end
+
+class Counter
+  name: String
+  help: String
+  series: Array[CounterSeries]
+
+  def initialize(@name: String, @help: String)
+    @series = Array[CounterSeries].new()
+  end
+
+  def add(delta: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    if delta < 0.0
+      return
+    end
+    k = labels_key(labels)
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].key == k
+        @series[i].val = @series[i].val + delta
+        return
+      end
+      i += 1
+    end
+    @series.push(CounterSeries.new(k, delta))
+  end
+
+  def inc(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    self.add(1.0, labels)
+  end
+
+  def value(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> F64
+    k = labels_key(labels)
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].key == k
+        return @series[i].val
+      end
+      i += 1
+    end
+    0.0
+  end
+end
+
+class Gauge
+  name: String
+  help: String
+  series: Array[CounterSeries]
+
+  def initialize(@name: String, @help: String)
+    @series = Array[CounterSeries].new()
+  end
+
+  def set(val: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    k = labels_key(labels)
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].key == k
+        @series[i].val = val
+        return
+      end
+      i += 1
+    end
+    @series.push(CounterSeries.new(k, val))
+  end
+
+  def add(delta: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    k = labels_key(labels)
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].key == k
+        @series[i].val = @series[i].val + delta
+        return
+      end
+      i += 1
+    end
+    @series.push(CounterSeries.new(k, delta))
+  end
+
+  def inc(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    self.add(1.0, labels)
+  end
+
+  def dec(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    self.add(-1.0, labels)
+  end
+
+  def value(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> F64
+    k = labels_key(labels)
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].key == k
+        return @series[i].val
+      end
+      i += 1
+    end
+    0.0
+  end
+end
+
+class HistogramSeries
+  key: String
+  counts: Array[U64]
+  sum: F64
+  total: U64
+
+  def initialize(@key: String, bucket_len: Usize)
+    @counts = Array[U64].new()
+    i: Usize = 0
+    while i < bucket_len
+      @counts.push(0)
+      i += 1
+    end
+    @sum = 0.0
+    @total = 0
+  end
+end
+
+class Histogram
+  name: String
+  help: String
+  buckets: Array[F64]
+  series: Array[HistogramSeries]
+
+  def initialize(@name: String, @help: String, raw_buckets: Array[F64])
+    @buckets = Array[F64].new()
+    i: Usize = 0
+    while i < raw_buckets.len
+      @buckets.push(raw_buckets[i])
+      i += 1
+    end
+    # Simple insertion sort for small bucket arrays.
+    i = 1
+    while i < @buckets.len
+      key = @buckets[i]
+      j = i
+      while j > 0 and @buckets[j - 1] > key
+        @buckets[j] = @buckets[j - 1]
+        j -= 1
+      end
+      @buckets[j] = key
+      i += 1
+    end
+    @series = Array[HistogramSeries].new()
+  end
+
+  def observe(val: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+    k = labels_key(labels)
+    idx: I64 = -1
+    i: Usize = 0
+    while i < @series.len
+      if @series[i].key == k
+        idx = i.to_i64
+        break
+      end
+      i += 1
+    end
+    if idx < 0
+      idx = @series.len.to_i64
+      @series.push(HistogramSeries.new(k, @buckets.len))
+    end
+    hs = @series[idx.to_usize]
+    hs.sum = hs.sum + val
+    hs.total += 1
+    bi: Usize = 0
+    while bi < @buckets.len
+      if val <= @buckets[bi]
+        hs.counts[bi] = hs.counts[bi] + 1
+      end
+      bi += 1
+    end
+  end
+end
+
+class MetricsRegistry
+  counters: Array[Counter]
+  gauges: Array[Gauge]
+  histograms: Array[Histogram]
+
+  def initialize()
+    @counters = Array[Counter].new()
+    @gauges = Array[Gauge].new()
+    @histograms = Array[Histogram].new()
+  end
+
+  def counter(name: String, help: String = "") -> Counter
+    i: Usize = 0
+    while i < @counters.len
+      if @counters[i].name == name
+        return @counters[i]
+      end
+      i += 1
+    end
+    c = Counter.new(name, help)
+    @counters.push(c)
+    c
+  end
+
+  def gauge(name: String, help: String = "") -> Gauge
+    i: Usize = 0
+    while i < @gauges.len
+      if @gauges[i].name == name
+        return @gauges[i]
+      end
+      i += 1
+    end
+    g = Gauge.new(name, help)
+    @gauges.push(g)
+    g
+  end
+
+  def histogram(name: String, help: String, buckets: Array[F64]) -> Histogram
+    i: Usize = 0
+    while i < @histograms.len
+      if @histograms[i].name == name
+        return @histograms[i]
+      end
+      i += 1
+    end
+    h = Histogram.new(name, help, buckets)
+    @histograms.push(h)
+    h
+  end
+
+  def to_prometheus_text() -> String
+    out = ""
+    i: Usize = 0
+    while i < @counters.len
+      c = @counters[i]
+      if c.help.len > 0
+        out = out + "# HELP " + c.name + " " + escape_prom_help(c.help) + "\n"
+      end
+      out = out + "# TYPE " + c.name + " counter\n"
+      j: Usize = 0
+      while j < c.series.len
+        s = c.series[j]
+        out = out + c.name + format_labels_block(s.key, "") + " " + "#{s.val}\n"
+        j += 1
+      end
+      i += 1
+    end
+
+    i = 0
+    while i < @gauges.len
+      g = @gauges[i]
+      if g.help.len > 0
+        out = out + "# HELP " + g.name + " " + escape_prom_help(g.help) + "\n"
+      end
+      out = out + "# TYPE " + g.name + " gauge\n"
+      j: Usize = 0
+      while j < g.series.len
+        s = g.series[j]
+        out = out + g.name + format_labels_block(s.key, "") + " " + "#{s.val}\n"
+        j += 1
+      end
+      i += 1
+    end
+
+    i = 0
+    while i < @histograms.len
+      h = @histograms[i]
+      if h.help.len > 0
+        out = out + "# HELP " + h.name + " " + escape_prom_help(h.help) + "\n"
+      end
+      out = out + "# TYPE " + h.name + " histogram\n"
+      j: Usize = 0
+      while j < h.series.len
+        hs = h.series[j]
+        bi: Usize = 0
+        while bi < h.buckets.len
+          le_s = "le=\"#{h.buckets[bi]}\""
+          out = out + h.name + "_bucket" + format_labels_block(hs.key, le_s) + " #{hs.counts[bi]}\n"
+          bi += 1
+        end
+        out = out + h.name + "_bucket" + format_labels_block(hs.key, "le=\"+Inf\"") + " #{hs.total}\n"
+        out = out + h.name + "_sum" + format_labels_block(hs.key, "") + " #{hs.sum}\n"
+        out = out + h.name + "_count" + format_labels_block(hs.key, "") + " #{hs.total}\n"
+        j += 1
+      end
+      i += 1
+    end
+    out
+  end
+end
+
+# ---- W3C Trace Context (traceparent / tracestate) ----
+
+struct TraceContext
+  version: U8
+  trace_id: String
+  parent_id: String
+  trace_flags: U8
+
+  def is_sampled() -> Bool
+    (@trace_flags & 1) == 1
+  end
+end
+
+struct TraceStateEntry
+  key: String
+  value: String
+end
+
+priv def is_lower_hex(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    ok = (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)
+    if !ok
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def is_all_zero_hex(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if s[i] != 48
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  if end_i <= start
+    return ""
+  end
+  sl = s.slice(start, end_i)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+def parse_traceparent(header: String) -> Result[TraceContext, String]
+  h = str.trim(header)
+  if h.len < 55
+    return Result[TraceContext, String].err("traceparent too short")
+  end
+  if h[2] != 45 or h[35] != 45 or h[52] != 45
+    return Result[TraceContext, String].err("invalid traceparent delimiters")
+  end
+  ver_s = substr(h, 0, 2)
+  tid = substr(h, 3, 35)
+  pid = substr(h, 36, 52)
+  flg_s = substr(h, 53, 55)
+  if !is_lower_hex(ver_s) or !is_lower_hex(tid) or !is_lower_hex(pid) or !is_lower_hex(flg_s)
+    return Result[TraceContext, String].err("traceparent must use lowercase hex")
+  end
+  ver_b = hex.decode(ver_s)?
+  if ver_b[0] == 255
+    return Result[TraceContext, String].err("invalid traceparent version ff")
+  end
+  if ver_b[0] == 0 and h.len != 55
+    return Result[TraceContext, String].err("version 00 traceparent must be 55 bytes")
+  end
+  if is_all_zero_hex(tid)
+    return Result[TraceContext, String].err("trace_id cannot be all zeros")
+  end
+  if is_all_zero_hex(pid)
+    return Result[TraceContext, String].err("parent_id cannot be all zeros")
+  end
+  flg_b = hex.decode(flg_s)?
+  Result[TraceContext, String].ok(TraceContext {
+    version: ver_b[0],
+    trace_id: tid,
+    parent_id: pid,
+    trace_flags: flg_b[0]
+  })
+end
+
+def format_traceparent(ctx: TraceContext) -> String
+  vb = StaticArray[U8, 1].zero()
+  vb[0] = ctx.version
+  fb = StaticArray[U8, 1].zero()
+  fb[0] = ctx.trace_flags
+  hex.encode(vb.as_slice) + "-" + ctx.trace_id + "-" + ctx.parent_id + "-" + hex.encode(fb.as_slice)
+end
+
+def new_traceparent(sampled: Bool = true) -> Result[TraceContext, String]
+  tid_b = rand.bytes(16)?
+  pid_b = rand.bytes(8)?
+  # Ensure non-zero IDs.
+  tid_b[15] = tid_b[15] | 1
+  pid_b[7] = pid_b[7] | 1
+  flags: U8 = 0
+  if sampled
+    flags = 1
+  end
+  Result[TraceContext, String].ok(TraceContext {
+    version: 0,
+    trace_id: hex.encode(tid_b.as_slice),
+    parent_id: hex.encode(pid_b.as_slice),
+    trace_flags: flags
+  })
+end
+
+def parse_tracestate(header: String) -> Array[TraceStateEntry]
+  out = Array[TraceStateEntry].new()
+  parts = str.split(header, 44)
+  i: Usize = 0
+  while i < parts.len
+    item = str.trim(parts[i])
+    eq = str.index_of(item, "=")
+    if eq != nil and eq > 0
+      k = str.trim(substr(item, 0, eq))
+      v = str.trim(substr(item, eq + 1, item.len))
+      if k.len > 0
+        out.push(TraceStateEntry { key: k, value: v })
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def format_tracestate(entries: Array[TraceStateEntry]) -> String
+  out = ""
+  i: Usize = 0
+  while i < entries.len
+    if i > 0
+      out = out + ","
+    end
+    out = out + entries[i].key + "=" + entries[i].value
+    i += 1
+  end
+  out
+end

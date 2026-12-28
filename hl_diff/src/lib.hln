@@ -1,0 +1,747 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Myers line diff, unified diff formatting/parsing/patching, and 3-way merge.
+
+import "std/result" as result
+import "std/str" as str
+
+enum DiffOpKind
+  equal
+  insert
+  delete
+end
+
+struct DiffOp
+  kind: DiffOpKind
+  text: String
+  old_line: I64
+  new_line: I64
+end
+
+struct UnifiedLine
+  kind: DiffOpKind
+  text: String
+end
+
+struct UnifiedHunk
+  old_start: I64
+  old_count: I64
+  new_start: I64
+  new_count: I64
+  lines: Array[UnifiedLine]
+end
+
+struct UnifiedPatch
+  old_name: String
+  new_name: String
+  hunks: Array[UnifiedHunk]
+end
+
+struct Merge3Result
+  text: String
+  conflicts: I64
+  has_conflicts: Bool
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  a = start
+  b = end_i
+  if a > s.len
+    a = s.len
+  end
+  if b > s.len
+    b = s.len
+  end
+  if b <= a
+    return ""
+  end
+  sl = s.slice(a, b)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+def split_lines(text: String) -> Array[String]
+  out = Array[String].new()
+  if text.len == 0
+    return out
+  end
+  start: Usize = 0
+  i: Usize = 0
+  while i < text.len
+    if text[i] == 10
+      out.push(substr(text, start, i))
+      start = i + 1
+    end
+    i += 1
+  end
+  if start < text.len
+    out.push(substr(text, start, text.len))
+  end
+  out
+end
+
+def join_lines(lines: Array[String], trailing_newline: Bool = true) -> String
+  if lines.len == 0
+    return ""
+  end
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < lines.len
+    s = lines[i]
+    j: Usize = 0
+    while j < s.len
+      buf.push(s[j])
+      j += 1
+    end
+    if i + 1 < lines.len or trailing_newline
+      buf.push(10)
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return ""
+  end
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+priv def push_str_bytes(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+end
+
+priv def push_i64_dec(buf: Array[U8], v: I64) -> Void
+  s = "#{v}"
+  push_str_bytes(buf, s)
+end
+
+# Myers O((N+M)D) shortest edit script over line arrays.
+def diff_line_arrays(a: Array[String], b: Array[String]) -> Array[DiffOp]
+  n = a.len.to_i64
+  m = b.len.to_i64
+  max_d = n + m
+  if max_d == 0
+    return Array[DiffOp].new()
+  end
+
+  offset = max_d
+  v_len = (2 * max_d + 1).to_usize
+  v = Array[I64].new()
+  k_init: Usize = 0
+  while k_init < v_len
+    v.push(0)
+    k_init += 1
+  end
+
+  # Trace stores snapshots of v[offset - d .. offset + d] before step d.
+  trace = Array[Array[I64]].new()
+  found_d: I64 = 0
+  done = false
+  d: I64 = 0
+  while d <= max_d and !done
+    snap = Array[I64].new()
+    s_i = -d
+    while s_i <= d
+      snap.push(v[(offset + s_i).to_usize])
+      s_i += 1
+    end
+    trace.push(snap)
+
+    k = -d
+    while k <= d
+      x: I64 = 0
+      if k == -d or (k != d and v[(offset + k - 1).to_usize] < v[(offset + k + 1).to_usize])
+        x = v[(offset + k + 1).to_usize]
+      else
+        x = v[(offset + k - 1).to_usize] + 1
+      end
+      y = x - k
+      while x < n and y < m and a[x.to_usize] == b[y.to_usize]
+        x += 1
+        y += 1
+      end
+      v[(offset + k).to_usize] = x
+      if x >= n and y >= m
+        found_d = d
+        done = true
+        break
+      end
+      k += 2
+    end
+    d += 1
+  end
+
+  # Backtrack edits from (n, m) to (0, 0).
+  rev = Array[DiffOp].new()
+  x = n
+  y = m
+  bt = found_d
+  while bt > 0
+    snap = trace[bt.to_usize]
+    k = x - y
+    prev_k: I64 = 0
+    if k == -bt or (k != bt and snap[(k - 1 + bt).to_usize] < snap[(k + 1 + bt).to_usize])
+      prev_k = k + 1
+    else
+      prev_k = k - 1
+    end
+    prev_x = snap[(prev_k + bt).to_usize]
+    prev_y = prev_x - prev_k
+    while x > prev_x and y > prev_y
+      x -= 1
+      y -= 1
+      rev.push(DiffOp { kind: DiffOpKind.equal, text: a[x.to_usize], old_line: x + 1, new_line: y + 1 })
+    end
+    if x == prev_x
+      y -= 1
+      rev.push(DiffOp { kind: DiffOpKind.insert, text: b[y.to_usize], old_line: x, new_line: y + 1 })
+    else
+      x -= 1
+      rev.push(DiffOp { kind: DiffOpKind.delete, text: a[x.to_usize], old_line: x + 1, new_line: y })
+    end
+    bt -= 1
+  end
+  while x > 0 and y > 0
+    x -= 1
+    y -= 1
+    rev.push(DiffOp { kind: DiffOpKind.equal, text: a[x.to_usize], old_line: x + 1, new_line: y + 1 })
+  end
+
+  ops = Array[DiffOp].new()
+  idx = rev.len
+  while idx > 0
+    idx -= 1
+    ops.push(rev[idx])
+  end
+  ops
+end
+
+def diff_lines(old_text: String, new_text: String) -> Array[DiffOp]
+  diff_line_arrays(split_lines(old_text), split_lines(new_text))
+end
+
+def unified_diff(old_name: String, new_name: String, old_text: String, new_text: String, context: I32 = 3) -> String
+  ops = diff_lines(old_text, new_text)
+  ctx = context.to_i64
+  if ctx < 0
+    ctx = 0
+  end
+  has_change = false
+  i: Usize = 0
+  while i < ops.len
+    if ops[i].kind != DiffOpKind.equal
+      has_change = true
+      break
+    end
+    i += 1
+  end
+  if !has_change
+    return ""
+  end
+
+  buf = Array[U8].new()
+  push_str_bytes(buf, "--- ")
+  push_str_bytes(buf, old_name)
+  buf.push(10)
+  push_str_bytes(buf, "+++ ")
+  push_str_bytes(buf, new_name)
+  buf.push(10)
+
+  n = ops.len.to_i64
+  pos: I64 = 0
+  while pos < n
+    while pos < n and ops[pos.to_usize].kind == DiffOpKind.equal
+      pos += 1
+    end
+    if pos >= n
+      break
+    end
+    h_start = pos - ctx
+    if h_start < 0
+      h_start = 0
+    end
+    h_end = pos
+    last_change = pos
+    scan = pos
+    while scan < n
+      if ops[scan.to_usize].kind != DiffOpKind.equal
+        last_change = scan
+      elsif scan - last_change > ctx * 2
+        break
+      end
+      scan += 1
+    end
+    h_end = last_change + ctx + 1
+    if h_end > n
+      h_end = n
+    end
+
+    old_start: I64 = 0
+    new_start: I64 = 0
+    old_count: I64 = 0
+    new_count: I64 = 0
+    first_old = true
+    first_new = true
+    k = h_start
+    while k < h_end
+      op = ops[k.to_usize]
+      match op.kind
+      when DiffOpKind.equal
+        if first_old
+          old_start = op.old_line
+          first_old = false
+        end
+        if first_new
+          new_start = op.new_line
+          first_new = false
+        end
+        old_count += 1
+        new_count += 1
+      when DiffOpKind.delete
+        if first_old
+          old_start = op.old_line
+          first_old = false
+        end
+        if first_new
+          new_start = op.new_line
+          first_new = false
+        end
+        old_count += 1
+      when DiffOpKind.insert
+        if first_old
+          old_start = op.old_line
+          first_old = false
+        end
+        if first_new
+          new_start = op.new_line
+          first_new = false
+        end
+        new_count += 1
+      end
+      k += 1
+    end
+    if old_count == 0
+      old_start = 0
+    end
+    if new_count == 0
+      new_start = 0
+    end
+
+    push_str_bytes(buf, "@@ -")
+    push_i64_dec(buf, old_start)
+    buf.push(44)
+    push_i64_dec(buf, old_count)
+    push_str_bytes(buf, " +")
+    push_i64_dec(buf, new_start)
+    buf.push(44)
+    push_i64_dec(buf, new_count)
+    push_str_bytes(buf, " @@")
+    buf.push(10)
+
+    k = h_start
+    while k < h_end
+      op = ops[k.to_usize]
+      match op.kind
+      when DiffOpKind.equal
+        buf.push(32)
+      when DiffOpKind.delete
+        buf.push(45)
+      when DiffOpKind.insert
+        buf.push(43)
+      end
+      push_str_bytes(buf, op.text)
+      buf.push(10)
+      k += 1
+    end
+    pos = h_end
+  end
+
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+priv def parse_hunk_range(tok: String) -> Result[Array[I64], String]
+  if tok.len == 0
+    return Result[Array[I64], String].err("empty hunk range")
+  end
+  body = substr(tok, 1, tok.len)
+  comma = str.index_of(body, ",")
+  start_s = body
+  count_s = "1"
+  if comma != nil
+    c = comma
+    start_s = substr(body, 0, c)
+    count_s = substr(body, c + 1, body.len)
+  end
+  s_opt = str.parse_i64(start_s)
+  c_opt = str.parse_i64(count_s)
+  if s_opt == nil or c_opt == nil
+    return Result[Array[I64], String].err("invalid hunk range numbers")
+  end
+  res = Array[I64].new()
+  res.push(s_opt)
+  res.push(c_opt)
+  Result[Array[I64], String].ok(res)
+end
+
+def parse_unified_diff(patch: String) -> Result[Array[UnifiedPatch], String]
+  lines = split_lines(patch)
+  patches = Array[UnifiedPatch].new()
+  has_cur = false
+  cur_old = ""
+  cur_new = ""
+  cur_hunks = Array[UnifiedHunk].new()
+  i: Usize = 0
+  while i < lines.len
+    ln = lines[i]
+    if str.starts_with(ln, "--- ")
+      if has_cur
+        patches.push(UnifiedPatch { old_name: cur_old, new_name: cur_new, hunks: cur_hunks })
+        cur_hunks = Array[UnifiedHunk].new()
+      end
+      cur_old = substr(ln, 4, ln.len)
+      if i + 1 >= lines.len or !str.starts_with(lines[i + 1], "+++ ")
+        return Result[Array[UnifiedPatch], String].err("missing +++ header")
+      end
+      cur_new = substr(lines[i + 1], 4, lines[i + 1].len)
+      has_cur = true
+      i += 2
+    elsif str.starts_with(ln, "@@ ")
+      if !has_cur
+        return Result[Array[UnifiedPatch], String].err("hunk before file header")
+      end
+      end_at = str.index_of(substr(ln, 3, ln.len), " @@")
+      if end_at == nil
+        return Result[Array[UnifiedPatch], String].err("unterminated hunk header")
+      end
+      hdr = substr(ln, 3, 3 + end_at)
+      parts = str.split(hdr, 32)
+      if parts.len < 2 or !str.starts_with(parts[0], "-") or !str.starts_with(parts[1], "+")
+        return Result[Array[UnifiedPatch], String].err("malformed hunk header")
+      end
+      old_r = parse_hunk_range(parts[0])?
+      new_r = parse_hunk_range(parts[1])?
+      h_lines = Array[UnifiedLine].new()
+      old_seen: I64 = 0
+      new_seen: I64 = 0
+      i += 1
+      while i < lines.len and (old_seen < old_r[1] or new_seen < new_r[1])
+        hl = lines[i]
+        if str.starts_with(hl, "\\ No newline")
+          i += 1
+        elsif hl.len == 0
+          return Result[Array[UnifiedPatch], String].err("unexpected empty line in hunk")
+        elsif hl[0] == 32
+          h_lines.push(UnifiedLine { kind: DiffOpKind.equal, text: substr(hl, 1, hl.len) })
+          old_seen += 1
+          new_seen += 1
+          i += 1
+        elsif hl[0] == 45
+          h_lines.push(UnifiedLine { kind: DiffOpKind.delete, text: substr(hl, 1, hl.len) })
+          old_seen += 1
+          i += 1
+        elsif hl[0] == 43
+          h_lines.push(UnifiedLine { kind: DiffOpKind.insert, text: substr(hl, 1, hl.len) })
+          new_seen += 1
+          i += 1
+        else
+          return Result[Array[UnifiedPatch], String].err("invalid hunk line prefix")
+        end
+      end
+      if old_seen != old_r[1] or new_seen != new_r[1]
+        return Result[Array[UnifiedPatch], String].err("hunk line count mismatch")
+      end
+      cur_hunks.push(UnifiedHunk {
+        old_start: old_r[0],
+        old_count: old_r[1],
+        new_start: new_r[0],
+        new_count: new_r[1],
+        lines: h_lines
+      })
+    else
+      i += 1
+    end
+  end
+  if has_cur
+    patches.push(UnifiedPatch { old_name: cur_old, new_name: cur_new, hunks: cur_hunks })
+  end
+  Result[Array[UnifiedPatch], String].ok(patches)
+end
+
+def apply_unified_patch(original: String, patch: UnifiedPatch) -> Result[String, String]
+  orig_lines = split_lines(original)
+  trailing_nl = original.len > 0 and original[original.len - 1] == 10
+  out = Array[String].new()
+  src_idx: I64 = 0
+  hi: Usize = 0
+  while hi < patch.hunks.len
+    h = patch.hunks[hi]
+    target_idx = h.old_start - 1
+    if h.old_count == 0
+      target_idx = h.old_start
+    end
+    if target_idx < src_idx or target_idx > orig_lines.len.to_i64
+      return Result[String, String].err("hunk start out of bounds")
+    end
+    while src_idx < target_idx
+      out.push(orig_lines[src_idx.to_usize])
+      src_idx += 1
+    end
+    li: Usize = 0
+    while li < h.lines.len
+      hl = h.lines[li]
+      match hl.kind
+      when DiffOpKind.equal
+        if src_idx >= orig_lines.len.to_i64 or orig_lines[src_idx.to_usize] != hl.text
+          return Result[String, String].err("context mismatch while applying patch")
+        end
+        out.push(hl.text)
+        src_idx += 1
+      when DiffOpKind.delete
+        if src_idx >= orig_lines.len.to_i64 or orig_lines[src_idx.to_usize] != hl.text
+          return Result[String, String].err("deleted line mismatch while applying patch")
+        end
+        src_idx += 1
+      when DiffOpKind.insert
+        out.push(hl.text)
+      end
+      li += 1
+    end
+    hi += 1
+  end
+  while src_idx < orig_lines.len.to_i64
+    out.push(orig_lines[src_idx.to_usize])
+    src_idx += 1
+  end
+  if out.len == 0
+    return Result[String, String].ok("")
+  end
+  Result[String, String].ok(join_lines(out, trailing_nl or original.len == 0))
+end
+
+priv struct EditChunk
+  base_start: I64
+  base_end: I64
+  lines: Array[String]
+end
+
+priv def ops_to_edit_chunks(ops: Array[DiffOp]) -> Array[EditChunk]
+  chunks = Array[EditChunk].new()
+  i: Usize = 0
+  base_pos: I64 = 0
+  while i < ops.len
+    if ops[i].kind == DiffOpKind.equal
+      base_pos += 1
+      i += 1
+    else
+      b_start = base_pos
+      repl = Array[String].new()
+      while i < ops.len and ops[i].kind != DiffOpKind.equal
+        if ops[i].kind == DiffOpKind.delete
+          base_pos += 1
+        else
+          repl.push(ops[i].text)
+        end
+        i += 1
+      end
+      chunks.push(EditChunk { base_start: b_start, base_end: base_pos, lines: repl })
+    end
+  end
+  chunks
+end
+
+priv def same_str_array(a: Array[String], b: Array[String]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def merge3(
+  base: String,
+  ours: String,
+  theirs: String,
+  ours_label: String = "OURS",
+  theirs_label: String = "THEIRS"
+) -> Merge3Result
+  base_l = split_lines(base)
+  ours_l = split_lines(ours)
+  theirs_l = split_lines(theirs)
+  ec_o = ops_to_edit_chunks(diff_line_arrays(base_l, ours_l))
+  ec_t = ops_to_edit_chunks(diff_line_arrays(base_l, theirs_l))
+
+  out = Array[String].new()
+  conflicts: I64 = 0
+  bp: I64 = 0
+  oi: Usize = 0
+  ti: Usize = 0
+  while oi < ec_o.len or ti < ec_t.len
+    if ti >= ec_t.len
+      co = ec_o[oi]
+      while bp < co.base_start
+        out.push(base_l[bp.to_usize])
+        bp += 1
+      end
+      k: Usize = 0
+      while k < co.lines.len
+        out.push(co.lines[k])
+        k += 1
+      end
+      bp = co.base_end
+      oi += 1
+    elsif oi >= ec_o.len
+      ct = ec_t[ti]
+      while bp < ct.base_start
+        out.push(base_l[bp.to_usize])
+        bp += 1
+      end
+      k: Usize = 0
+      while k < ct.lines.len
+        out.push(ct.lines[k])
+        k += 1
+      end
+      bp = ct.base_end
+      ti += 1
+    else
+      co = ec_o[oi]
+      ct = ec_t[ti]
+      if co.base_end < ct.base_start
+        while bp < co.base_start
+          out.push(base_l[bp.to_usize])
+          bp += 1
+        end
+        k: Usize = 0
+        while k < co.lines.len
+          out.push(co.lines[k])
+          k += 1
+        end
+        bp = co.base_end
+        oi += 1
+      elsif ct.base_end < co.base_start
+        while bp < ct.base_start
+          out.push(base_l[bp.to_usize])
+          bp += 1
+        end
+        k: Usize = 0
+        while k < ct.lines.len
+          out.push(ct.lines[k])
+          k += 1
+        end
+        bp = ct.base_end
+        ti += 1
+      elsif co.base_start == ct.base_start and co.base_end == ct.base_end and same_str_array(co.lines, ct.lines)
+        while bp < co.base_start
+          out.push(base_l[bp.to_usize])
+          bp += 1
+        end
+        k: Usize = 0
+        while k < co.lines.len
+          out.push(co.lines[k])
+          k += 1
+        end
+        bp = co.base_end
+        oi += 1
+        ti += 1
+      else
+        # Overlapping edits produce a conflict block spanning the union.
+        s = co.base_start
+        if ct.base_start < s
+          s = ct.base_start
+        end
+        e = co.base_end
+        if ct.base_end > e
+          e = ct.base_end
+        end
+        while bp < s
+          out.push(base_l[bp.to_usize])
+          bp += 1
+        end
+        o_block = Array[String].new()
+        t_block = Array[String].new()
+        o_pos = s
+        t_pos = s
+        while (oi < ec_o.len and ec_o[oi].base_start <= e) or (ti < ec_t.len and ec_t[ti].base_start <= e)
+          if oi < ec_o.len and ec_o[oi].base_start <= e
+            cur = ec_o[oi]
+            if cur.base_end > e
+              e = cur.base_end
+            end
+            while o_pos < cur.base_start
+              o_block.push(base_l[o_pos.to_usize])
+              o_pos += 1
+            end
+            k: Usize = 0
+            while k < cur.lines.len
+              o_block.push(cur.lines[k])
+              k += 1
+            end
+            o_pos = cur.base_end
+            oi += 1
+          end
+          if ti < ec_t.len and ec_t[ti].base_start <= e
+            cur = ec_t[ti]
+            if cur.base_end > e
+              e = cur.base_end
+            end
+            while t_pos < cur.base_start
+              t_block.push(base_l[t_pos.to_usize])
+              t_pos += 1
+            end
+            k: Usize = 0
+            while k < cur.lines.len
+              t_block.push(cur.lines[k])
+              k += 1
+            end
+            t_pos = cur.base_end
+            ti += 1
+          end
+        end
+        while o_pos < e
+          o_block.push(base_l[o_pos.to_usize])
+          o_pos += 1
+        end
+        while t_pos < e
+          t_block.push(base_l[t_pos.to_usize])
+          t_pos += 1
+        end
+        if same_str_array(o_block, t_block)
+          k: Usize = 0
+          while k < o_block.len
+            out.push(o_block[k])
+            k += 1
+          end
+        else
+          conflicts += 1
+          out.push("<<<<<<< " + ours_label)
+          k: Usize = 0
+          while k < o_block.len
+            out.push(o_block[k])
+            k += 1
+          end
+          out.push("=======")
+          k = 0
+          while k < t_block.len
+            out.push(t_block[k])
+            k += 1
+          end
+          out.push(">>>>>>> " + theirs_label)
+        end
+        bp = e
+      end
+    end
+  end
+  while bp < base_l.len.to_i64
+    out.push(base_l[bp.to_usize])
+    bp += 1
+  end
+  trailing = (base.len > 0 and base[base.len - 1] == 10) or (ours.len > 0 and ours[ours.len - 1] == 10) or (theirs.len > 0 and theirs[theirs.len - 1] == 10)
+  Merge3Result { text: join_lines(out, trailing), conflicts: conflicts, has_conflicts: conflicts > 0 }
+end

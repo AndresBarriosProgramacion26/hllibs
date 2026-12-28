@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_math_big (BigInt and Decimal).
+
+import "std/test" as t
+import "std/result" as result
+import "lib" as mb
+
+def must_big(s: String) -> mb.BigInt
+  match mb.big_parse(s)
+  when .ok(v)
+    v
+  when .err(e)
+    t.fail("big_parse failed: " + e)
+    mb.big_zero()
+  end
+end
+
+def must_dec(s: String) -> mb.Decimal
+  match mb.dec_parse(s)
+  when .ok(v)
+    v
+  when .err(e)
+    t.fail("dec_parse failed: " + e)
+    mb.dec_zero()
+  end
+end
+
+def test_bigint_arith_and_signs() -> Void
+  a = must_big("123456789012345678901234567890")
+  b = must_big("987654321098765432109876543210")
+  t.assert_eq_str(a.add(b).to_dec(), "1111111110111111111011111111100", "big add")
+  t.assert_eq_str(a.sub(b).to_dec(), "-864197532086419753208641975320", "big sub")
+  t.assert_eq_str(a.mul(b).to_dec(), "121932631137021795226185032733622923332237463801111263526900", "big mul")
+
+  # Truncated division toward zero with dividend sign on remainder.
+  n = mb.big_from_i64(-17)
+  d = mb.big_from_i64(5)
+  match n.divmod(d)
+  when .ok(dm)
+    t.assert_eq_str(dm.quot.to_dec(), "-3", "neg/pos quot")
+    t.assert_eq_str(dm.rem.to_dec(), "-2", "neg/pos rem")
+  when .err(e)
+    t.fail(e)
+  end
+
+  n2 = mb.big_from_i64(-17)
+  d2 = mb.big_from_i64(-5)
+  match n2.divmod(d2)
+  when .ok(dm)
+    t.assert_eq_str(dm.quot.to_dec(), "3", "neg/neg quot")
+    t.assert_eq_str(dm.rem.to_dec(), "-2", "neg/neg rem")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # I64::MIN round-trip.
+  min_i64: I64 = -9223372036854775807 - 1
+  bm = mb.big_from_i64(min_i64)
+  t.assert_eq_str(bm.to_dec(), "-9223372036854775808", "i64 min dec")
+  bm_v = bm.to_i64()
+  t.assert(bm_v != nil and bm_v == min_i64, "i64 min roundtrip")
+
+  # Division by zero returns err.
+  match mb.big_one().divmod(mb.big_zero())
+  when .ok(_)
+    t.fail("expected div by zero error")
+  when .err(_)
+    t.assert(true, "div by zero rejected")
+  end
+end
+
+def test_bigint_factorial_hex_bitwise_modpow() -> Void
+  # 50!
+  f = mb.big_one()
+  i: I64 = 2
+  while i <= 50
+    f = f.mul(mb.big_from_i64(i))
+    i += 1
+  end
+  t.assert_eq_str(
+    f.to_dec(),
+    "30414093201713378043612608166064768844377641568960512000000000000",
+    "50!"
+  )
+
+  # Hex parse & format.
+  hx = must_big("0xdeadbeefcafebabe12345678")
+  t.assert_eq_str(hx.to_hex(true), "0xdeadbeefcafebabe12345678", "hex roundtrip")
+
+  # Knuth Algorithm D multi-limb division identity: q * d + r == n.
+  num = must_big("0x123456789abcdef0fedcba9876543210aabbccddeeff00112233445566778899")
+  den = must_big("0x1000000000000000000000000000000000003b")
+  match num.divmod(den)
+  when .ok(dm)
+    recon = dm.quot.mul(den).add(dm.rem)
+    t.assert(recon == num, "knuth divmod identity")
+    t.assert(dm.rem >= mb.big_zero() and dm.rem < den, "knuth rem bounds")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Shifts & bitwise (incl. negative two's complement).
+  t.assert_eq_str(mb.big_one().shl(100).to_hex(false), "10000000000000000000000000", "shl 100")
+  t.assert_eq_str(mb.big_one().shl(100).shr(100).to_dec(), "1", "shr 100")
+  t.assert_eq_i64(mb.big_from_i64(-5).bit_and(mb.big_from_i64(3)).to_i64() ?? -99, 3, "(-5) & 3")
+  t.assert_eq_i64(mb.big_from_i64(-5).bit_or(mb.big_from_i64(2)).to_i64() ?? -99, -5, "(-5) | 2")
+  t.assert_eq_i64(mb.big_from_i64(-1).bit_xor(mb.big_from_i64(7)).to_i64() ?? -99, -8, "(-1) ^ 7")
+
+  # GCD & RSA-sized modular exponentiation: (m^e)^d mod n == m for 512-bit style check.
+  g = mb.big_from_i64(1071).gcd(mb.big_from_i64(462))
+  t.assert_eq_i64(g.to_i64() ?? -1, 21, "gcd(1071, 462)")
+
+  p = must_big("0x00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff43")
+  # By Fermat's Little Theorem, for prime p=2^256-189, a^(p-1) mod p == 1.
+  base = mb.big_from_i64(65537)
+  exp = p.sub(mb.big_one())
+  match base.modpow(exp, p)
+  when .ok(r)
+    t.assert_eq_str(r.to_dec(), "1", "fermat 256-bit modpow")
+  when .err(e)
+    t.fail(e)
+  end
+end
+
+def test_decimal_exact_and_rounding() -> Void
+  d1 = must_dec("0.1")
+  d2 = must_dec("0.2")
+  d3 = must_dec("0.3")
+  sum = d1.add(d2)
+  t.assert(sum == d3, "0.1 + 0.2 == 0.3")
+  t.assert_eq_str(sum.to_string(), "0.3", "0.3 formatted")
+
+  # Scientific notation and normalize.
+  sci = must_dec("1.2500e3")
+  t.assert_eq_str(sci.normalize().to_string(), "1250", "sci normalize")
+  tiny = must_dec("5e-4")
+  t.assert_eq_str(tiny.to_string(), "0.0005", "tiny sci")
+
+  # Rounding modes (half_even banker's rounding).
+  t.assert_eq_str(must_dec("2.5").round(0, mb.RoundMode.half_even).to_string(), "2", "2.5 half_even")
+  t.assert_eq_str(must_dec("3.5").round(0, mb.RoundMode.half_even).to_string(), "4", "3.5 half_even")
+  t.assert_eq_str(must_dec("2.5").round(0, mb.RoundMode.half_up).to_string(), "3", "2.5 half_up")
+  t.assert_eq_str(must_dec("-2.1").round(0, mb.RoundMode.floor_mode).to_string(), "-3", "-2.1 floor")
+  t.assert_eq_str(must_dec("-2.1").round(0, mb.RoundMode.ceil_mode).to_string(), "-2", "-2.1 ceil")
+
+  # Division with scale.
+  match must_dec("1").div_scale(must_dec("3"), 6, mb.RoundMode.half_even)
+  when .ok(q)
+    t.assert_eq_str(q.to_string(), "0.333333", "1/3 scale 6")
+  when .err(e)
+    t.fail(e)
+  end
+  match must_dec("2").div_scale(must_dec("3"), 4, mb.RoundMode.half_up)
+  when .ok(q)
+    t.assert_eq_str(q.to_string(), "0.6667", "2/3 scale 4")
+  when .err(e)
+    t.fail(e)
+  end
+end

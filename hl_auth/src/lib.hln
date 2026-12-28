@@ -1,0 +1,433 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# JWT/JWS (HS256, HS512, EdDSA), JWKS parsing, RFC 4226/6238 HOTP/TOTP, and RFC 7636 PKCE.
+
+import "std/base64" as b64
+import "std/binary" as binary
+import "std/hash/sha1" as sha1
+import "std/hash/sha256" as sha256
+import "std/json" as json
+import "std/rand" as rand
+import "std/result" as result
+import "std/str" as str
+import "hl_crypto/lib" as crypto
+
+enum JwtAlg
+  hs256
+  hs512
+  eddsa
+end
+
+struct JwtVerifyOpts
+  now_unix: I64
+  leeway_sec: I64
+  expected_iss: String
+  expected_aud: String
+  check_time: Bool
+end
+
+def default_verify_opts(now_unix: I64, expected_iss: String = "", expected_aud: String = "", leeway_sec: I64 = 0) -> JwtVerifyOpts
+  JwtVerifyOpts {
+    now_unix: now_unix,
+    leeway_sec: leeway_sec,
+    expected_iss: expected_iss,
+    expected_aud: expected_aud,
+    check_time: true
+  }
+end
+
+struct JwtClaims
+  raw_json: String
+  parsed: json.JsonValue
+  sub: String
+  iss: String
+  exp: I64?
+  nbf: I64?
+  iat: I64?
+end
+
+struct Jwk
+  kty: String
+  kid: String
+  alg: String
+  use_field: String
+  crv: String
+  x: String
+  n: String
+  e: String
+end
+
+enum OtpAlg
+  sha1
+  sha256
+  sha512
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  if end_i <= start
+    return ""
+  end
+  sl = s.slice(start, end_i)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+priv def bytes_of_str(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+priv def alg_name(alg: JwtAlg) -> String
+  match alg
+  when JwtAlg.hs256
+    "HS256"
+  when JwtAlg.hs512
+    "HS512"
+  when JwtAlg.eddsa
+    "EdDSA"
+  end
+end
+
+priv def encode_jws_header(alg: JwtAlg, kid: String = "") -> String
+  hdr = "{\"alg\":\"#{alg_name(alg)}\",\"typ\":\"JWT\"}"
+  if kid.len > 0
+    hdr = "{\"alg\":\"#{alg_name(alg)}\",\"typ\":\"JWT\",\"kid\":#{json.escape_json_str(kid)}}"
+  end
+  hb = bytes_of_str(hdr)
+  b64.encode_url_nopad(hb.as_slice)
+end
+
+def jwt_sign_hs256(claims_json: String, secret: Slice[U8], kid: String = "") -> String
+  hp = encode_jws_header(JwtAlg.hs256, kid)
+  pb = bytes_of_str(claims_json)
+  pp = b64.encode_url_nopad(pb.as_slice)
+  signing_input = hp + "." + pp
+  si_b = bytes_of_str(signing_input)
+  sig = crypto.hmac_sha256(secret, si_b.as_slice)
+  signing_input + "." + b64.encode_url_nopad(sig.as_slice)
+end
+
+def jwt_sign_hs512(claims_json: String, secret: Slice[U8], kid: String = "") -> String
+  hp = encode_jws_header(JwtAlg.hs512, kid)
+  pb = bytes_of_str(claims_json)
+  pp = b64.encode_url_nopad(pb.as_slice)
+  signing_input = hp + "." + pp
+  si_b = bytes_of_str(signing_input)
+  sig = crypto.hmac_sha512(secret, si_b.as_slice)
+  signing_input + "." + b64.encode_url_nopad(sig.as_slice)
+end
+
+def jwt_sign_eddsa(claims_json: String, seed: StaticArray[U8, 32], kid: String = "") -> String
+  hp = encode_jws_header(JwtAlg.eddsa, kid)
+  pb = bytes_of_str(claims_json)
+  pp = b64.encode_url_nopad(pb.as_slice)
+  signing_input = hp + "." + pp
+  si_b = bytes_of_str(signing_input)
+  sig = crypto.ed25519_sign(seed, si_b.as_slice)
+  signing_input + "." + b64.encode_url_nopad(sig.as_slice)
+end
+
+priv def aud_matches(v: json.JsonValue, expected: String) -> Bool
+  aud_v = json.obj_get(v, "aud")
+  if aud_v == nil
+    return false
+  end
+  s = json.as_str(aud_v)
+  if s != nil
+    return s == expected
+  end
+  arr = json.as_arr(aud_v)
+  if arr != nil
+    i: Usize = 0
+    while i < arr.len
+      el = json.as_str(arr[i])
+      if el != nil and el == expected
+        return true
+      end
+      i += 1
+    end
+  end
+  false
+end
+
+priv def validate_claims(payload_json: String, opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+  parsed = json.parse(payload_json)?
+  obj = json.as_obj(parsed)
+  if obj == nil
+    return Result[JwtClaims, String].err("JWT payload must be a JSON object")
+  end
+  exp = json.obj_get_i64(parsed, "exp")
+  nbf = json.obj_get_i64(parsed, "nbf")
+  iat = json.obj_get_i64(parsed, "iat")
+  iss = json.obj_get_str(parsed, "iss") ?? ""
+  sub = json.obj_get_str(parsed, "sub") ?? ""
+
+  if opts.check_time
+    if exp != nil and opts.now_unix >= exp + opts.leeway_sec
+      return Result[JwtClaims, String].err("JWT expired")
+    end
+    if nbf != nil and opts.now_unix < nbf - opts.leeway_sec
+      return Result[JwtClaims, String].err("JWT not yet valid")
+    end
+  end
+  if opts.expected_iss.len > 0 and iss != opts.expected_iss
+    return Result[JwtClaims, String].err("JWT issuer mismatch")
+  end
+  if opts.expected_aud.len > 0 and !aud_matches(parsed, opts.expected_aud)
+    return Result[JwtClaims, String].err("JWT audience mismatch")
+  end
+  Result[JwtClaims, String].ok(JwtClaims {
+    raw_json: payload_json,
+    parsed: parsed,
+    sub: sub,
+    iss: iss,
+    exp: exp,
+    nbf: nbf,
+    iat: iat
+  })
+end
+
+priv struct ParsedJwsParts
+  signing_input: String
+  alg: String
+  payload_json: String
+  sig: Array[U8]
+end
+
+priv def parse_jws_parts(token: String, expected_alg: String) -> Result[ParsedJwsParts, String]
+  parts = str.split(token, 46)
+  if parts.len != 3
+    return Result[ParsedJwsParts, String].err("JWT must have 3 dot-separated segments")
+  end
+  hdr_b = b64.decode_with(parts[0], true, false)?
+  hdr_s = String.from_bytes(hdr_b.as_slice.ptr, hdr_b.len)
+  hdr_j = json.parse(hdr_s)?
+  alg = json.obj_get_str(hdr_j, "alg") ?? ""
+  if alg == "" or str.equal_fold(alg, "none")
+    return Result[ParsedJwsParts, String].err("JWT alg=none or missing algorithm rejected")
+  end
+  if alg != expected_alg
+    return Result[ParsedJwsParts, String].err("JWT algorithm mismatch")
+  end
+  pay_b = b64.decode_with(parts[1], true, false)?
+  pay_s = String.from_bytes(pay_b.as_slice.ptr, pay_b.len)
+  sig_b = b64.decode_with(parts[2], true, false)?
+  Result[ParsedJwsParts, String].ok(ParsedJwsParts {
+    signing_input: parts[0] + "." + parts[1],
+    alg: alg,
+    payload_json: pay_s,
+    sig: sig_b
+  })
+end
+
+def jwt_verify_hs256(token: String, secret: Slice[U8], opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+  p = parse_jws_parts(token, "HS256")?
+  si_b = bytes_of_str(p.signing_input)
+  expected = crypto.hmac_sha256(secret, si_b.as_slice)
+  if !crypto.constant_time_eq(expected.as_slice, p.sig.as_slice)
+    return Result[JwtClaims, String].err("invalid JWT HS256 signature")
+  end
+  validate_claims(p.payload_json, opts)
+end
+
+def jwt_verify_hs512(token: String, secret: Slice[U8], opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+  p = parse_jws_parts(token, "HS512")?
+  si_b = bytes_of_str(p.signing_input)
+  expected = crypto.hmac_sha512(secret, si_b.as_slice)
+  if !crypto.constant_time_eq(expected.as_slice, p.sig.as_slice)
+    return Result[JwtClaims, String].err("invalid JWT HS512 signature")
+  end
+  validate_claims(p.payload_json, opts)
+end
+
+def jwt_verify_eddsa(token: String, pubkey: Slice[U8], opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+  p = parse_jws_parts(token, "EdDSA")?
+  si_b = bytes_of_str(p.signing_input)
+  if !crypto.ed25519_verify(pubkey, si_b.as_slice, p.sig.as_slice)
+    return Result[JwtClaims, String].err("invalid JWT EdDSA signature")
+  end
+  validate_claims(p.payload_json, opts)
+end
+
+# ---- JWKS parser ----
+
+def parse_jwks(src: String) -> Result[Array[Jwk], String]
+  root = json.parse(src)?
+  keys_v = json.obj_get(root, "keys")
+  if keys_v == nil
+    return Result[Array[Jwk], String].err("JWKS missing keys array")
+  end
+  keys = json.as_arr(keys_v)
+  if keys == nil
+    return Result[Array[Jwk], String].err("JWKS keys must be an array")
+  end
+  out = Array[Jwk].new()
+  i: Usize = 0
+  while i < keys.len
+    item = keys[i]
+    kty = json.obj_get_str(item, "kty") ?? ""
+    if kty.len == 0
+      return Result[Array[Jwk], String].err("JWK missing kty")
+    end
+    out.push(Jwk {
+      kty: kty,
+      kid: json.obj_get_str(item, "kid") ?? "",
+      alg: json.obj_get_str(item, "alg") ?? "",
+      use_field: json.obj_get_str(item, "use") ?? "",
+      crv: json.obj_get_str(item, "crv") ?? "",
+      x: json.obj_get_str(item, "x") ?? "",
+      n: json.obj_get_str(item, "n") ?? "",
+      e: json.obj_get_str(item, "e") ?? ""
+    })
+    i += 1
+  end
+  Result[Array[Jwk], String].ok(out)
+end
+
+# ---- RFC 4226 / RFC 6238 HOTP & TOTP ----
+
+priv def hmac_sha1(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 20]
+  k_pad = StaticArray[U8, 64].zero()
+  if key.len > 64
+    kh = sha1.digest(key)
+    i: Usize = 0
+    while i < 20
+      k_pad[i] = kh[i]
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < key.len
+      k_pad[i] = key[i]
+      i += 1
+    end
+  end
+  inner = Array[U8].new()
+  i: Usize = 0
+  while i < 64
+    inner.push(k_pad[i] ^ 0x36)
+    i += 1
+  end
+  i = 0
+  while i < data.len
+    inner.push(data[i])
+    i += 1
+  end
+  ih = sha1.digest(inner.as_slice)
+  outer = Array[U8].new()
+  i = 0
+  while i < 64
+    outer.push(k_pad[i] ^ 0x5c)
+    i += 1
+  end
+  i = 0
+  while i < 20
+    outer.push(ih[i])
+    i += 1
+  end
+  crypto.secure_zero(k_pad.as_slice)
+  sha1.digest(outer.as_slice)
+end
+
+priv def format_otp_digits(code: U32, digits: I32) -> String
+  d_mod: U32 = 1
+  k: I32 = 0
+  while k < digits
+    d_mod = d_mod * 10
+    k += 1
+  end
+  v = code % d_mod
+  s = "#{v}"
+  out = ""
+  pad = digits.to_usize - s.len
+  p: Usize = 0
+  while p < pad
+    out = out + "0"
+    p += 1
+  end
+  out + s
+end
+
+def hotp(secret: Slice[U8], counter: U64, digits: I32 = 6, algo: OtpAlg = OtpAlg.sha1) -> Result[String, String]
+  if digits < 6 or digits > 8
+    return Result[String, String].err("OTP digits must be 6..8")
+  end
+  cb = StaticArray[U8, 8].zero()
+  binary.put_u64_be(cb.as_slice, 0, counter)
+  code: U32 = 0
+  match algo
+  when OtpAlg.sha1
+    mac = hmac_sha1(secret, cb.as_slice)
+    off = (mac[19] & 15).to_usize
+    code = ((mac[off].to_u32 & 127) << 24) | (mac[off + 1].to_u32 << 16) | (mac[off + 2].to_u32 << 8) | mac[off + 3].to_u32
+  when OtpAlg.sha256
+    mac = crypto.hmac_sha256(secret, cb.as_slice)
+    off = (mac[31] & 15).to_usize
+    code = ((mac[off].to_u32 & 127) << 24) | (mac[off + 1].to_u32 << 16) | (mac[off + 2].to_u32 << 8) | mac[off + 3].to_u32
+  when OtpAlg.sha512
+    mac = crypto.hmac_sha512(secret, cb.as_slice)
+    off = (mac[63] & 15).to_usize
+    code = ((mac[off].to_u32 & 127) << 24) | (mac[off + 1].to_u32 << 16) | (mac[off + 2].to_u32 << 8) | mac[off + 3].to_u32
+  end
+  Result[String, String].ok(format_otp_digits(code, digits))
+end
+
+def totp(secret: Slice[U8], unix_sec: I64, period: I64 = 30, digits: I32 = 6, algo: OtpAlg = OtpAlg.sha1) -> Result[String, String]
+  if period <= 0 or unix_sec < 0
+    return Result[String, String].err("invalid TOTP period or timestamp")
+  end
+  hotp(secret, (unix_sec / period).to_u64, digits, algo)
+end
+
+def totp_verify(secret: Slice[U8], code: String, unix_sec: I64, window: I64 = 1, period: I64 = 30, digits: I32 = 6, algo: OtpAlg = OtpAlg.sha1) -> Bool
+  if period <= 0 or unix_sec < 0 or window < 0
+    return false
+  end
+  step = unix_sec / period
+  code_b = bytes_of_str(code)
+  matched = false
+  d = -window
+  while d <= window
+    if step + d >= 0
+      match hotp(secret, (step + d).to_u64, digits, algo)
+      when .ok(exp_s)
+        exp_b = bytes_of_str(exp_s)
+        if crypto.constant_time_eq(code_b.as_slice, exp_b.as_slice)
+          matched = true
+        end
+      when .err(_)
+        return false
+      end
+    end
+    d += 1
+  end
+  matched
+end
+
+# ---- RFC 7636 OAuth2 PKCE (S256) ----
+
+def pkce_generate_verifier(byte_len: Usize = 32) -> Result[String, String]
+  if byte_len < 32 or byte_len > 96
+    return Result[String, String].err("PKCE verifier entropy must be 32..96 bytes")
+  end
+  raw = rand.bytes(byte_len)?
+  Result[String, String].ok(b64.encode_url_nopad(raw.as_slice))
+end
+
+def pkce_challenge_s256(verifier: String) -> String
+  vb = bytes_of_str(verifier)
+  h = sha256.digest(vb.as_slice)
+  b64.encode_url_nopad(h.as_slice)
+end
+
+def pkce_verify_s256(verifier: String, challenge: String) -> Bool
+  computed = pkce_challenge_s256(verifier)
+  cb = bytes_of_str(computed)
+  eb = bytes_of_str(challenge)
+  crypto.constant_time_eq(cb.as_slice, eb.as_slice)
+end

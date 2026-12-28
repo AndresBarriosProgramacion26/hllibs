@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_pg (wire framing, RFC 7677 SCRAM-SHA-256, loopback mock server).
+
+import "std/binary" as binary
+import "std/net" as net
+import "std/test" as t
+import "std/thread" as thread
+import "std/result" as result
+import "lib" as pg
+
+def test_scram_sha256_rfc7677_vector() -> Void
+  # Official RFC 7677 Section 3 SCRAM-SHA-256 test vector.
+  c_nonce = "rOprNGfwEbeRWgbNEkqO"
+  cf_bare = pg.scram_client_first_bare("user", c_nonce)
+  t.assert_eq_str(cf_bare, "n=user,r=rOprNGfwEbeRWgbNEkqO", "client-first-bare")
+  t.assert_eq_str(pg.scram_client_first("user", c_nonce), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO", "client-first")
+
+  sf = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+  match pg.scram_compute_final("pencil", cf_bare, sf, c_nonce)
+  when .ok(res)
+    t.assert_eq_str(
+      res.client_final_msg,
+      "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+      "RFC 7677 client-final-message"
+    )
+    t.assert(
+      pg.scram_verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", res.expected_server_sig_b64),
+      "RFC 7677 server signature verified"
+    )
+    t.assert(!pg.scram_verify_server_final("v=bad=", res.expected_server_sig_b64), "tampered server sig rejected")
+  when .err(e)
+    t.fail(e)
+  end
+end
+
+def test_pg_framing_and_decoding() -> Void
+  t.assert_eq_str(pg.escape_literal("O'Reilly"), "'O''Reilly'", "escape single quote")
+  q = pg.encode_query("SELECT 1")
+  t.assert_eq_u64(q[0].to_u64, 81, "Q tag")
+  t.assert_eq_u64(binary.get_u32_be(q.as_slice, 1).to_u64, 13, "Q length")
+
+  # RowDescription for 1 column named "id" (int4 oid=23).
+  rd_p: Array[U8] = [
+    0, 1,
+    105, 100, 0,
+    0, 0, 0, 0,
+    0, 0,
+    0, 0, 0, 23,
+    0, 4,
+    255, 255, 255, 255,
+    0, 0
+  ]
+  match pg.decode_row_description(rd_p.as_slice)
+  when .ok(cols)
+    t.assert_eq_i64(cols.len.to_i64, 1, "1 column")
+    t.assert_eq_str(cols[0].name, "id", "col name id")
+    t.assert_eq_u64(cols[0].type_oid.to_u64, 23, "col oid 23")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # DataRow with 2 fields: "42" and NULL.
+  dr_p: Array[U8] = [
+    0, 2,
+    0, 0, 0, 2, 52, 50,
+    255, 255, 255, 255
+  ]
+  match pg.decode_data_row(dr_p.as_slice)
+  when .ok(row)
+    t.assert_eq_i64(pg.decode_col_i64(row.values[0]) ?? -1, 42, "col 0 == 42")
+    t.assert(row.values[1] == nil, "col 1 is NULL")
+  when .err(e)
+    t.fail(e)
+  end
+
+  t.assert(pg.decode_col_bool("t") ?? false, "bool t")
+  t.assert(!(pg.decode_col_bool("f") ?? true), "bool f")
+end
+
+def mock_pg_server(listener: net.TcpListener) -> Void
+  match listener.accept()
+  when .err(_)
+    listener.close()
+    return
+  when .ok(cli)
+    defer cli.close()
+    defer listener.close()
+    _ = cli.set_timeout_ms(2000)
+    buf = Array[U8].new()
+    k: Usize = 0
+    while k < 256
+      buf.push(0)
+      k += 1
+    end
+    # Read StartupMessage.
+    _ = cli.read_bytes(buf.as_slice)
+    # Reply AuthenticationOk (R, len=8, 0) + ReadyForQuery (Z, len=5, 'I').
+    auth_ok: Array[U8] = [82, 0, 0, 0, 8, 0, 0, 0, 0, 90, 0, 0, 0, 5, 73]
+    _ = cli.write_bytes(auth_ok.as_slice)
+    # Read Simple Query.
+    _ = cli.read_bytes(buf.as_slice)
+    # Reply RowDescription + DataRow("99") + CommandComplete("SELECT 1") + ReadyForQuery.
+    reply: Array[U8] = [
+      84, 0, 0, 0, 26, 0, 1, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0,
+      68, 0, 0, 0, 12, 0, 1, 0, 0, 0, 2, 57, 57,
+      67, 0, 0, 0, 13, 83, 69, 76, 69, 67, 84, 32, 49, 0,
+      90, 0, 0, 0, 5, 73
+    ]
+    _ = cli.write_bytes(reply.as_slice)
+    # Read Terminate.
+    _ = cli.read_bytes(buf.as_slice)
+  end
+end
+
+def test_pg_loopback_mock_query() -> Void
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        mock_pg_server(lis)
+      end)
+    match pg.connect("127.0.0.1", port, "postgres", "", "postgres", pg.PgSslMode.disable, 2000)
+    when .err(e)
+      t.fail(e)
+    when .ok(client)
+      match client.query("SELECT 99 AS n")
+      when .err(e)
+        t.fail(e)
+      when .ok(res)
+        t.assert_eq_i64(res.columns.len.to_i64, 1, "mock 1 col")
+        t.assert_eq_str(res.columns[0].name, "n", "mock col n")
+        t.assert_eq_i64(res.rows.len.to_i64, 1, "mock 1 row")
+        t.assert_eq_i64(pg.decode_col_i64(res.rows[0].values[0]) ?? -1, 99, "mock val 99")
+        t.assert_eq_str(res.command_tag, "SELECT 1", "mock cmd tag")
+      end
+      client.close()
+    end
+    th.join()
+  end
+end

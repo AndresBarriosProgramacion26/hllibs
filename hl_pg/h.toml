@@ -1,0 +1,10 @@
+[package]
+name = "hl_pg"
+version = "0.1.0"
+
+[build]
+entry = "src/lib.hln"
+opt = 2
+
+[dependencies]
+hl_crypto = "../hl_crypto"

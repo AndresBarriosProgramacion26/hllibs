@@ -1,0 +1,457 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 2045/2046 MIME headers, quoted-printable, multipart codec, and RFC 5322 email builder.
+
+import "std/base64" as b64
+import "std/result" as result
+import "std/str" as str
+
+struct MimeHeader
+  name: String
+  value: String
+end
+
+struct MultipartPart
+  headers: Array[MimeHeader]
+  body: Array[U8]
+end
+
+struct MultipartMessage
+  content_type: String
+  body: String
+end
+
+struct EmailAttachment
+  filename: String
+  content_type: String
+  data: Array[U8]
+end
+
+struct EmailMessage
+  from_addr: String
+  to_addrs: Array[String]
+  cc_addrs: Array[String]
+  subject: String
+  body_text: String
+  body_html: String
+  extra_headers: Array[MimeHeader]
+  attachments: Array[EmailAttachment]
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  if end_i <= start
+    return ""
+  end
+  sl = s.slice(start, end_i)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+priv def has_ctl_crlf(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 13 or s[i] == 10 or s[i] == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def hex_upper(n: U8) -> U8
+  if n < 10
+    return 48 + n
+  end
+  55 + n
+end
+
+priv def hex_val(ch: U8) -> I32
+  if ch >= 48 and ch <= 57
+    return (ch - 48).to_i32
+  elsif ch >= 65 and ch <= 70
+    return (ch - 55).to_i32
+  elsif ch >= 97 and ch <= 102
+    return (ch - 87).to_i32
+  end
+  -1
+end
+
+priv def push_str(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+end
+
+priv def fold_header_line(name: String, value: String) -> String
+  line = name + ": " + value
+  if line.len <= 78
+    return line + "\r\n"
+  end
+  out = Array[U8].new()
+  col: Usize = 0
+  push_str(out, name)
+  out.push(58)
+  out.push(32)
+  col = name.len + 2
+  words = str.split(value, 32)
+  i: Usize = 0
+  while i < words.len
+    w = words[i]
+    if i > 0
+      if col + 1 + w.len > 78
+        out.push(13)
+        out.push(10)
+        out.push(32)
+        col = 1
+      else
+        out.push(32)
+        col += 1
+      end
+    end
+    push_str(out, w)
+    col += w.len
+    i += 1
+  end
+  out.push(13)
+  out.push(10)
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+def format_headers(headers: Array[MimeHeader]) -> Result[String, String]
+  out = ""
+  i: Usize = 0
+  while i < headers.len
+    h = headers[i]
+    if h.name.len == 0 or has_ctl_crlf(h.name) or has_ctl_crlf(h.value)
+      return Result[String, String].err("invalid MIME header name or value")
+    end
+    out = out + fold_header_line(h.name, h.value)
+    i += 1
+  end
+  Result[String, String].ok(out)
+end
+
+def parse_headers(raw: String) -> Result[Array[MimeHeader], String]
+  out = Array[MimeHeader].new()
+  norm = str.replace_all(raw, "\r\n", "\n")
+  lines = str.split(norm, 10)
+  i: Usize = 0
+  while i < lines.len
+    ln = lines[i]
+    if ln.len == 0
+      break
+    end
+    if (ln[0] == 32 or ln[0] == 9) and out.len > 0
+      # Unfold continuation line onto previous header.
+      idx = out.len - 1
+      out[idx].value = out[idx].value + " " + str.trim(ln)
+    else
+      colon = str.index_of(ln, ":")
+      if colon == nil or colon == 0
+        return Result[Array[MimeHeader], String].err("malformed MIME header line")
+      end
+      name = str.trim(substr(ln, 0, colon))
+      val = str.trim(substr(ln, colon + 1, ln.len))
+      out.push(MimeHeader { name: name, value: val })
+    end
+    i += 1
+  end
+  Result[Array[MimeHeader], String].ok(out)
+end
+
+def header_get(headers: Array[MimeHeader], name: String) -> String?
+  i: Usize = 0
+  while i < headers.len
+    if str.equal_fold(headers[i].name, name)
+      return headers[i].value
+    end
+    i += 1
+  end
+  nil
+end
+
+# RFC 2045 Section 6.7 Quoted-Printable encoding.
+def qp_encode(data: Slice[U8]) -> String
+  if data.len == 0
+    return ""
+  end
+  out = Array[U8].new()
+  col: Usize = 0
+  i: Usize = 0
+  while i < data.len
+    b = data[i]
+    if b == 13 and i + 1 < data.len and data[i + 1] == 10
+      out.push(13)
+      out.push(10)
+      col = 0
+      i += 2
+    elsif b == 10
+      out.push(13)
+      out.push(10)
+      col = 0
+      i += 1
+    else
+      is_ws = b == 32 or b == 9
+      next_eol = (i + 1 == data.len) or data[i + 1] == 10 or data[i + 1] == 13
+      literal = (b >= 33 and b <= 126 and b != 61) or (is_ws and !next_eol)
+      need: Usize = 3
+      if literal
+        need = 1
+      end
+      if col + need > 75
+        out.push(61)
+        out.push(13)
+        out.push(10)
+        col = 0
+      end
+      if literal
+        out.push(b)
+        col += 1
+      else
+        out.push(61)
+        out.push(hex_upper((b >> 4) & 15))
+        out.push(hex_upper(b & 15))
+        col += 3
+      end
+      i += 1
+    end
+  end
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+def qp_decode(src: String) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < src.len
+    if src[i] == 61
+      if i + 2 <= src.len and i + 1 < src.len and src[i + 1] == 13 and i + 2 < src.len and src[i + 2] == 10
+        i += 3
+      elsif i + 1 < src.len and src[i + 1] == 10
+        i += 2
+      elsif i + 2 < src.len
+        hi = hex_val(src[i + 1])
+        lo = hex_val(src[i + 2])
+        if hi < 0 or lo < 0
+          return Result[Array[U8], String].err("invalid quoted-printable escape")
+        end
+        out.push(((hi << 4) | lo).to_u8)
+        i += 3
+      else
+        return Result[Array[U8], String].err("truncated quoted-printable escape")
+      end
+    else
+      out.push(src[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+priv def is_safe_boundary(b: String) -> Bool
+  if b.len == 0 or b.len > 70
+    return false
+  end
+  i: Usize = 0
+  while i < b.len
+    ch = b[i]
+    if ch <= 32 or ch >= 127 or ch == 34
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def build_multipart(subtype: String, boundary: String, parts: Array[MultipartPart]) -> Result[MultipartMessage, String]
+  if !is_safe_boundary(boundary)
+    return Result[MultipartMessage, String].err("invalid MIME boundary")
+  end
+  if has_ctl_crlf(subtype) or subtype.len == 0
+    return Result[MultipartMessage, String].err("invalid multipart subtype")
+  end
+  marker = "--" + boundary
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < parts.len
+    p = parts[i]
+    body_s = ""
+    if p.body.len > 0
+      body_s = String.from_bytes(p.body.as_slice.ptr, p.body.len)
+    end
+    if str.contains(body_s, marker)
+      return Result[MultipartMessage, String].err("MIME boundary collision inside part body")
+    end
+    push_str(buf, marker)
+    push_str(buf, "\r\n")
+    hdr_s = format_headers(p.headers)?
+    push_str(buf, hdr_s)
+    push_str(buf, "\r\n")
+    j: Usize = 0
+    while j < p.body.len
+      buf.push(p.body[j])
+      j += 1
+    end
+    push_str(buf, "\r\n")
+    i += 1
+  end
+  push_str(buf, marker)
+  push_str(buf, "--\r\n")
+  Result[MultipartMessage, String].ok(MultipartMessage {
+    content_type: "multipart/" + subtype + "; boundary=\"" + boundary + "\"",
+    body: String.from_bytes(buf.as_slice.ptr, buf.len)
+  })
+end
+
+def parse_multipart(boundary: String, body: String) -> Result[Array[MultipartPart], String]
+  if !is_safe_boundary(boundary)
+    return Result[Array[MultipartPart], String].err("invalid MIME boundary")
+  end
+  delim = "--" + boundary
+  close_delim = delim + "--"
+  norm = str.replace_all(body, "\r\n", "\n")
+  parts = Array[MultipartPart].new()
+  pos: Usize = 0
+  first_idx = str.index_of(norm, delim)
+  if first_idx == nil
+    return Result[Array[MultipartPart], String].err("opening multipart boundary not found")
+  end
+  pos = first_idx + delim.len
+  while pos <= norm.len
+    if substr(norm, pos, pos + 2) == "--"
+      break
+    end
+    if pos < norm.len and norm[pos] == 10
+      pos += 1
+    end
+    next_delim = str.index_of(substr(norm, pos, norm.len), "\n" + delim)
+    if next_delim == nil
+      return Result[Array[MultipartPart], String].err("unterminated multipart body")
+    end
+    chunk = substr(norm, pos, pos + next_delim)
+    sep = str.index_of(chunk, "\n\n")
+    if sep == nil
+      return Result[Array[MultipartPart], String].err("missing header/body separator in part")
+    end
+    hdr_s = substr(chunk, 0, sep)
+    b_s = substr(chunk, sep + 2, chunk.len)
+    hdrs = parse_headers(hdr_s)?
+    b_arr = Array[U8].new()
+    k: Usize = 0
+    while k < b_s.len
+      b_arr.push(b_s[k])
+      k += 1
+    end
+    parts.push(MultipartPart { headers: hdrs, body: b_arr })
+    pos = pos + next_delim + 1 + delim.len
+  end
+  _ = close_delim
+  Result[Array[MultipartPart], String].ok(parts)
+end
+
+priv def bytes_of_str(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+priv def wrap_b64_76(raw: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    if i > 0 and (i % 76) == 0
+      out.push(13)
+      out.push(10)
+    end
+    out.push(raw[i])
+    i += 1
+  end
+  if out.len == 0
+    return ""
+  end
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+def build_rfc5322(msg: EmailMessage, boundary_seed: String = "hl_mime_bnd_01") -> Result[String, String]
+  hdrs = Array[MimeHeader].new()
+  hdrs.push(MimeHeader { name: "From", value: msg.from_addr })
+  if msg.to_addrs.len > 0
+    hdrs.push(MimeHeader { name: "To", value: str.join(msg.to_addrs, ", ") })
+  end
+  if msg.cc_addrs.len > 0
+    hdrs.push(MimeHeader { name: "Cc", value: str.join(msg.cc_addrs, ", ") })
+  end
+  hdrs.push(MimeHeader { name: "Subject", value: msg.subject })
+  hdrs.push(MimeHeader { name: "MIME-Version", value: "1.0" })
+  ei: Usize = 0
+  while ei < msg.extra_headers.len
+    hdrs.push(msg.extra_headers[ei])
+    ei += 1
+  end
+
+  if msg.attachments.len == 0 and msg.body_html.len == 0
+    hdrs.push(MimeHeader { name: "Content-Type", value: "text/plain; charset=utf-8" })
+    hdrs.push(MimeHeader { name: "Content-Transfer-Encoding", value: "quoted-printable" })
+    hs = format_headers(hdrs)?
+    bt = bytes_of_str(msg.body_text)
+    return Result[String, String].ok(hs + "\r\n" + qp_encode(bt.as_slice) + "\r\n")
+  end
+
+  alt_parts = Array[MultipartPart].new()
+  if msg.body_text.len > 0
+    th = [
+      MimeHeader { name: "Content-Type", value: "text/plain; charset=utf-8" },
+      MimeHeader { name: "Content-Transfer-Encoding", value: "quoted-printable" }
+    ]
+    bt = bytes_of_str(msg.body_text)
+    alt_parts.push(MultipartPart { headers: th, body: bytes_of_str(qp_encode(bt.as_slice)) })
+  end
+  if msg.body_html.len > 0
+    hh = [
+      MimeHeader { name: "Content-Type", value: "text/html; charset=utf-8" },
+      MimeHeader { name: "Content-Transfer-Encoding", value: "quoted-printable" }
+    ]
+    bh = bytes_of_str(msg.body_html)
+    alt_parts.push(MultipartPart { headers: hh, body: bytes_of_str(qp_encode(bh.as_slice)) })
+  end
+
+  if msg.attachments.len == 0
+    mp = build_multipart("alternative", boundary_seed + "_alt", alt_parts)?
+    hdrs.push(MimeHeader { name: "Content-Type", value: mp.content_type })
+    hs = format_headers(hdrs)?
+    return Result[String, String].ok(hs + "\r\n" + mp.body)
+  end
+
+  mixed_parts = Array[MultipartPart].new()
+  if alt_parts.len > 1
+    alt_mp = build_multipart("alternative", boundary_seed + "_alt", alt_parts)?
+    ah = [MimeHeader { name: "Content-Type", value: alt_mp.content_type }]
+    mixed_parts.push(MultipartPart { headers: ah, body: bytes_of_str(alt_mp.body) })
+  elsif alt_parts.len == 1
+    mixed_parts.push(alt_parts[0])
+  end
+  ai: Usize = 0
+  while ai < msg.attachments.len
+    att = msg.attachments[ai]
+    if has_ctl_crlf(att.filename) or str.contains(att.filename, "\"")
+      return Result[String, String].err("invalid attachment filename")
+    end
+    enc = wrap_b64_76(b64.encode(att.data.as_slice))
+    ah = [
+      MimeHeader { name: "Content-Type", value: att.content_type + "; name=\"" + att.filename + "\"" },
+      MimeHeader { name: "Content-Disposition", value: "attachment; filename=\"" + att.filename + "\"" },
+      MimeHeader { name: "Content-Transfer-Encoding", value: "base64" }
+    ]
+    mixed_parts.push(MultipartPart { headers: ah, body: bytes_of_str(enc) })
+    ai += 1
+  end
+  mp = build_multipart("mixed", boundary_seed + "_mix", mixed_parts)?
+  hdrs.push(MimeHeader { name: "Content-Type", value: mp.content_type })
+  hs = format_headers(hdrs)?
+  Result[String, String].ok(hs + "\r\n" + mp.body)
+end

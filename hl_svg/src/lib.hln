@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Typed SVG scene builder, serializer, and XML-backed parser.
+
+import "std/result" as result
+import "hl_xml/lib" as xml
+
+struct SvgAttr
+  name: String
+  value: String
+end
+
+struct SvgStyle
+  fill: String
+  stroke: String
+  stroke_width: F64
+  opacity: F64
+end
+
+def default_style(fill: String = "none", stroke: String = "none", stroke_width: F64 = 0.0, opacity: F64 = 1.0) -> SvgStyle
+  SvgStyle { fill: fill, stroke: stroke, stroke_width: stroke_width, opacity: opacity }
+end
+
+class SvgDoc
+  width: F64
+  height: F64
+  view_box: String
+  root: xml.XmlNode
+
+  def initialize(@width: F64, @height: F64, @view_box: String = "")
+    @root = xml.element("svg")
+    @root.set_attr("xmlns", "http://www.w3.org/2000/svg")
+    @root.set_attr("width", "#{@width}")
+    @root.set_attr("height", "#{@height}")
+    if @view_box.len > 0
+      @root.set_attr("viewBox", @view_box)
+    else
+      @root.set_attr("viewBox", "0 0 #{@width} #{@height}")
+    end
+  end
+
+  def add_node(node: xml.XmlNode) -> Void
+    @root.add_child(node)
+  end
+
+  def to_svg() -> String
+    xml.node_to_xml(@root)
+  end
+
+  def to_pretty_svg(indent_size: I32 = 2) -> String
+    xml.node_to_pretty_xml(@root, indent_size)
+  end
+end
+
+priv def apply_style(el: xml.XmlNode, style: SvgStyle) -> Void
+  if style.fill.len > 0
+    el.set_attr("fill", style.fill)
+  end
+  if style.stroke.len > 0
+    el.set_attr("stroke", style.stroke)
+  end
+  if style.stroke_width > 0.0
+    el.set_attr("stroke-width", "#{style.stroke_width}")
+  end
+  if style.opacity < 1.0
+    el.set_attr("opacity", "#{style.opacity}")
+  end
+end
+
+def svg_rect(x: F64, y: F64, w: F64, h: F64, style: SvgStyle, rx: F64 = 0.0) -> xml.XmlNode
+  el = xml.element("rect")
+  el.set_attr("x", "#{x}")
+  el.set_attr("y", "#{y}")
+  el.set_attr("width", "#{w}")
+  el.set_attr("height", "#{h}")
+  if rx > 0.0
+    el.set_attr("rx", "#{rx}")
+  end
+  apply_style(el, style)
+  el
+end
+
+def svg_circle(cx: F64, cy: F64, r: F64, style: SvgStyle) -> xml.XmlNode
+  el = xml.element("circle")
+  el.set_attr("cx", "#{cx}")
+  el.set_attr("cy", "#{cy}")
+  el.set_attr("r", "#{r}")
+  apply_style(el, style)
+  el
+end
+
+def svg_ellipse(cx: F64, cy: F64, rx: F64, ry: F64, style: SvgStyle) -> xml.XmlNode
+  el = xml.element("ellipse")
+  el.set_attr("cx", "#{cx}")
+  el.set_attr("cy", "#{cy}")
+  el.set_attr("rx", "#{rx}")
+  el.set_attr("ry", "#{ry}")
+  apply_style(el, style)
+  el
+end
+
+def svg_line(x1: F64, y1: F64, x2: F64, y2: F64, style: SvgStyle) -> xml.XmlNode
+  el = xml.element("line")
+  el.set_attr("x1", "#{x1}")
+  el.set_attr("y1", "#{y1}")
+  el.set_attr("x2", "#{x2}")
+  el.set_attr("y2", "#{y2}")
+  apply_style(el, style)
+  el
+end
+
+def svg_polyline(points: String, style: SvgStyle) -> xml.XmlNode
+  el = xml.element("polyline")
+  el.set_attr("points", points)
+  apply_style(el, style)
+  el
+end
+
+def svg_polygon(points: String, style: SvgStyle) -> xml.XmlNode
+  el = xml.element("polygon")
+  el.set_attr("points", points)
+  apply_style(el, style)
+  el
+end
+
+def svg_path(d: String, style: SvgStyle) -> xml.XmlNode
+  el = xml.element("path")
+  el.set_attr("d", d)
+  apply_style(el, style)
+  el
+end
+
+def svg_text(x: F64, y: F64, content: String, fill: String = "#000000", font_size: F64 = 14.0, font_family: String = "sans-serif") -> xml.XmlNode
+  el = xml.element("text")
+  el.set_attr("x", "#{x}")
+  el.set_attr("y", "#{y}")
+  el.set_attr("fill", fill)
+  el.set_attr("font-size", "#{font_size}")
+  el.set_attr("font-family", font_family)
+  el.add_text(content)
+  el
+end
+
+def svg_group(id: String = "", transform: String = "") -> xml.XmlNode
+  el = xml.element("g")
+  if id.len > 0
+    el.set_attr("id", id)
+  end
+  if transform.len > 0
+    el.set_attr("transform", transform)
+  end
+  el
+end
+
+def parse_svg(src: String) -> Result[SvgDoc, String]
+  doc = xml.parse(src)?
+  root = doc.root
+  if root.tag != "svg"
+    return Result[SvgDoc, String].err("root XML element is not <svg>")
+  end
+  out = SvgDoc.new(0.0, 0.0, root.attr("viewBox") ?? "")
+  out.root = root
+  Result[SvgDoc, String].ok(out)
+end

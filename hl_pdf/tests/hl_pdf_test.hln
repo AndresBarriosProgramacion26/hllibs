@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_pdf.
+
+import "std/test" as t
+import "std/str" as str
+import "std/result" as result
+import "lib" as pdf
+
+def test_pdf_multipage_and_xref_offsets() -> Void
+  doc = pdf.PdfDoc.new()
+  p1 = doc.add_letter_page()
+  p1.set_fill_rgb(0.1, 0.2, 0.8)
+  p1.draw_rect(36.0, 700.0, 540.0, 56.0, true, false)
+  p1.set_fill_rgb(1.0, 1.0, 1.0)
+  p1.draw_text(pdf.font_helvetica_bold(), 20.0, 50.0, 720.0, "Hello (PDF) \\ World")
+  p1.set_stroke_rgb(0.0, 0.0, 0.0)
+  p1.set_line_width(1.5)
+  p1.draw_line(36.0, 680.0, 576.0, 680.0)
+
+  # 2x2 RGB image XObject.
+  rgb: Array[U8] = [
+    255, 0, 0,   0, 255, 0,
+    0, 0, 255,   255, 255, 255
+  ]
+  img_id: I32 = 0
+  match doc.add_image_rgb(2, 2, rgb)
+  when .ok(id)
+    img_id = id
+  when .err(e)
+    t.fail(e)
+  end
+  p2 = doc.add_a4_page()
+  p2.draw_text(pdf.font_courier(), 12.0, 40.0, 800.0, "Page 2")
+  p2.draw_image(img_id, 40.0, 600.0, 100.0, 100.0)
+
+  match doc.to_bytes()
+  when .ok(bytes)
+    s = String.from_bytes(bytes.as_slice.ptr, bytes.len)
+    t.assert(str.starts_with(s, "%PDF-1.4\n"), "PDF 1.4 header")
+    t.assert(str.contains(s, "/Count 2"), "2 pages")
+    t.assert(str.contains(s, "Hello \\(PDF\\) \\\\ World"), "escaped string")
+    t.assert(str.contains(s, "/Subtype /Image"), "image XObject")
+    t.assert(str.contains(s, "/Im1 Do"), "image invoked")
+    t.assert(str.ends_with(s, "%%EOF\n"), "EOF marker")
+
+    # Verify startxref points directly at "xref\n".
+    sx = str.index_of(s, "startxref\n")
+    t.assert(sx != nil, "has startxref")
+    if sx != nil
+      tail = s.slice(sx + 10, s.len)
+      tail_s = String.from_bytes(tail.ptr, tail.len)
+      nl = str.index_of(tail_s, "\n")
+      t.assert(nl != nil, "startxref newline")
+      if nl != nil
+        off_sl = tail_s.slice(0, nl)
+        off_s = String.from_bytes(off_sl.ptr, off_sl.len)
+        off_v = str.parse_i64(off_s)
+        t.assert(off_v != nil, "startxref parses")
+        if off_v != nil
+          x_sl = s.slice(off_v.to_usize, off_v.to_usize + 5)
+          t.assert_eq_str(String.from_bytes(x_sl.ptr, x_sl.len), "xref\n", "startxref targets xref table")
+        end
+      end
+    end
+  when .err(e)
+    t.fail(e)
+  end
+end
+
+def test_pdf_errors() -> Void
+  empty = pdf.PdfDoc.new()
+  match empty.to_bytes()
+  when .ok(_)
+    t.fail("empty pdf should error")
+  when .err(_)
+    t.assert(true, "empty pdf rejected")
+  end
+  match empty.add_image_rgb(2, 2, [1, 2, 3])
+  when .ok(_)
+    t.fail("short rgb buffer should error")
+  when .err(_)
+    t.assert(true, "short rgb rejected")
+  end
+end

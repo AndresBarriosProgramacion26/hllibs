@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_auth (JWT/JWS, JWKS, RFC 4226/6238 HOTP/TOTP, RFC 7636 PKCE).
+
+import "std/base64" as b64
+import "std/test" as t
+import "std/result" as result
+import "hl_crypto/lib" as crypto
+import "lib" as auth
+
+def str_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def test_jwt_hs256_hs512_eddsa_and_security_guards() -> Void
+  secret = str_bytes("super-secret-signing-key-32bytes")
+  claims = "{\"sub\":\"user1\",\"iss\":\"https://auth.example.invalid\",\"aud\":[\"api\",\"web\"],\"exp\":2000,\"nbf\":1000}"
+  opts = auth.default_verify_opts(1500, "https://auth.example.invalid", "api", 0)
+
+  tok256 = auth.jwt_sign_hs256(claims, secret.as_slice, "k1")
+  match auth.jwt_verify_hs256(tok256, secret.as_slice, opts)
+  when .ok(c)
+    t.assert_eq_str(c.sub, "user1", "hs256 sub")
+  when .err(e)
+    t.fail(e)
+  end
+
+  tok512 = auth.jwt_sign_hs512(claims, secret.as_slice)
+  match auth.jwt_verify_hs512(tok512, secret.as_slice, opts)
+  when .ok(c)
+    t.assert_eq_str(c.iss, "https://auth.example.invalid", "hs512 iss")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # EdDSA roundtrip.
+  seed = StaticArray[U8, 32].zero()
+  seed[0] = 7
+  kp = crypto.ed25519_keypair_from_seed(seed)
+  tok_ed = auth.jwt_sign_eddsa(claims, seed, "ed1")
+  match auth.jwt_verify_eddsa(tok_ed, kp.public_key.as_slice, opts)
+  when .ok(c)
+    t.assert_eq_str(c.sub, "user1", "eddsa sub")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Reject alg=none.
+  none_hdr = b64.encode_url_nopad(str_bytes("{\"alg\":\"none\",\"typ\":\"JWT\"}").as_slice)
+  none_pay = b64.encode_url_nopad(str_bytes(claims).as_slice)
+  match auth.jwt_verify_hs256(none_hdr + "." + none_pay + ".", secret.as_slice, opts)
+  when .ok(_)
+    t.fail("alg=none must fail")
+  when .err(_)
+    t.assert(true, "alg=none rejected")
+  end
+
+  # Reject alg confusion (HS512 token passed to HS256 verifier).
+  match auth.jwt_verify_hs256(tok512, secret.as_slice, opts)
+  when .ok(_)
+    t.fail("alg confusion must fail")
+  when .err(_)
+    t.assert(true, "alg mismatch rejected")
+  end
+
+  # Reject expired token.
+  exp_opts = auth.default_verify_opts(2000, "https://auth.example.invalid", "api", 0)
+  match auth.jwt_verify_hs256(tok256, secret.as_slice, exp_opts)
+  when .ok(_)
+    t.fail("expired token must fail")
+  when .err(_)
+    t.assert(true, "expired token rejected")
+  end
+
+  # Reject wrong audience.
+  aud_opts = auth.default_verify_opts(1500, "https://auth.example.invalid", "other", 0)
+  match auth.jwt_verify_hs256(tok256, secret.as_slice, aud_opts)
+  when .ok(_)
+    t.fail("wrong aud must fail")
+  when .err(_)
+    t.assert(true, "wrong aud rejected")
+  end
+end
+
+def test_jwks_and_otp_and_pkce() -> Void
+  jwks_s = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"abc123\"}]}"
+  match auth.parse_jwks(jwks_s)
+  when .ok(keys)
+    t.assert_eq_i64(keys.len.to_i64, 1, "1 jwk")
+    t.assert_eq_str(keys[0].crv, "Ed25519", "jwk crv")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # RFC 4226 Appendix D HOTP test vectors ("12345678901234567890").
+  key_s1 = str_bytes("12345678901234567890")
+  expected_hotp = ["755224", "287082", "359152", "969429", "338314"]
+  i: Usize = 0
+  while i < expected_hotp.len
+    match auth.hotp(key_s1.as_slice, i.to_u64, 6, auth.OtpAlg.sha1)
+    when .ok(code)
+      t.assert_eq_str(code, expected_hotp[i], "RFC 4226 HOTP vector")
+    when .err(e)
+      t.fail(e)
+    end
+    i += 1
+  end
+
+  # RFC 6238 Appendix B TOTP SHA-1 (T=59 -> 94287082, 8 digits).
+  match auth.totp(key_s1.as_slice, 59, 30, 8, auth.OtpAlg.sha1)
+  when .ok(code)
+    t.assert_eq_str(code, "94287082", "RFC 6238 TOTP SHA1 T=59")
+  when .err(e)
+    t.fail(e)
+  end
+  # RFC 6238 TOTP SHA-256 (32-byte key "12345678901234567890123456789012", T=59 -> 46119246).
+  key_s256 = str_bytes("12345678901234567890123456789012")
+  match auth.totp(key_s256.as_slice, 59, 30, 8, auth.OtpAlg.sha256)
+  when .ok(code)
+    t.assert_eq_str(code, "46119246", "RFC 6238 TOTP SHA256 T=59")
+    t.assert(auth.totp_verify(key_s256.as_slice, "46119246", 85, 1, 30, 8, auth.OtpAlg.sha256), "totp window verify")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # RFC 7636 Appendix B PKCE S256 test vector.
+  verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  expected_ch = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  t.assert_eq_str(auth.pkce_challenge_s256(verifier), expected_ch, "RFC 7636 PKCE S256")
+  t.assert(auth.pkce_verify_s256(verifier, expected_ch), "pkce verify pass")
+  t.assert(!auth.pkce_verify_s256(verifier, "wrong"), "pkce verify fail")
+end

@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_prop.
+
+import "std/test" as t
+import "std/str" as str
+import "lib" as pr
+
+def test_rng_determinism() -> Void
+  r1 = pr.Rng.new(42)
+  r2 = pr.Rng.new(42)
+  i: I64 = 0
+  while i < 20
+    t.assert_eq_u64(r1.next_u64(), r2.next_u64(), "same seed same stream")
+    i += 1
+  end
+  r3 = pr.Rng.new(43)
+  t.assert(r3.next_u64() != pr.Rng.new(42).next_u64(), "diff seeds diverge")
+end
+
+def prop_add_comm(a: I64, b: I64) -> Bool
+  a + b == b + a
+end
+
+def prop_small_i64(x: I64) -> Bool
+  x < 50
+end
+
+def prop_no_bang(s: String) -> Bool
+  !str.contains(s, "!")
+end
+
+def prop_sorted_len_lt_2(xs: Array[I64]) -> Bool
+  xs.len < 2
+end
+
+def test_for_all_pass_and_shrink() -> Void
+  cfg = pr.PropConfig { trials: 150, seed: 123456, max_shrinks: 100 }
+  ok_res = pr.for_all_pair_i64(cfg, -1000, 1000, &prop_add_comm)
+  t.assert(ok_res.ok, "commutativity holds")
+
+  # Shrinks any counterexample >= 50 down to exactly 50.
+  fail_i = pr.for_all_i64(cfg, 0, 100000, &prop_small_i64)
+  t.assert(!fail_i.ok, "counterexample found")
+  t.assert_eq_str(fail_i.counterexample, "50", "shrunk to minimal 50")
+
+  # Seed replay reproduces identical trial and counterexample.
+  replay = pr.for_all_i64(cfg, 0, 100000, &prop_small_i64)
+  t.assert_eq_i64(replay.trial, fail_i.trial, "same trial on replay")
+  t.assert_eq_str(replay.counterexample, fail_i.counterexample, "same counterexample on replay")
+
+  # Shrinks failing string down to single "!".
+  cfg_s = pr.PropConfig { trials: 500, seed: 98765, max_shrinks: 200 }
+  fail_s = pr.for_all_str(cfg_s, 32, &prop_no_bang)
+  t.assert(!fail_s.ok, "string counterexample found")
+  t.assert_eq_str(fail_s.counterexample, "!", "string shrunk to '!'")
+
+  # Shrinks failing array down to [0, 0].
+  fail_a = pr.for_all_i64_array(cfg, 16, -100, 100, &prop_sorted_len_lt_2)
+  t.assert(!fail_a.ok, "array counterexample found")
+  t.assert_eq_str(fail_a.counterexample, "[0, 0]", "array shrunk to [0, 0]")
+end

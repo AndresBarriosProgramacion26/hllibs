@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 1035 DNS wire protocol codec, /etc/resolv.conf parser, and UDP/TCP client.
+
+import "std/binary" as binary
+import "std/net" as net
+import "std/result" as result
+import "std/str" as str
+
+# Standard RR types.
+def qtype_a() -> U16
+  1
+end
+
+def qtype_ns() -> U16
+  2
+end
+
+def qtype_cname() -> U16
+  5
+end
+
+def qtype_ptr() -> U16
+  12
+end
+
+def qtype_mx() -> U16
+  15
+end
+
+def qtype_txt() -> U16
+  16
+end
+
+def qtype_aaaa() -> U16
+  28
+end
+
+def qtype_srv() -> U16
+  33
+end
+
+def qclass_in() -> U16
+  1
+end
+
+struct DnsHeader
+  id: U16
+  flags: U16
+  qdcount: U16
+  ancount: U16
+  nscount: U16
+  arcount: U16
+
+  def is_response() -> Bool
+    (@flags & 0x8000) != 0
+  end
+
+  def is_truncated() -> Bool
+    (@flags & 0x0200) != 0
+  end
+
+  def rcode() -> U16
+    @flags & 15
+  end
+end
+
+struct DnsQuestion
+  name: String
+  qtype: U16
+  qclass: U16
+end
+
+struct DnsRecord
+  name: String
+  rtype: U16
+  rclass: U16
+  ttl: U32
+  rdata: Array[U8]
+  ipv4: String
+  ipv6: String
+  target: String
+  priority: U16
+  weight: U16
+  port: U16
+  texts: Array[String]
+end
+
+struct DnsMessage
+  header: DnsHeader
+  questions: Array[DnsQuestion]
+  answers: Array[DnsRecord]
+  authorities: Array[DnsRecord]
+  additionals: Array[DnsRecord]
+end
+
+priv struct DecodedName
+  name: String
+  next_off: Usize
+end
+
+priv def push_u16_be(out: Array[U8], v: U16) -> Void
+  out.push(((v >> 8) & 255).to_u8)
+  out.push((v & 255).to_u8)
+end
+
+priv def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 255).to_u8)
+  out.push(((v >> 16) & 255).to_u8)
+  out.push(((v >> 8) & 255).to_u8)
+  out.push((v & 255).to_u8)
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  if end_i <= start
+    return ""
+  end
+  sl = s.slice(start, end_i)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+def encode_name(name: String, out: Array[U8]) -> Result[Bool, String]
+  if name.len == 0 or name == "."
+    out.push(0)
+    return Result[Bool, String].ok(true)
+  end
+  trimmed = name
+  if trimmed[trimmed.len - 1] == 46
+    trimmed = substr(trimmed, 0, trimmed.len - 1)
+  end
+  labels = str.split(trimmed, 46)
+  total: Usize = 1
+  i: Usize = 0
+  while i < labels.len
+    lbl = labels[i]
+    if lbl.len == 0 or lbl.len > 63
+      return Result[Bool, String].err("invalid DNS label length")
+    end
+    total += 1 + lbl.len
+    if total > 255
+      return Result[Bool, String].err("DNS domain name exceeds 255 bytes")
+    end
+    out.push(lbl.len.to_u8)
+    j: Usize = 0
+    while j < lbl.len
+      out.push(lbl[j])
+      j += 1
+    end
+    i += 1
+  end
+  out.push(0)
+  Result[Bool, String].ok(true)
+end
+
+priv def decode_name(pkt: Slice[U8], start_off: Usize, max_jumps: I32 = 16) -> Result[DecodedName, String]
+  pos = start_off
+  next_off = start_off
+  jumped = false
+  jumps: I32 = 0
+  labels = Array[String].new()
+  total_len: Usize = 0
+
+  while true
+    if pos >= pkt.len
+      return Result[DecodedName, String].err("truncated DNS name")
+    end
+    len_b = pkt[pos]
+    if len_b == 0
+      if !jumped
+        next_off = pos + 1
+      end
+      break
+    end
+    if (len_b & 0xc0) == 0xc0
+      if pos + 1 >= pkt.len
+        return Result[DecodedName, String].err("truncated DNS compression pointer")
+      end
+      ptr = (((len_b & 0x3f).to_u16 << 8) | pkt[pos + 1].to_u16).to_usize
+      if ptr >= pkt.len
+        return Result[DecodedName, String].err("DNS compression pointer out of bounds")
+      end
+      jumps += 1
+      if jumps > max_jumps
+        return Result[DecodedName, String].err("DNS compression pointer loop detected")
+      end
+      if !jumped
+        next_off = pos + 2
+        jumped = true
+      end
+      pos = ptr
+    elsif (len_b & 0xc0) != 0
+      return Result[DecodedName, String].err("invalid DNS label tag bits")
+    else
+      l_len = len_b.to_usize
+      if pos + 1 + l_len > pkt.len
+        return Result[DecodedName, String].err("DNS label extends past packet")
+      end
+      total_len += 1 + l_len
+      if total_len > 255
+        return Result[DecodedName, String].err("decoded DNS name exceeds 255 bytes")
+      end
+      labels.push(String.from_bytes(&pkt[pos + 1], l_len))
+      pos = pos + 1 + l_len
+    end
+  end
+  Result[DecodedName, String].ok(DecodedName { name: str.join(labels, "."), next_off: next_off })
+end
+
+priv def format_ipv4(b: Slice[U8]) -> String
+  if b.len != 4
+    return ""
+  end
+  "#{b[0]}.#{b[1]}.#{b[2]}.#{b[3]}"
+end
+
+priv def hex_nib(n: U8) -> U8
+  if n < 10
+    return 48 + n
+  end
+  87 + n
+end
+
+priv def format_ipv6_full(b: Slice[U8]) -> String
+  if b.len != 16
+    return ""
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < 8
+    if i > 0
+      out.push(58)
+    end
+    hi = b[i * 2]
+    lo = b[i * 2 + 1]
+    out.push(hex_nib((hi >> 4) & 15))
+    out.push(hex_nib(hi & 15))
+    out.push(hex_nib((lo >> 4) & 15))
+    out.push(hex_nib(lo & 15))
+    i += 1
+  end
+  String.from_bytes(out.as_slice.ptr, out.len)
+end
+
+def encode_query(id: U16, name: String, qtype: U16, rd: Bool = true) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  flags: U16 = 0
+  if rd
+    flags = 0x0100
+  end
+  push_u16_be(out, id)
+  push_u16_be(out, flags)
+  push_u16_be(out, 1)
+  push_u16_be(out, 0)
+  push_u16_be(out, 0)
+  push_u16_be(out, 0)
+  _ = encode_name(name, out)?
+  push_u16_be(out, qtype)
+  push_u16_be(out, qclass_in())
+  Result[Array[U8], String].ok(out)
+end
+
+def encode_response_a(id: U16, name: String, ttl: U32, a: U8, b: U8, c: U8, d: U8, truncated: Bool = false) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  flags: U16 = 0x8180
+  if truncated
+    flags = flags | 0x0200
+  end
+  push_u16_be(out, id)
+  push_u16_be(out, flags)
+  push_u16_be(out, 1)
+  push_u16_be(out, 1)
+  push_u16_be(out, 0)
+  push_u16_be(out, 0)
+  _ = encode_name(name, out)?
+  push_u16_be(out, qtype_a())
+  push_u16_be(out, qclass_in())
+  # Answer compressed pointer to question at offset 12.
+  push_u16_be(out, 0xc00c)
+  push_u16_be(out, qtype_a())
+  push_u16_be(out, qclass_in())
+  push_u32_be(out, ttl)
+  push_u16_be(out, 4)
+  out.push(a)
+  out.push(b)
+  out.push(c)
+  out.push(d)
+  Result[Array[U8], String].ok(out)
+end
+
+priv struct RecordParseStep
+  rec: DnsRecord
+  next_off: Usize
+end
+
+priv def decode_rr(pkt: Slice[U8], off: Usize) -> Result[RecordParseStep, String]
+  nm = decode_name(pkt, off)?
+  p = nm.next_off
+  if p + 10 > pkt.len
+    return Result[RecordParseStep, String].err("truncated DNS resource record header")
+  end
+  rtype = binary.get_u16_be(pkt, p)
+  rclass = binary.get_u16_be(pkt, p + 2)
+  ttl = binary.get_u32_be(pkt, p + 4)
+  rdlen = binary.get_u16_be(pkt, p + 8).to_usize
+  p += 10
+  if p + rdlen > pkt.len
+    return Result[RecordParseStep, String].err("truncated DNS rdata")
+  end
+  rdata = Array[U8].new()
+  i: Usize = 0
+  while i < rdlen
+    rdata.push(pkt[p + i])
+    i += 1
+  end
+  ipv4 = ""
+  ipv6 = ""
+  target = ""
+  priority: U16 = 0
+  weight: U16 = 0
+  port: U16 = 0
+  texts = Array[String].new()
+
+  if rtype == qtype_a() and rdlen == 4
+    ipv4 = format_ipv4(rdata.as_slice)
+  elsif rtype == qtype_aaaa() and rdlen == 16
+    ipv6 = format_ipv6_full(rdata.as_slice)
+  elsif rtype == qtype_cname() or rtype == qtype_ns() or rtype == qtype_ptr()
+    dn = decode_name(pkt, p)?
+    target = dn.name
+  elsif rtype == qtype_mx() and rdlen >= 3
+    priority = binary.get_u16_be(pkt, p)
+    dn = decode_name(pkt, p + 2)?
+    target = dn.name
+  elsif rtype == qtype_srv() and rdlen >= 7
+    priority = binary.get_u16_be(pkt, p)
+    weight = binary.get_u16_be(pkt, p + 2)
+    port = binary.get_u16_be(pkt, p + 4)
+    dn = decode_name(pkt, p + 6)?
+    target = dn.name
+  elsif rtype == qtype_txt()
+    tp: Usize = 0
+    while tp < rdlen
+      slen = pkt[p + tp].to_usize
+      tp += 1
+      if tp + slen > rdlen
+        return Result[RecordParseStep, String].err("truncated DNS TXT chunk")
+      end
+      texts.push(String.from_bytes(&pkt[p + tp], slen))
+      tp += slen
+    end
+  end
+
+  rec = DnsRecord {
+    name: nm.name,
+    rtype: rtype,
+    rclass: rclass,
+    ttl: ttl,
+    rdata: rdata,
+    ipv4: ipv4,
+    ipv6: ipv6,
+    target: target,
+    priority: priority,
+    weight: weight,
+    port: port,
+    texts: texts
+  }
+  Result[RecordParseStep, String].ok(RecordParseStep { rec: rec, next_off: p + rdlen })
+end
+
+def decode_message(pkt: Slice[U8]) -> Result[DnsMessage, String]
+  if pkt.len < 12
+    return Result[DnsMessage, String].err("DNS packet shorter than 12-byte header")
+  end
+  hdr = DnsHeader {
+    id: binary.get_u16_be(pkt, 0),
+    flags: binary.get_u16_be(pkt, 2),
+    qdcount: binary.get_u16_be(pkt, 4),
+    ancount: binary.get_u16_be(pkt, 6),
+    nscount: binary.get_u16_be(pkt, 8),
+    arcount: binary.get_u16_be(pkt, 10)
+  }
+  off: Usize = 12
+  qs = Array[DnsQuestion].new()
+  qi: U16 = 0
+  while qi < hdr.qdcount
+    nm = decode_name(pkt, off)?
+    off = nm.next_off
+    if off + 4 > pkt.len
+      return Result[DnsMessage, String].err("truncated DNS question")
+    end
+    qs.push(DnsQuestion {
+      name: nm.name,
+      qtype: binary.get_u16_be(pkt, off),
+      qclass: binary.get_u16_be(pkt, off + 2)
+    })
+    off += 4
+    qi += 1
+  end
+
+  ans = Array[DnsRecord].new()
+  i: U16 = 0
+  while i < hdr.ancount
+    st = decode_rr(pkt, off)?
+    ans.push(st.rec)
+    off = st.next_off
+    i += 1
+  end
+  auths = Array[DnsRecord].new()
+  i = 0
+  while i < hdr.nscount
+    st = decode_rr(pkt, off)?
+    auths.push(st.rec)
+    off = st.next_off
+    i += 1
+  end
+  adds = Array[DnsRecord].new()
+  i = 0
+  while i < hdr.arcount
+    st = decode_rr(pkt, off)?
+    adds.push(st.rec)
+    off = st.next_off
+    i += 1
+  end
+  Result[DnsMessage, String].ok(DnsMessage {
+    header: hdr,
+    questions: qs,
+    answers: ans,
+    authorities: auths,
+    additionals: adds
+  })
+end
+
+def parse_resolv_conf(text: String) -> Array[String]
+  out = Array[String].new()
+  lines = str.split(text, 10)
+  i: Usize = 0
+  while i < lines.len
+    ln = str.trim(lines[i])
+    if ln.len > 0 and ln[0] != 35 and ln[0] != 59
+      toks = str.fields(ln)
+      if toks.len >= 2 and toks[0] == "nameserver"
+        out.push(toks[1])
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+priv def str_to_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def query_udp(server: String, port: U16, id: U16, name: String, qtype: U16, timeout_ms: I64 = 2000) -> Result[DnsMessage, String]
+  pkt = encode_query(id, name, qtype, true)?
+  sock = net.udp_bind("0.0.0.0", 0)?
+  defer sock.close()
+  _ = sock.set_timeout_ms(timeout_ms)
+  payload = String.from_bytes(pkt.as_slice.ptr, pkt.len)
+  _ = sock.send_to(server, port, payload)?
+  resp_s = sock.recv(4096)?
+  resp_b = str_to_bytes(resp_s)
+  msg = decode_message(resp_b.as_slice)?
+  if msg.header.id != id
+    return Result[DnsMessage, String].err("DNS response ID mismatch")
+  end
+  Result[DnsMessage, String].ok(msg)
+end
+
+priv def read_exact(stream: net.TcpStream, need: Usize) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  tmp = Array[U8].new()
+  k: Usize = 0
+  while k < 1024
+    tmp.push(0)
+    k += 1
+  end
+  while out.len < need
+    want = need - out.len
+    if want > tmp.len
+      want = tmp.len
+    end
+    n = stream.read_bytes(tmp.as_slice.slice(0, want))?
+    if n == 0
+      return Result[Array[U8], String].err("unexpected EOF on DNS TCP connection")
+    end
+    i: Usize = 0
+    while i < n
+      out.push(tmp[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def query_tcp(server: String, port: U16, id: U16, name: String, qtype: U16, timeout_ms: I64 = 2000) -> Result[DnsMessage, String]
+  pkt = encode_query(id, name, qtype, true)?
+  conn = net.tcp_connect_timeout(server, port, timeout_ms)?
+  defer conn.close()
+  _ = conn.set_timeout_ms(timeout_ms)
+  frame = Array[U8].new()
+  push_u16_be(frame, pkt.len.to_u16)
+  i: Usize = 0
+  while i < pkt.len
+    frame.push(pkt[i])
+    i += 1
+  end
+  _ = conn.write_bytes(frame.as_slice)?
+  len_b = read_exact(conn, 2)?
+  rlen = binary.get_u16_be(len_b.as_slice, 0).to_usize
+  resp_b = read_exact(conn, rlen)?
+  msg = decode_message(resp_b.as_slice)?
+  if msg.header.id != id
+    return Result[DnsMessage, String].err("DNS TCP response ID mismatch")
+  end
+  Result[DnsMessage, String].ok(msg)
+end
+
+def query(server: String, port: U16, id: U16, name: String, qtype: U16, timeout_ms: I64 = 2000) -> Result[DnsMessage, String]
+  msg = query_udp(server, port, id, name, qtype, timeout_ms)?
+  if msg.header.is_truncated()
+    return query_tcp(server, port, id, name, qtype, timeout_ms)
+  end
+  Result[DnsMessage, String].ok(msg)
+end

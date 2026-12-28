@@ -406,6 +406,25 @@ fn hl_audio.wav.wav_check_extensible_guid(buf: Slice[U8], guid_off: Usize) -> Bo
 fn hl_audio.wav.wav_encode_pcm16(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
 fn hl_audio.wav.wav_encode_f32(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
 fn hl_audio.wav.wav_decode_raw(data: Slice[U8]) -> Result[WavParsed, String]
+enum hl_auth.lib.JwtAlg
+struct hl_auth.lib.JwtVerifyOpts
+fn hl_auth.lib.default_verify_opts(now_unix: I64, expected_iss: String = "", expected_aud: String = "", leeway_sec: I64 = 0) -> JwtVerifyOpts
+struct hl_auth.lib.JwtClaims
+struct hl_auth.lib.Jwk
+enum hl_auth.lib.OtpAlg
+fn hl_auth.lib.jwt_sign_hs256(claims_json: String, secret: Slice[U8], kid: String = "") -> String
+fn hl_auth.lib.jwt_sign_hs512(claims_json: String, secret: Slice[U8], kid: String = "") -> String
+fn hl_auth.lib.jwt_sign_eddsa(claims_json: String, seed: StaticArray[U8, 32], kid: String = "") -> String
+fn hl_auth.lib.jwt_verify_hs256(token: String, secret: Slice[U8], opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+fn hl_auth.lib.jwt_verify_hs512(token: String, secret: Slice[U8], opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+fn hl_auth.lib.jwt_verify_eddsa(token: String, pubkey: Slice[U8], opts: JwtVerifyOpts) -> Result[JwtClaims, String]
+fn hl_auth.lib.parse_jwks(src: String) -> Result[Array[Jwk], String]
+fn hl_auth.lib.hotp(secret: Slice[U8], counter: U64, digits: I32 = 6, algo: OtpAlg = OtpAlg.sha1) -> Result[String, String]
+fn hl_auth.lib.totp(secret: Slice[U8], unix_sec: I64, period: I64 = 30, digits: I32 = 6, algo: OtpAlg = OtpAlg.sha1) -> Result[String, String]
+fn hl_auth.lib.totp_verify(secret: Slice[U8], code: String, unix_sec: I64, window: I64 = 1, period: I64 = 30, digits: I32 = 6, algo: OtpAlg = OtpAlg.sha1) -> Bool
+fn hl_auth.lib.pkce_generate_verifier(byte_len: Usize = 32) -> Result[String, String]
+fn hl_auth.lib.pkce_challenge_s256(verifier: String) -> String
+fn hl_auth.lib.pkce_verify_s256(verifier: String, challenge: String) -> Bool
 enum hl_cli.lib.ArgKind
 class hl_cli.lib.ArgDef
 method hl_cli.lib.ArgDef.initialize(@name: String, @short_name: String, @long_name: String, @kind: ArgKind, @help: String = "", @default_val: String? = nil, @env_var: String? = nil, @required: Bool = false, @is_i64: Bool = false, @is_f64: Bool = false, @multiple: Bool = false, @is_count: Bool = false, @hidden: Bool = false, @choices: Array[String]? = nil, @aliases: Array[String]? = nil, @has_i64_range: Bool = false, @i64_min: I64 = 0, @i64_max: I64 = 0, @has_f64_range: Bool = false, @f64_min: F64 = 0.0, @f64_max: F64 = 0.0, @has_delimiter: Bool = false, @delimiter: U8 = 0, @default_missing: String? = nil, @value_name: String? = nil, @is_global: Bool = false) -> Void
@@ -548,6 +567,17 @@ method hl_cli.lib.CliApp.parse_from(argv: Array[String], start_idx: Usize) -> Re
 method hl_cli.lib.CliApp.parse_with_defaults(argv: Array[String], config_defaults: map.Map[String, String]) -> Result[CliMatches, String]
 method hl_cli.lib.CliApp.parse_from_with_defaults(argv: Array[String], start_idx: Usize, config_defaults: map.Map[String, String]) -> Result[CliMatches, String]
 method hl_cli.lib.CliApp.parse_env() -> Result[CliMatches, String]
+struct hl_cron.lib.CivilDate
+struct hl_cron.lib.CronExpr
+method hl_cron.lib.CronExpr.matches_parts(month: I32, day: I32, weekday: I32, hour: I32, minute: I32) -> Bool
+method hl_cron.lib.CronExpr.matches_epoch(unix_sec: I64) -> Bool
+method hl_cron.lib.CronExpr.next_fire(after_unix_sec: I64, max_years: I32 = 28) -> Result[I64, String]
+fn hl_cron.lib.is_leap_year(year: I32) -> Bool
+fn hl_cron.lib.days_in_month(year: I32, month: I32) -> I32
+fn hl_cron.lib.days_from_civil(year: I32, month: I32, day: I32) -> I64
+fn hl_cron.lib.civil_from_days(z: I64) -> CivilDate
+fn hl_cron.lib.weekday_from_days(days: I64) -> I32
+fn hl_cron.lib.parse_cron(expr: String) -> Result[CronExpr, String]
 const hl_crypto.aes_gcm.aes128_key_len: Usize
 const hl_crypto.aes_gcm.aes256_key_len: Usize
 const hl_crypto.aes_gcm.aes_gcm_nonce_len: Usize
@@ -1255,6 +1285,44 @@ fn hl_datetime.tzif.builtin_timezone_names() -> Array[String]
 fn hl_datetime.tzif.is_valid_tz_name(name: String) -> Bool @[nogc]
 fn hl_datetime.tzif.try_load_zoneinfo_file(path: String, name: String) -> TimeZone?
 fn hl_datetime.tzif.load_timezone(name: String) -> Result[TimeZone, String]
+enum hl_diff.lib.DiffOpKind
+struct hl_diff.lib.DiffOp
+struct hl_diff.lib.UnifiedLine
+struct hl_diff.lib.UnifiedHunk
+struct hl_diff.lib.UnifiedPatch
+struct hl_diff.lib.Merge3Result
+fn hl_diff.lib.split_lines(text: String) -> Array[String]
+fn hl_diff.lib.join_lines(lines: Array[String], trailing_newline: Bool = true) -> String
+fn hl_diff.lib.diff_line_arrays(a: Array[String], b: Array[String]) -> Array[DiffOp]
+fn hl_diff.lib.diff_lines(old_text: String, new_text: String) -> Array[DiffOp]
+fn hl_diff.lib.unified_diff(old_name: String, new_name: String, old_text: String, new_text: String, context: I32 = 3) -> String
+fn hl_diff.lib.parse_unified_diff(patch: String) -> Result[Array[UnifiedPatch], String]
+fn hl_diff.lib.apply_unified_patch(original: String, patch: UnifiedPatch) -> Result[String, String]
+fn hl_diff.lib.merge3(base: String, ours: String, theirs: String, ours_label: String = "OURS", theirs_label: String = "THEIRS") -> Merge3Result
+fn hl_dns.lib.qtype_a() -> U16
+fn hl_dns.lib.qtype_ns() -> U16
+fn hl_dns.lib.qtype_cname() -> U16
+fn hl_dns.lib.qtype_ptr() -> U16
+fn hl_dns.lib.qtype_mx() -> U16
+fn hl_dns.lib.qtype_txt() -> U16
+fn hl_dns.lib.qtype_aaaa() -> U16
+fn hl_dns.lib.qtype_srv() -> U16
+fn hl_dns.lib.qclass_in() -> U16
+struct hl_dns.lib.DnsHeader
+method hl_dns.lib.DnsHeader.is_response() -> Bool
+method hl_dns.lib.DnsHeader.is_truncated() -> Bool
+method hl_dns.lib.DnsHeader.rcode() -> U16
+struct hl_dns.lib.DnsQuestion
+struct hl_dns.lib.DnsRecord
+struct hl_dns.lib.DnsMessage
+fn hl_dns.lib.encode_name(name: String, out: Array[U8]) -> Result[Bool, String]
+fn hl_dns.lib.encode_query(id: U16, name: String, qtype: U16, rd: Bool = true) -> Result[Array[U8], String]
+fn hl_dns.lib.encode_response_a(id: U16, name: String, ttl: U32, a: U8, b: U8, c: U8, d: U8, truncated: Bool = false) -> Result[Array[U8], String]
+fn hl_dns.lib.decode_message(pkt: Slice[U8]) -> Result[DnsMessage, String]
+fn hl_dns.lib.parse_resolv_conf(text: String) -> Array[String]
+fn hl_dns.lib.query_udp(server: String, port: U16, id: U16, name: String, qtype: U16, timeout_ms: I64 = 2000) -> Result[DnsMessage, String]
+fn hl_dns.lib.query_tcp(server: String, port: U16, id: U16, name: String, qtype: U16, timeout_ms: I64 = 2000) -> Result[DnsMessage, String]
+fn hl_dns.lib.query(server: String, port: U16, id: U16, name: String, qtype: U16, timeout_ms: I64 = 2000) -> Result[DnsMessage, String]
 const hl_ecs.lib.sparse_empty: U32
 struct hl_ecs.lib.Entity
 method hl_ecs.lib.Entity.==(o: Entity) -> Bool @[nogc]
@@ -1724,6 +1792,19 @@ method hl_gamepad.xinput_win.XInputApi.get_state(user_idx: U32) -> Result[XInput
 method hl_gamepad.xinput_win.XInputApi.set_state(user_idx: U32, left_motor: F32, right_motor: F32) -> Result[Bool, String]
 method hl_gamepad.xinput_win.XInputApi.close() -> Void
 fn hl_gamepad.xinput_win.open_xinput() -> Result[XInputApi, String]
+struct hl_glob.lib.CharClassMatch
+fn hl_glob.lib.glob_match(pattern: String, text: String) -> Bool
+fn hl_glob.lib.normalize_slashes(p: String) -> String
+fn hl_glob.lib.glob_match_path(pattern: String, p: String) -> Bool
+struct hl_glob.lib.GitignoreRule
+class hl_glob.lib.GitignoreMatcher
+method hl_glob.lib.GitignoreMatcher.initialize() -> Void
+method hl_glob.lib.GitignoreMatcher.add_pattern(raw_line: String) -> Void
+method hl_glob.lib.GitignoreMatcher.add_text(gitignore_content: String) -> Void
+method hl_glob.lib.GitignoreMatcher.is_ignored(rel_path: String, is_dir: Bool = false) -> Bool
+fn hl_glob.lib.parse_gitignore(content: String) -> GitignoreMatcher
+fn hl_glob.lib.walk_dir(root: String, gi: GitignoreMatcher? = nil) -> Result[Array[String], String]
+fn hl_glob.lib.glob_walk(root: String, pattern: String, gi: GitignoreMatcher? = nil) -> Result[Array[String], String]
 class hl_gltf.export.GltfBuilder
 method hl_gltf.export.GltfBuilder.initialize(@generator: String = "hl_gltf") -> Void
 method hl_gltf.export.GltfBuilder.add_pbr_material(name: String, base_color: la.Vec4, metallic: F32, roughness: F32, double_sided: Bool = false) -> Usize
@@ -2485,6 +2566,117 @@ fn hl_markdown.lib.align_md_marker(a: MdAlign) -> String
 fn hl_markdown.lib.trim_one_trailing_nl(s: String) -> String
 fn hl_markdown.lib.render_blocks_md(blocks: Array[MdBlock], out: Array[U8], tight: Bool, depth: I32) -> Void
 fn hl_markdown.lib.to_markdown(doc: MdDoc) -> String
+class hl_math_big.lib.BigInt
+method hl_math_big.lib.BigInt.initialize(@neg: Bool, @limbs: Array[U32]) -> Void
+method hl_math_big.lib.BigInt.normalize() -> Void
+method hl_math_big.lib.BigInt.clone() -> BigInt
+method hl_math_big.lib.BigInt.is_zero() -> Bool
+method hl_math_big.lib.BigInt.is_neg() -> Bool
+method hl_math_big.lib.BigInt.is_pos() -> Bool
+method hl_math_big.lib.BigInt.is_odd() -> Bool
+method hl_math_big.lib.BigInt.negate() -> BigInt
+method hl_math_big.lib.BigInt.abs() -> BigInt
+method hl_math_big.lib.BigInt.cmp_mag(other: BigInt) -> I32
+method hl_math_big.lib.BigInt.cmp(other: BigInt) -> I32
+method hl_math_big.lib.BigInt.==(other: BigInt) -> Bool
+method hl_math_big.lib.BigInt.!=(other: BigInt) -> Bool
+method hl_math_big.lib.BigInt.<(other: BigInt) -> Bool
+method hl_math_big.lib.BigInt.<=(other: BigInt) -> Bool
+method hl_math_big.lib.BigInt.>(other: BigInt) -> Bool
+method hl_math_big.lib.BigInt.>=(other: BigInt) -> Bool
+method hl_math_big.lib.BigInt.bit_len() -> Usize
+method hl_math_big.lib.BigInt.get_bit(idx: Usize) -> Bool
+method hl_math_big.lib.BigInt.to_u64() -> U64?
+method hl_math_big.lib.BigInt.to_i64() -> I64?
+method hl_math_big.lib.BigInt.add(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.sub(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.mul(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.divmod(other: BigInt) -> Result[BigDivMod, String]
+method hl_math_big.lib.BigInt.div(other: BigInt) -> Result[BigInt, String]
+method hl_math_big.lib.BigInt.rem(other: BigInt) -> Result[BigInt, String]
+method hl_math_big.lib.BigInt.shl(bits: Usize) -> BigInt
+method hl_math_big.lib.BigInt.shr(bits: Usize) -> BigInt
+method hl_math_big.lib.BigInt.bit_and(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.bit_or(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.bit_xor(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.pow(exp: U64) -> BigInt
+method hl_math_big.lib.BigInt.modpow(exp: BigInt, modulus: BigInt) -> Result[BigInt, String]
+method hl_math_big.lib.BigInt.gcd(other: BigInt) -> BigInt
+method hl_math_big.lib.BigInt.to_dec() -> String
+method hl_math_big.lib.BigInt.to_hex(prefix: Bool = false) -> String
+struct hl_math_big.lib.BigDivMod
+fn hl_math_big.lib.big_zero() -> BigInt
+fn hl_math_big.lib.big_one() -> BigInt
+fn hl_math_big.lib.big_from_u64(v: U64) -> BigInt
+fn hl_math_big.lib.big_from_i64(v: I64) -> BigInt
+fn hl_math_big.lib.big_parse_dec(s: String) -> Result[BigInt, String]
+fn hl_math_big.lib.big_parse_hex(s: String) -> Result[BigInt, String]
+fn hl_math_big.lib.big_parse(s: String) -> Result[BigInt, String]
+enum hl_math_big.lib.RoundMode
+struct hl_math_big.lib.Decimal
+method hl_math_big.lib.Decimal.is_zero() -> Bool
+method hl_math_big.lib.Decimal.is_neg() -> Bool
+method hl_math_big.lib.Decimal.normalize() -> Decimal
+method hl_math_big.lib.Decimal.rescale(new_scale: I32, mode: RoundMode = RoundMode.half_even) -> Decimal
+method hl_math_big.lib.Decimal.cmp(other: Decimal) -> I32
+method hl_math_big.lib.Decimal.==(other: Decimal) -> Bool
+method hl_math_big.lib.Decimal.add(other: Decimal) -> Decimal
+method hl_math_big.lib.Decimal.sub(other: Decimal) -> Decimal
+method hl_math_big.lib.Decimal.mul(other: Decimal) -> Decimal
+method hl_math_big.lib.Decimal.div_scale(other: Decimal, out_scale: I32, mode: RoundMode = RoundMode.half_even) -> Result[Decimal, String]
+method hl_math_big.lib.Decimal.round(new_scale: I32, mode: RoundMode = RoundMode.half_even) -> Decimal
+method hl_math_big.lib.Decimal.to_string() -> String
+fn hl_math_big.lib.dec_zero() -> Decimal
+fn hl_math_big.lib.dec_from_i64(v: I64) -> Decimal
+fn hl_math_big.lib.dec_from_scaled(coeff: BigInt, scale: I32) -> Decimal
+fn hl_math_big.lib.dec_parse(s: String) -> Result[Decimal, String]
+struct hl_metrics.lib.MetricLabel
+class hl_metrics.lib.CounterSeries
+method hl_metrics.lib.CounterSeries.initialize(@key: String, @val: F64) -> Void
+class hl_metrics.lib.Counter
+method hl_metrics.lib.Counter.initialize(@name: String, @help: String) -> Void
+method hl_metrics.lib.Counter.add(delta: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+method hl_metrics.lib.Counter.inc(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+method hl_metrics.lib.Counter.value(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> F64
+class hl_metrics.lib.Gauge
+method hl_metrics.lib.Gauge.initialize(@name: String, @help: String) -> Void
+method hl_metrics.lib.Gauge.set(val: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+method hl_metrics.lib.Gauge.add(delta: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+method hl_metrics.lib.Gauge.inc(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+method hl_metrics.lib.Gauge.dec(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+method hl_metrics.lib.Gauge.value(labels: Array[MetricLabel] = Array[MetricLabel].new()) -> F64
+class hl_metrics.lib.HistogramSeries
+method hl_metrics.lib.HistogramSeries.initialize(@key: String, bucket_len: Usize) -> Void
+class hl_metrics.lib.Histogram
+method hl_metrics.lib.Histogram.initialize(@name: String, @help: String, raw_buckets: Array[F64]) -> Void
+method hl_metrics.lib.Histogram.observe(val: F64, labels: Array[MetricLabel] = Array[MetricLabel].new()) -> Void
+class hl_metrics.lib.MetricsRegistry
+method hl_metrics.lib.MetricsRegistry.initialize() -> Void
+method hl_metrics.lib.MetricsRegistry.counter(name: String, help: String = "") -> Counter
+method hl_metrics.lib.MetricsRegistry.gauge(name: String, help: String = "") -> Gauge
+method hl_metrics.lib.MetricsRegistry.histogram(name: String, help: String, buckets: Array[F64]) -> Histogram
+method hl_metrics.lib.MetricsRegistry.to_prometheus_text() -> String
+struct hl_metrics.lib.TraceContext
+method hl_metrics.lib.TraceContext.is_sampled() -> Bool
+struct hl_metrics.lib.TraceStateEntry
+fn hl_metrics.lib.parse_traceparent(header: String) -> Result[TraceContext, String]
+fn hl_metrics.lib.format_traceparent(ctx: TraceContext) -> String
+fn hl_metrics.lib.new_traceparent(sampled: Bool = true) -> Result[TraceContext, String]
+fn hl_metrics.lib.parse_tracestate(header: String) -> Array[TraceStateEntry]
+fn hl_metrics.lib.format_tracestate(entries: Array[TraceStateEntry]) -> String
+struct hl_mime.lib.MimeHeader
+struct hl_mime.lib.MultipartPart
+struct hl_mime.lib.MultipartMessage
+struct hl_mime.lib.EmailAttachment
+struct hl_mime.lib.EmailMessage
+fn hl_mime.lib.format_headers(headers: Array[MimeHeader]) -> Result[String, String]
+fn hl_mime.lib.parse_headers(raw: String) -> Result[Array[MimeHeader], String]
+fn hl_mime.lib.header_get(headers: Array[MimeHeader], name: String) -> String?
+fn hl_mime.lib.qp_encode(data: Slice[U8]) -> String
+fn hl_mime.lib.qp_decode(src: String) -> Result[Array[U8], String]
+fn hl_mime.lib.build_multipart(subtype: String, boundary: String, parts: Array[MultipartPart]) -> Result[MultipartMessage, String]
+fn hl_mime.lib.parse_multipart(boundary: String, body: String) -> Result[Array[MultipartPart], String]
+fn hl_mime.lib.build_rfc5322(msg: EmailMessage, boundary_seed: String = "hl_mime_bnd_01") -> Result[String, String]
 fn hl_nogc_io.io_nogc.raw_fseek(fp: Ptr[U8], off: I64, whence: I32) -> I32 @[nogc]
 fn hl_nogc_io.io_nogc.raw_ftell(fp: Ptr[U8]) -> I64 @[nogc]
 struct hl_nogc_io.io_nogc.NogcFile
@@ -2652,6 +2844,71 @@ fn hl_nogc_io.parse_nogc.json_measure_string(src: Slice[U8], start_pos: Usize) -
 fn hl_nogc_io.parse_nogc.json_decode_string_into(dst: Slice[U8], src: Slice[U8], body_start: Usize, body_stop: Usize) -> Void @[nogc]
 fn hl_nogc_io.parse_nogc.json_scan_number(src: Slice[U8], start_pos: Usize) -> JsonNumScan @[nogc]
 fn hl_nogc_io.parse_nogc.parse_json_arena(a: Arena, src: Slice[U8]) -> Ptr[ArenaJson]? @[nogc]
+fn hl_pdf.lib.font_helvetica() -> I32
+fn hl_pdf.lib.font_helvetica_bold() -> I32
+fn hl_pdf.lib.font_courier() -> I32
+fn hl_pdf.lib.font_times_roman() -> I32
+fn hl_pdf.lib.escape_pdf_string(s: String) -> String
+struct hl_pdf.lib.PdfImageRgb
+class hl_pdf.lib.PdfPage
+method hl_pdf.lib.PdfPage.initialize(@width: F64, @height: F64) -> Void
+method hl_pdf.lib.PdfPage.set_fill_rgb(r: F64, g: F64, b: F64) -> Void
+method hl_pdf.lib.PdfPage.set_stroke_rgb(r: F64, g: F64, b: F64) -> Void
+method hl_pdf.lib.PdfPage.set_line_width(w: F64) -> Void
+method hl_pdf.lib.PdfPage.draw_line(x1: F64, y1: F64, x2: F64, y2: F64) -> Void
+method hl_pdf.lib.PdfPage.draw_rect(x: F64, y: F64, w: F64, h: F64, fill: Bool = false, stroke: Bool = true) -> Void
+method hl_pdf.lib.PdfPage.draw_text(font_id: I32, size: F64, x: F64, y: F64, text: String) -> Void
+method hl_pdf.lib.PdfPage.draw_image(image_id: I32, x: F64, y: F64, w: F64, h: F64) -> Void
+class hl_pdf.lib.PdfDoc
+method hl_pdf.lib.PdfDoc.initialize() -> Void
+method hl_pdf.lib.PdfDoc.add_page(width: F64, height: F64) -> PdfPage
+method hl_pdf.lib.PdfDoc.add_letter_page() -> PdfPage
+method hl_pdf.lib.PdfDoc.add_a4_page() -> PdfPage
+method hl_pdf.lib.PdfDoc.add_image_rgb(width: I32, height: I32, rgb: Array[U8]) -> Result[I32, String]
+method hl_pdf.lib.PdfDoc.to_bytes() -> Result[Array[U8], String]
+method hl_pdf.lib.PdfDoc.to_string() -> Result[String, String]
+enum hl_pg.lib.PgSslMode
+struct hl_pg.lib.PgFrame
+struct hl_pg.lib.PgColumn
+struct hl_pg.lib.PgRow
+struct hl_pg.lib.PgResult
+struct hl_pg.lib.ScramClientFinal
+fn hl_pg.lib.encode_packet(tag: U8, payload: Slice[U8]) -> Array[U8]
+fn hl_pg.lib.encode_ssl_request() -> Array[U8]
+fn hl_pg.lib.encode_startup_message(user: String, database: String) -> Array[U8]
+fn hl_pg.lib.encode_query(sql: String) -> Array[U8]
+fn hl_pg.lib.encode_password(pw: String) -> Array[U8]
+fn hl_pg.lib.encode_sasl_initial(mechanism: String, client_first: String) -> Array[U8]
+fn hl_pg.lib.encode_sasl_response(client_final: String) -> Array[U8]
+fn hl_pg.lib.encode_parse(stmt_name: String, sql: String, param_oids: Array[U32]) -> Array[U8]
+fn hl_pg.lib.encode_bind(portal_name: String, stmt_name: String, params: Array[String?]) -> Array[U8]
+fn hl_pg.lib.encode_describe(kind: U8, name: String) -> Array[U8]
+fn hl_pg.lib.encode_execute(portal_name: String, max_rows: I32 = 0) -> Array[U8]
+fn hl_pg.lib.encode_sync() -> Array[U8]
+fn hl_pg.lib.encode_terminate() -> Array[U8]
+fn hl_pg.lib.decode_row_description(payload: Slice[U8]) -> Result[Array[PgColumn], String]
+fn hl_pg.lib.decode_data_row(payload: Slice[U8]) -> Result[PgRow, String]
+fn hl_pg.lib.decode_error_response(payload: Slice[U8]) -> String
+fn hl_pg.lib.decode_col_i64(val: String?) -> I64?
+fn hl_pg.lib.decode_col_bool(val: String?) -> Bool?
+fn hl_pg.lib.escape_literal(s: String) -> String
+fn hl_pg.lib.scram_client_first_bare(user: String, client_nonce: String) -> String
+fn hl_pg.lib.scram_client_first(user: String, client_nonce: String) -> String
+fn hl_pg.lib.scram_compute_final(password: String, client_first_bare: String, server_first: String, client_nonce: String) -> Result[ScramClientFinal, String]
+fn hl_pg.lib.scram_verify_server_final(server_final: String, expected_sig_b64: String) -> Bool
+class hl_pg.lib.PgConn
+method hl_pg.lib.PgConn.initialize(@tcp: net.TcpStream?, @tls_s: tls.TlsStream?) -> Void
+method hl_pg.lib.PgConn.write_all(data: Slice[U8]) -> Result[Usize, String]
+method hl_pg.lib.PgConn.read_exact(need: Usize) -> Result[Array[U8], String]
+method hl_pg.lib.PgConn.read_frame() -> Result[PgFrame, String]
+method hl_pg.lib.PgConn.close() -> Void
+class hl_pg.lib.PgClient
+method hl_pg.lib.PgClient.initialize(@conn: PgConn) -> Void
+method hl_pg.lib.PgClient.read_query_result() -> Result[PgResult, String]
+method hl_pg.lib.PgClient.query(sql: String) -> Result[PgResult, String]
+method hl_pg.lib.PgClient.query_params(sql: String, params: Array[String?]) -> Result[PgResult, String]
+method hl_pg.lib.PgClient.close() -> Void
+fn hl_pg.lib.connect(host: String, port: U16, user: String, password: String, database: String, ssl_mode: PgSslMode = PgSslMode.disable, timeout_ms: I64 = 5000) -> Result[PgClient, String]
 struct hl_physics.gpu_batch.BatchRayHit
 fn hl_physics.gpu_batch.kernel_ray_sphere_batch_f32_builder(local_x: U32 = 64) -> KernelBuilder
 class hl_physics.gpu_batch.PhysicsGpu
@@ -3167,6 +3424,26 @@ fn hl_prism.render_svg.render_donut_arc(cx: F64, cy: F64, r_out: F64, r_in: F64,
 fn hl_prism.render_svg.render_svg(report: graph.RepoReport) -> String
 fn hl_prism.render_tui.render_tui_snapshot(report: graph.RepoReport, width: I32, height: I32, active_tab: I32, ansi_color: Bool) -> String
 fn hl_prism.render_tui.run_tui_interactive(report: graph.RepoReport, initial_tab: I32) -> I32
+class hl_prop.lib.Rng
+method hl_prop.lib.Rng.initialize(seed: U64) -> Void
+method hl_prop.lib.Rng.next_u64() -> U64
+method hl_prop.lib.Rng.next_bool() -> Bool
+method hl_prop.lib.Rng.next_u64_bound(bound: U64) -> U64
+method hl_prop.lib.Rng.range_i64(lo: I64, hi: I64) -> I64
+method hl_prop.lib.Rng.next_f64_01() -> F64
+method hl_prop.lib.Rng.gen_ascii(max_len: Usize) -> String
+method hl_prop.lib.Rng.gen_i64_array(max_len: Usize, lo: I64, hi: I64) -> Array[I64]
+struct hl_prop.lib.PropConfig
+fn hl_prop.lib.default_config(seed: U64 = 0x5eed1234cafe0001) -> PropConfig
+struct hl_prop.lib.PropOutcome
+struct hl_prop.lib.I64Pair
+fn hl_prop.lib.shrink_i64(v: I64) -> Array[I64]
+fn hl_prop.lib.shrink_str(s: String) -> Array[String]
+fn hl_prop.lib.shrink_i64_array(xs: Array[I64]) -> Array[Array[I64]]
+fn hl_prop.lib.for_all_i64(cfg: PropConfig, lo: I64, hi: I64, prop: Fn(I64) -> Bool) -> PropOutcome
+fn hl_prop.lib.for_all_pair_i64(cfg: PropConfig, lo: I64, hi: I64, prop: Fn(I64, I64) -> Bool) -> PropOutcome
+fn hl_prop.lib.for_all_str(cfg: PropConfig, max_len: Usize, prop: Fn(String) -> Bool) -> PropOutcome
+fn hl_prop.lib.for_all_i64_array(cfg: PropConfig, max_len: Usize, lo: I64, hi: I64, prop: Fn(Array[I64]) -> Bool) -> PropOutcome
 const hl_redis.client.default_max_read_buf_len: Usize
 const hl_redis.client.default_redis_port: U16
 struct hl_redis.client.RedisUrl
@@ -3568,6 +3845,24 @@ fn hl_sqlite.lib.open_pool(cfg: SqlitePoolConfig) -> Result[SqlitePool, String]
 fn hl_sqlite.lib.pool_with_read[T](pool: SqlitePool, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
 fn hl_sqlite.lib.pool_with_write[T](pool: SqlitePool, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
 fn hl_sqlite.lib.pool_with_write_tx[T](pool: SqlitePool, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
+struct hl_svg.lib.SvgAttr
+struct hl_svg.lib.SvgStyle
+fn hl_svg.lib.default_style(fill: String = "none", stroke: String = "none", stroke_width: F64 = 0.0, opacity: F64 = 1.0) -> SvgStyle
+class hl_svg.lib.SvgDoc
+method hl_svg.lib.SvgDoc.initialize(@width: F64, @height: F64, @view_box: String = "") -> Void
+method hl_svg.lib.SvgDoc.add_node(node: xml.XmlNode) -> Void
+method hl_svg.lib.SvgDoc.to_svg() -> String
+method hl_svg.lib.SvgDoc.to_pretty_svg(indent_size: I32 = 2) -> String
+fn hl_svg.lib.svg_rect(x: F64, y: F64, w: F64, h: F64, style: SvgStyle, rx: F64 = 0.0) -> xml.XmlNode
+fn hl_svg.lib.svg_circle(cx: F64, cy: F64, r: F64, style: SvgStyle) -> xml.XmlNode
+fn hl_svg.lib.svg_ellipse(cx: F64, cy: F64, rx: F64, ry: F64, style: SvgStyle) -> xml.XmlNode
+fn hl_svg.lib.svg_line(x1: F64, y1: F64, x2: F64, y2: F64, style: SvgStyle) -> xml.XmlNode
+fn hl_svg.lib.svg_polyline(points: String, style: SvgStyle) -> xml.XmlNode
+fn hl_svg.lib.svg_polygon(points: String, style: SvgStyle) -> xml.XmlNode
+fn hl_svg.lib.svg_path(d: String, style: SvgStyle) -> xml.XmlNode
+fn hl_svg.lib.svg_text(x: F64, y: F64, content: String, fill: String = "#000000", font_size: F64 = 14.0, font_family: String = "sans-serif") -> xml.XmlNode
+fn hl_svg.lib.svg_group(id: String = "", transform: String = "") -> xml.XmlNode
+fn hl_svg.lib.parse_svg(src: String) -> Result[SvgDoc, String]
 enum hl_tui.cell.ColorKind
 struct hl_tui.cell.Color
 method hl_tui.cell.Color.==(other: Color) -> Bool @[nogc]

@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# PDF 1.4 multi-page writer with base Type1 fonts, vector primitives, RGB images,
+# string escaping, and exact byte-offset xref generation.
+
+import "std/result" as result
+
+# Base-14 Type1 font IDs.
+def font_helvetica() -> I32
+  1
+end
+
+def font_helvetica_bold() -> I32
+  2
+end
+
+def font_courier() -> I32
+  3
+end
+
+def font_times_roman() -> I32
+  4
+end
+
+priv def font_res_name(font_id: I32) -> String
+  if font_id == 2
+    return "F2"
+  elsif font_id == 3
+    return "F3"
+  elsif font_id == 4
+    return "F4"
+  end
+  "F1"
+end
+
+priv def push_str(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+end
+
+priv def push_bytes(buf: Array[U8], src: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < src.len
+    buf.push(src[i])
+    i += 1
+  end
+end
+
+def escape_pdf_string(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == 92
+      buf.push(92)
+      buf.push(92)
+    elsif b == 40
+      buf.push(92)
+      buf.push(40)
+    elsif b == 41
+      buf.push(92)
+      buf.push(41)
+    elsif b == 13
+      buf.push(92)
+      buf.push(114)
+    elsif b == 10
+      buf.push(92)
+      buf.push(110)
+    elsif b < 32 or b > 126
+      # Octal escape \ddd for non-printable or non-ASCII bytes.
+      d2 = (b / 64) & 7
+      d1 = (b / 8) & 7
+      d0 = b & 7
+      buf.push(92)
+      buf.push(48 + d2)
+      buf.push(48 + d1)
+      buf.push(48 + d0)
+    else
+      buf.push(b)
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return ""
+  end
+  String.from_bytes(buf.as_slice.ptr, buf.len)
+end
+
+priv def pad10(v: Usize) -> String
+  s = "#{v}"
+  if s.len >= 10
+    return s
+  end
+  out = ""
+  k = 10 - s.len
+  while k > 0
+    out = out + "0"
+    k -= 1
+  end
+  out + s
+end
+
+struct PdfImageRgb
+  width: I32
+  height: I32
+  rgb: Array[U8]
+end
+
+class PdfPage
+  width: F64
+  height: F64
+  stream: String
+  image_ids: Array[I32]
+
+  def initialize(@width: F64, @height: F64)
+    @stream = ""
+    @image_ids = Array[I32].new()
+  end
+
+  def set_fill_rgb(r: F64, g: F64, b: F64) -> Void
+    @stream = @stream + "#{r} #{g} #{b} rg\n"
+  end
+
+  def set_stroke_rgb(r: F64, g: F64, b: F64) -> Void
+    @stream = @stream + "#{r} #{g} #{b} RG\n"
+  end
+
+  def set_line_width(w: F64) -> Void
+    @stream = @stream + "#{w} w\n"
+  end
+
+  def draw_line(x1: F64, y1: F64, x2: F64, y2: F64) -> Void
+    @stream = @stream + "#{x1} #{y1} m #{x2} #{y2} l S\n"
+  end
+
+  def draw_rect(x: F64, y: F64, w: F64, h: F64, fill: Bool = false, stroke: Bool = true) -> Void
+    op = "S"
+    if fill and stroke
+      op = "B"
+    elsif fill
+      op = "f"
+    elsif !stroke
+      return
+    end
+    @stream = @stream + "#{x} #{y} #{w} #{h} re #{op}\n"
+  end
+
+  def draw_text(font_id: I32, size: F64, x: F64, y: F64, text: String) -> Void
+    @stream = @stream + "BT /#{font_res_name(font_id)} #{size} Tf #{x} #{y} Td (#{escape_pdf_string(text)}) Tj ET\n"
+  end
+
+  def draw_image(image_id: I32, x: F64, y: F64, w: F64, h: F64) -> Void
+    @image_ids.push(image_id)
+    @stream = @stream + "q #{w} 0 0 #{h} #{x} #{y} cm /Im#{image_id} Do Q\n"
+  end
+end
+
+class PdfDoc
+  pages: Array[PdfPage]
+  images: Array[PdfImageRgb]
+
+  def initialize()
+    @pages = Array[PdfPage].new()
+    @images = Array[PdfImageRgb].new()
+  end
+
+  def add_page(width: F64, height: F64) -> PdfPage
+    p = PdfPage.new(width, height)
+    @pages.push(p)
+    p
+  end
+
+  def add_letter_page() -> PdfPage
+    self.add_page(612.0, 792.0)
+  end
+
+  def add_a4_page() -> PdfPage
+    self.add_page(595.28, 841.89)
+  end
+
+  def add_image_rgb(width: I32, height: I32, rgb: Array[U8]) -> Result[I32, String]
+    if width <= 0 or height <= 0
+      return Result[I32, String].err("image dimensions must be positive")
+    end
+    expected = width.to_usize * height.to_usize * 3
+    if rgb.len != expected
+      return Result[I32, String].err("RGB image buffer length mismatch")
+    end
+    id = @images.len.to_i32 + 1
+    @images.push(PdfImageRgb { width: width, height: height, rgb: rgb })
+    Result[I32, String].ok(id)
+  end
+
+  def to_bytes() -> Result[Array[U8], String]
+    if @pages.len == 0
+      return Result[Array[U8], String].err("PDF document must contain at least one page")
+    end
+    # Object numbering:
+    # 1: Catalog, 2: Pages, 3..6: Base fonts (F1..F4),
+    # then image XObjects, then (page dict, content stream) pairs.
+    n_imgs = @images.len
+    n_pages = @pages.len
+    total_objs = 6 + n_imgs + n_pages * 2
+
+    buf = Array[U8].new()
+    offsets = Array[Usize].new()
+    k: Usize = 0
+    while k <= total_objs
+      offsets.push(0)
+      k += 1
+    end
+
+    push_str(buf, "%PDF-1.4\n%")
+    buf.push(226)
+    buf.push(227)
+    buf.push(207)
+    buf.push(211)
+    buf.push(10)
+
+    # 1: Catalog
+    offsets[1] = buf.len
+    push_str(buf, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    # 2: Pages
+    img_base: Usize = 7
+    page_base: Usize = img_base + n_imgs
+    kids = ""
+    pi: Usize = 0
+    while pi < n_pages
+      if pi > 0
+        kids = kids + " "
+      end
+      p_obj = page_base + pi * 2
+      kids = kids + "#{p_obj} 0 R"
+      pi += 1
+    end
+    offsets[2] = buf.len
+    push_str(buf, "2 0 obj\n<< /Type /Pages /Kids [#{kids}] /Count #{n_pages} >>\nendobj\n")
+
+    # 3..6: Type1 Base-14 Fonts
+    offsets[3] = buf.len
+    push_str(buf, "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    offsets[4] = buf.len
+    push_str(buf, "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n")
+    offsets[5] = buf.len
+    push_str(buf, "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n")
+    offsets[6] = buf.len
+    push_str(buf, "6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>\nendobj\n")
+
+    # Images
+    ii: Usize = 0
+    while ii < n_imgs
+      img = @images[ii]
+      obj_id = img_base + ii
+      offsets[obj_id] = buf.len
+      push_str(buf, "#{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width #{img.width} /Height #{img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length #{img.rgb.len} >>\nstream\n")
+      push_bytes(buf, img.rgb.as_slice)
+      push_str(buf, "\nendstream\nendobj\n")
+      ii += 1
+    end
+
+    # Pages + Content streams
+    pi = 0
+    while pi < n_pages
+      pg = @pages[pi]
+      p_obj = page_base + pi * 2
+      c_obj = p_obj + 1
+
+      xobj_dict = ""
+      if pg.image_ids.len > 0
+        xobj_dict = " /XObject <<"
+        ji: Usize = 0
+        while ji < pg.image_ids.len
+          im_id = pg.image_ids[ji]
+          if im_id >= 1 and im_id.to_usize <= n_imgs
+            xobj_obj = img_base + (im_id.to_usize - 1)
+            xobj_dict = xobj_dict + " /Im#{im_id} #{xobj_obj} 0 R"
+          end
+          ji += 1
+        end
+        xobj_dict = xobj_dict + " >>"
+      end
+
+      offsets[p_obj] = buf.len
+      push_str(
+        buf,
+        "#{p_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 #{pg.width} #{pg.height}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >>#{xobj_dict} >> /Contents #{c_obj} 0 R >>\nendobj\n"
+      )
+
+      offsets[c_obj] = buf.len
+      push_str(buf, "#{c_obj} 0 obj\n<< /Length #{pg.stream.len} >>\nstream\n")
+      push_str(buf, pg.stream)
+      push_str(buf, "endstream\nendobj\n")
+      pi += 1
+    end
+
+    # Cross-reference table
+    xref_off = buf.len
+    push_str(buf, "xref\n0 #{total_objs + 1}\n")
+    push_str(buf, "0000000000 65535 f \n")
+    oi: Usize = 1
+    while oi <= total_objs
+      push_str(buf, pad10(offsets[oi]) + " 00000 n \n")
+      oi += 1
+    end
+    push_str(buf, "trailer\n<< /Size #{total_objs + 1} /Root 1 0 R >>\nstartxref\n#{xref_off}\n%%EOF\n")
+    Result[Array[U8], String].ok(buf)
+  end
+
+  def to_string() -> Result[String, String]
+    b = self.to_bytes()?
+    Result[String, String].ok(String.from_bytes(b.as_slice.ptr, b.len))
+  end
+end

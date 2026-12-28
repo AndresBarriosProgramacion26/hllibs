@@ -1,0 +1,437 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic property-based testing PRNG, generators, shrinking, and seed replay.
+
+priv def rotl64(x: U64, k: U32) -> U64
+  (x << k) | (x >> (64 - k))
+end
+
+priv def splitmix64_next(state: U64) -> SplitMixStep
+  s = state + 0x9e3779b97f4a7c15
+  z = s
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+  z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+  SplitMixStep { state: s, val: z ^ (z >> 31) }
+end
+
+priv struct SplitMixStep
+  state: U64
+  val: U64
+end
+
+# Deterministic xoshiro256** PRNG seeded through SplitMix64.
+class Rng
+  s0: U64
+  s1: U64
+  s2: U64
+  s3: U64
+
+  def initialize(seed: U64)
+    st = seed
+    a = splitmix64_next(st)
+    @s0 = a.val
+    b = splitmix64_next(a.state)
+    @s1 = b.val
+    c = splitmix64_next(b.state)
+    @s2 = c.val
+    d = splitmix64_next(c.state)
+    @s3 = d.val
+  end
+
+  def next_u64() -> U64
+    res = rotl64(@s1 * 5, 7) * 9
+    t = @s1 << 17
+    @s2 = @s2 ^ @s0
+    @s3 = @s3 ^ @s1
+    @s1 = @s1 ^ @s2
+    @s0 = @s0 ^ @s3
+    @s2 = @s2 ^ t
+    @s3 = rotl64(@s3, 45)
+    res
+  end
+
+  def next_bool() -> Bool
+    (self.next_u64() & 1) == 1
+  end
+
+  def next_u64_bound(bound: U64) -> U64
+    if bound <= 1
+      return 0
+    end
+    # Rejection sampling avoids modulo bias.
+    threshold = (0.to_u64 - bound) % bound
+    loop_guard: Usize = 0
+    while loop_guard < 128
+      r = self.next_u64()
+      if r >= threshold
+        return r % bound
+      end
+      loop_guard += 1
+    end
+    self.next_u64() % bound
+  end
+
+  def range_i64(lo: I64, hi: I64) -> I64
+    if hi <= lo
+      return lo
+    end
+    span = (hi.to_u64 - lo.to_u64) + 1
+    if span == 0
+      return self.next_u64().to_i64
+    end
+    (lo.to_u64 + self.next_u64_bound(span)).to_i64
+  end
+
+  def next_f64_01() -> F64
+    (self.next_u64() >> 11).to_f64 / 9007199254740992.0
+  end
+
+  def gen_ascii(max_len: Usize) -> String
+    n = self.next_u64_bound((max_len + 1).to_u64).to_usize
+    if n == 0
+      return ""
+    end
+    buf = Array[U8].new()
+    i: Usize = 0
+    while i < n
+      buf.push((32 + self.next_u64_bound(95).to_u64).to_u8)
+      i += 1
+    end
+    String.from_bytes(buf.as_slice.ptr, buf.len)
+  end
+
+  def gen_i64_array(max_len: Usize, lo: I64, hi: I64) -> Array[I64]
+    n = self.next_u64_bound((max_len + 1).to_u64).to_usize
+    out = Array[I64].new()
+    i: Usize = 0
+    while i < n
+      out.push(self.range_i64(lo, hi))
+      i += 1
+    end
+    out
+  end
+end
+
+struct PropConfig
+  trials: I64
+  seed: U64
+  max_shrinks: I64
+end
+
+def default_config(seed: U64 = 0x5eed1234cafe0001) -> PropConfig
+  PropConfig { trials: 100, seed: seed, max_shrinks: 200 }
+end
+
+struct PropOutcome
+  ok: Bool
+  seed: U64
+  trial: I64
+  shrinks: I64
+  counterexample: String
+end
+
+struct I64Pair
+  a: I64
+  b: I64
+end
+
+def shrink_i64(v: I64) -> Array[I64]
+  out = Array[I64].new()
+  if v == 0
+    return out
+  end
+  out.push(0)
+  if v < 0
+    if v != -9223372036854775807 - 1
+      out.push(-v)
+    end
+  end
+  step = v / 2
+  while step != 0
+    cand = v - step
+    if cand != v and cand != 0
+      out.push(cand)
+    end
+    step = step / 2
+  end
+  out
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  if end_i <= start
+    return ""
+  end
+  sl = s.slice(start, end_i)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+def shrink_str(s: String) -> Array[String]
+  out = Array[String].new()
+  if s.len == 0
+    return out
+  end
+  out.push("")
+  half = s.len / 2
+  if half > 0
+    out.push(substr(s, 0, half))
+    out.push(substr(s, half, s.len))
+  end
+  i: Usize = 0
+  while i < s.len and out.len < 64
+    buf = Array[U8].new()
+    j: Usize = 0
+    while j < s.len
+      if j != i
+        buf.push(s[j])
+      end
+      j += 1
+    end
+    if buf.len > 0
+      out.push(String.from_bytes(buf.as_slice.ptr, buf.len))
+    end
+    i += 1
+  end
+  out
+end
+
+priv def format_i64_array(xs: Array[I64]) -> String
+  s = "["
+  i: Usize = 0
+  while i < xs.len
+    if i > 0
+      s = s + ", "
+    end
+    s = s + "#{xs[i]}"
+    i += 1
+  end
+  s + "]"
+end
+
+def shrink_i64_array(xs: Array[I64]) -> Array[Array[I64]]
+  out = Array[Array[I64]].new()
+  if xs.len == 0
+    return out
+  end
+  out.push(Array[I64].new())
+  half = xs.len / 2
+  if half > 0
+    left = Array[I64].new()
+    right = Array[I64].new()
+    i: Usize = 0
+    while i < half
+      left.push(xs[i])
+      i += 1
+    end
+    while i < xs.len
+      right.push(xs[i])
+      i += 1
+    end
+    out.push(left)
+    out.push(right)
+  end
+  # Try dropping single elements.
+  i: Usize = 0
+  while i < xs.len and out.len < 48
+    c = Array[I64].new()
+    j: Usize = 0
+    while j < xs.len
+      if j != i
+        c.push(xs[j])
+      end
+      j += 1
+    end
+    out.push(c)
+    i += 1
+  end
+  # Try shrinking individual elements toward 0.
+  i = 0
+  while i < xs.len and out.len < 96
+    el_cands = shrink_i64(xs[i])
+    k: Usize = 0
+    while k < el_cands.len and k < 3
+      c = Array[I64].new()
+      j: Usize = 0
+      while j < xs.len
+        if j == i
+          c.push(el_cands[k])
+        else
+          c.push(xs[j])
+        end
+        j += 1
+      end
+      out.push(c)
+      k += 1
+    end
+    i += 1
+  end
+  out
+end
+
+def for_all_i64(cfg: PropConfig, lo: I64, hi: I64, prop: Fn(I64) -> Bool) -> PropOutcome
+  rng = Rng.new(cfg.seed)
+  trial: I64 = 0
+  while trial < cfg.trials
+    v = rng.range_i64(lo, hi)
+    if !prop(v)
+      cur = v
+      shrinks: I64 = 0
+      while shrinks < cfg.max_shrinks
+        cands = shrink_i64(cur)
+        improved = false
+        ci: Usize = 0
+        while ci < cands.len
+          cand = cands[ci]
+          if cand >= lo and cand <= hi and !prop(cand)
+            cur = cand
+            shrinks += 1
+            improved = true
+            break
+          end
+          ci += 1
+        end
+        if !improved
+          break
+        end
+      end
+      return PropOutcome {
+        ok: false,
+        seed: cfg.seed,
+        trial: trial,
+        shrinks: shrinks,
+        counterexample: "#{cur}"
+      }
+    end
+    trial += 1
+  end
+  PropOutcome { ok: true, seed: cfg.seed, trial: cfg.trials, shrinks: 0, counterexample: "" }
+end
+
+def for_all_pair_i64(cfg: PropConfig, lo: I64, hi: I64, prop: Fn(I64, I64) -> Bool) -> PropOutcome
+  rng = Rng.new(cfg.seed)
+  trial: I64 = 0
+  while trial < cfg.trials
+    a = rng.range_i64(lo, hi)
+    b = rng.range_i64(lo, hi)
+    if !prop(a, b)
+      cur_a = a
+      cur_b = b
+      shrinks: I64 = 0
+      while shrinks < cfg.max_shrinks
+        improved = false
+        ca = shrink_i64(cur_a)
+        i: Usize = 0
+        while i < ca.len
+          if ca[i] >= lo and ca[i] <= hi and !prop(ca[i], cur_b)
+            cur_a = ca[i]
+            shrinks += 1
+            improved = true
+            break
+          end
+          i += 1
+        end
+        if !improved
+          cb = shrink_i64(cur_b)
+          i = 0
+          while i < cb.len
+            if cb[i] >= lo and cb[i] <= hi and !prop(cur_a, cb[i])
+              cur_b = cb[i]
+              shrinks += 1
+              improved = true
+              break
+            end
+            i += 1
+          end
+        end
+        if !improved
+          break
+        end
+      end
+      return PropOutcome {
+        ok: false,
+        seed: cfg.seed,
+        trial: trial,
+        shrinks: shrinks,
+        counterexample: "(#{cur_a}, #{cur_b})"
+      }
+    end
+    trial += 1
+  end
+  PropOutcome { ok: true, seed: cfg.seed, trial: cfg.trials, shrinks: 0, counterexample: "" }
+end
+
+def for_all_str(cfg: PropConfig, max_len: Usize, prop: Fn(String) -> Bool) -> PropOutcome
+  rng = Rng.new(cfg.seed)
+  trial: I64 = 0
+  while trial < cfg.trials
+    s = rng.gen_ascii(max_len)
+    if !prop(s)
+      cur = s
+      shrinks: I64 = 0
+      while shrinks < cfg.max_shrinks
+        cands = shrink_str(cur)
+        improved = false
+        ci: Usize = 0
+        while ci < cands.len
+          if !prop(cands[ci])
+            cur = cands[ci]
+            shrinks += 1
+            improved = true
+            break
+          end
+          ci += 1
+        end
+        if !improved
+          break
+        end
+      end
+      return PropOutcome {
+        ok: false,
+        seed: cfg.seed,
+        trial: trial,
+        shrinks: shrinks,
+        counterexample: cur
+      }
+    end
+    trial += 1
+  end
+  PropOutcome { ok: true, seed: cfg.seed, trial: cfg.trials, shrinks: 0, counterexample: "" }
+end
+
+def for_all_i64_array(cfg: PropConfig, max_len: Usize, lo: I64, hi: I64, prop: Fn(Array[I64]) -> Bool) -> PropOutcome
+  rng = Rng.new(cfg.seed)
+  trial: I64 = 0
+  while trial < cfg.trials
+    xs = rng.gen_i64_array(max_len, lo, hi)
+    if !prop(xs)
+      cur = xs
+      shrinks: I64 = 0
+      while shrinks < cfg.max_shrinks
+        cands = shrink_i64_array(cur)
+        improved = false
+        ci: Usize = 0
+        while ci < cands.len
+          if !prop(cands[ci])
+            cur = cands[ci]
+            shrinks += 1
+            improved = true
+            break
+          end
+          ci += 1
+        end
+        if !improved
+          break
+        end
+      end
+      return PropOutcome {
+        ok: false,
+        seed: cfg.seed,
+        trial: trial,
+        shrinks: shrinks,
+        counterexample: format_i64_array(cur)
+      }
+    end
+    trial += 1
+  end
+  PropOutcome { ok: true, seed: cfg.seed, trial: cfg.trials, shrinks: 0, counterexample: "" }
+end

@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_diff.
+
+import "std/test" as t
+import "std/str" as str
+import "std/result" as result
+import "lib" as df
+
+def test_diff_empty_and_identical() -> Void
+  t.assert_eq_i64(df.diff_lines("", "").len.to_i64, 0, "empty diff")
+  t.assert_eq_str(df.unified_diff("a", "b", "x\ny\n", "x\ny\n"), "", "identical unified empty")
+
+  ins = df.diff_lines("", "one\ntwo\n")
+  t.assert_eq_i64(ins.len.to_i64, 2, "two inserts")
+  t.assert(ins[0].kind == df.DiffOpKind.insert, "first insert")
+  del = df.diff_lines("one\n", "")
+  t.assert_eq_i64(del.len.to_i64, 1, "one delete")
+  t.assert(del[0].kind == df.DiffOpKind.delete, "first delete")
+end
+
+def test_unified_diff_roundtrip() -> Void
+  old_s = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n"
+  new_s = "alpha\nBETA\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\n"
+  patch_txt = df.unified_diff("a.txt", "b.txt", old_s, new_s, 1)
+  t.assert(str.contains(patch_txt, "--- a.txt"), "old header")
+  t.assert(str.contains(patch_txt, "+++ b.txt"), "new header")
+  t.assert(str.contains(patch_txt, "-beta"), "deleted line")
+  t.assert(str.contains(patch_txt, "+BETA"), "inserted line")
+  t.assert(str.contains(patch_txt, "+iota"), "appended line")
+
+  match df.parse_unified_diff(patch_txt)
+  when .ok(patches)
+    t.assert_eq_i64(patches.len.to_i64, 1, "single file patch")
+    t.assert_eq_i64(patches[0].hunks.len.to_i64, 2, "two separate hunks")
+    match df.apply_unified_patch(old_s, patches[0])
+    when .ok(applied)
+      t.assert_eq_str(applied, new_s, "patch roundtrip")
+    when .err(e)
+      t.fail(e)
+    end
+    # Wrong base must fail context check.
+    match df.apply_unified_patch("wrong\ncontent\n", patches[0])
+    when .ok(_)
+      t.fail("expected mismatch error")
+    when .err(_)
+      t.assert(true, "mismatch rejected")
+    end
+  when .err(e)
+    t.fail(e)
+  end
+end
+
+def test_merge3_clean_and_conflict() -> Void
+  base = "line1\nline2\nline3\nline4\n"
+  ours = "LINE1\nline2\nline3\nline4\n"
+  theirs = "line1\nline2\nline3\nLINE4\n"
+  clean = df.merge3(base, ours, theirs)
+  t.assert(!clean.has_conflicts, "clean merge")
+  t.assert_eq_str(clean.text, "LINE1\nline2\nline3\nLINE4\n", "clean merged text")
+
+  # Both make identical change -> no conflict.
+  same = df.merge3(base, ours, ours)
+  t.assert(!same.has_conflicts, "identical edits clean")
+  t.assert_eq_str(same.text, ours, "identical edit result")
+
+  # Overlapping conflicting edits.
+  c_ours = "line1\nOURS\nline3\nline4\n"
+  c_theirs = "line1\nTHEIRS\nline3\nline4\n"
+  conf = df.merge3(base, c_ours, c_theirs, "local", "remote")
+  t.assert(conf.has_conflicts, "conflict detected")
+  t.assert_eq_i64(conf.conflicts, 1, "one conflict")
+  t.assert(str.contains(conf.text, "<<<<<<< local"), "ours marker")
+  t.assert(str.contains(conf.text, "======="), "sep marker")
+  t.assert(str.contains(conf.text, ">>>>>>> remote"), "theirs marker")
+end

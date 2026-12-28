@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_metrics.
+
+import "std/test" as t
+import "std/str" as str
+import "std/result" as result
+import "lib" as mx
+
+def test_prometheus_exposition() -> Void
+  reg = mx.MetricsRegistry.new()
+  lbls = [mx.MetricLabel { name: "method", value: "GET" }, mx.MetricLabel { name: "path", value: "/a\"b" }]
+  c = reg.counter("http_requests_total", "Total HTTP requests\nper route")
+  c.inc(lbls)
+  c.add(4.0, lbls)
+  t.assert(c.value(lbls) == 5.0, "counter value 5")
+
+  g = reg.gauge("active_conns", "Active connections")
+  g.set(10.0)
+  g.dec()
+  t.assert(g.value() == 9.0, "gauge value 9")
+
+  h = reg.histogram("req_latency_ms", "Latency", [100.0, 10.0, 50.0])
+  h.observe(5.0)
+  h.observe(25.0)
+  h.observe(250.0)
+
+  txt = reg.to_prometheus_text()
+  t.assert(str.contains(txt, "# HELP http_requests_total Total HTTP requests\\nper route"), "escaped help")
+  t.assert(str.contains(txt, "# TYPE http_requests_total counter"), "counter type")
+  t.assert(str.contains(txt, "path=\"/a\\\"b\""), "escaped label quote")
+  t.assert(str.contains(txt, "# TYPE active_conns gauge"), "gauge type")
+  t.assert(str.contains(txt, "req_latency_ms_bucket{le=\"+Inf\"} 3"), "histogram inf count")
+  t.assert(str.contains(txt, "req_latency_ms_count 3"), "histogram total count")
+end
+
+def test_w3c_trace_context() -> Void
+  tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  match mx.parse_traceparent(tp)
+  when .ok(ctx)
+    t.assert_eq_str(ctx.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736", "trace_id")
+    t.assert_eq_str(ctx.parent_id, "00f067aa0ba902b7", "parent_id")
+    t.assert(ctx.is_sampled(), "sampled flag")
+    t.assert_eq_str(mx.format_traceparent(ctx), tp, "traceparent roundtrip")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Reject invalid version ff, uppercase hex, and all-zero trace_id.
+  bad = [
+    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+  ]
+  i: Usize = 0
+  while i < bad.len
+    match mx.parse_traceparent(bad[i])
+    when .ok(_)
+      t.fail("should reject invalid traceparent: " + bad[i])
+    when .err(_)
+      t.assert(true, "rejected invalid traceparent")
+    end
+    i += 1
+  end
+
+  # Generated traceparent parses cleanly.
+  match mx.new_traceparent(true)
+  when .ok(gen)
+    s = mx.format_traceparent(gen)
+    match mx.parse_traceparent(s)
+    when .ok(rt)
+      t.assert_eq_str(rt.trace_id, gen.trace_id, "generated traceparent valid")
+    when .err(e)
+      t.fail(e)
+    end
+  when .err(e)
+    t.fail(e)
+  end
+
+  ts = mx.parse_tracestate("congo=t61rcWkgMzE, rojo=00f067aa0ba902b7")
+  t.assert_eq_i64(ts.len.to_i64, 2, "2 tracestate entries")
+  t.assert_eq_str(mx.format_tracestate(ts), "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7", "tracestate format")
+end

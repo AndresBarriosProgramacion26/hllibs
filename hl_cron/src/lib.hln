@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# 5-field cron expression parser, epoch matcher, and next-fire calculator (UTC).
+
+import "std/result" as result
+import "std/str" as str
+
+struct CivilDate
+  year: I32
+  month: I32
+  day: I32
+end
+
+struct CronExpr
+  minutes: U64
+  hours: U64
+  dom: U64
+  months: U64
+  dow: U64
+  dom_any: Bool
+  dow_any: Bool
+
+  def matches_parts(month: I32, day: I32, weekday: I32, hour: I32, minute: I32) -> Bool
+    if ((@minutes >> minute.to_u64) & 1) == 0
+      return false
+    end
+    if ((@hours >> hour.to_u64) & 1) == 0
+      return false
+    end
+    if ((@months >> month.to_u64) & 1) == 0
+      return false
+    end
+    dom_ok = ((@dom >> day.to_u64) & 1) == 1
+    dow_ok = ((@dow >> weekday.to_u64) & 1) == 1
+    if !@dom_any and !@dow_any
+      return dom_ok or dow_ok
+    end
+    dom_ok and dow_ok
+  end
+
+  def matches_epoch(unix_sec: I64) -> Bool
+    days = floor_div(unix_sec, 86400)
+    sod = unix_sec - days * 86400
+    hour = (sod / 3600).to_i32
+    minute = ((sod % 3600) / 60).to_i32
+    d = civil_from_days(days)
+    wd = weekday_from_days(days)
+    self.matches_parts(d.month, d.day, wd, hour, minute)
+  end
+
+  def next_fire(after_unix_sec: I64, max_years: I32 = 28) -> Result[I64, String]
+    if max_years <= 0
+      return Result[I64, String].err("max_years must be positive")
+    end
+    # Advance strictly past after_unix_sec to the next whole minute boundary.
+    next_min = (floor_div(after_unix_sec, 60) + 1) * 60
+    days0 = floor_div(next_min, 86400)
+    sod = next_min - days0 * 86400
+    start_d = civil_from_days(days0)
+    end_year = start_d.year + max_years
+
+    year = start_d.year
+    month = start_d.month
+    day = start_d.day
+    hour = (sod / 3600).to_i32
+    minute = ((sod % 3600) / 60).to_i32
+
+    while year <= end_year
+      if ((@months >> month.to_u64) & 1) == 0
+        month += 1
+        day = 1
+        hour = 0
+        minute = 0
+        if month > 12
+          month = 1
+          year += 1
+        end
+      elsif day > days_in_month(year, month)
+        month += 1
+        day = 1
+        hour = 0
+        minute = 0
+        if month > 12
+          month = 1
+          year += 1
+        end
+      else
+        d_days = days_from_civil(year, month, day)
+        wd = weekday_from_days(d_days)
+        dom_ok = ((@dom >> day.to_u64) & 1) == 1
+        dow_ok = ((@dow >> wd.to_u64) & 1) == 1
+        day_ok = dom_ok and dow_ok
+        if !@dom_any and !@dow_any
+          day_ok = dom_ok or dow_ok
+        end
+        if day_ok
+          while hour < 24
+            if ((@hours >> hour.to_u64) & 1) == 1
+              while minute < 60
+                if ((@minutes >> minute.to_u64) & 1) == 1
+                  return Result[I64, String].ok(d_days * 86400 + hour.to_i64 * 3600 + minute.to_i64 * 60)
+                end
+                minute += 1
+              end
+            end
+            hour += 1
+            minute = 0
+          end
+        end
+        day += 1
+        hour = 0
+        minute = 0
+      end
+    end
+    Result[I64, String].err("no matching cron fire time within search window")
+  end
+end
+
+priv def floor_div(a: I64, b: I64) -> I64
+  q = a / b
+  r = a % b
+  if r < 0
+    q -= 1
+  end
+  q
+end
+
+def is_leap_year(year: I32) -> Bool
+  (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+end
+
+def days_in_month(year: I32, month: I32) -> I32
+  if month == 2
+    if is_leap_year(year)
+      return 29
+    end
+    return 28
+  elsif month == 4 or month == 6 or month == 9 or month == 11
+    return 30
+  end
+  31
+end
+
+priv def substr(s: String, start: Usize, end_i: Usize) -> String
+  a = start
+  b = end_i
+  if a > s.len
+    a = s.len
+  end
+  if b > s.len
+    b = s.len
+  end
+  if b <= a
+    return ""
+  end
+  sl = s.slice(a, b)
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+def days_from_civil(year: I32, month: I32, day: I32) -> I64
+  y = year.to_i64
+  m = month.to_i64
+  d = day.to_i64
+  if m <= 2
+    y -= 1
+  end
+  era = y / 400
+  if y < 0 and y % 400 != 0
+    era -= 1
+  end
+  yoe = y - era * 400
+  mp = m
+  if m > 2
+    mp -= 3
+  else
+    mp += 9
+  end
+  doy = (153 * mp + 2) / 5 + d - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+end
+
+def civil_from_days(z: I64) -> CivilDate
+  zz = z + 719468
+  era = zz / 146097
+  if zz < 0 and zz % 146097 != 0
+    era -= 1
+  end
+  doe = zz - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  m = mp
+  if mp < 10
+    m += 3
+  else
+    m -= 9
+  end
+  if m <= 2
+    y += 1
+  end
+  CivilDate { year: y.to_i32, month: m.to_i32, day: d.to_i32 }
+end
+
+# 0 = Sunday .. 6 = Saturday (1970-01-01 was Thursday = 4).
+def weekday_from_days(days: I64) -> I32
+  r = (days + 4) % 7
+  if r < 0
+    r += 7
+  end
+  r.to_i32
+end
+
+priv def parse_atom(tok: String, min_v: I32, max_v: I32, is_month: Bool, is_dow: Bool) -> Result[I32, String]
+  up = str.to_upper(tok)
+  if is_month
+    if up == "JAN"
+      return Result[I32, String].ok(1)
+    elsif up == "FEB"
+      return Result[I32, String].ok(2)
+    elsif up == "MAR"
+      return Result[I32, String].ok(3)
+    elsif up == "APR"
+      return Result[I32, String].ok(4)
+    elsif up == "MAY"
+      return Result[I32, String].ok(5)
+    elsif up == "JUN"
+      return Result[I32, String].ok(6)
+    elsif up == "JUL"
+      return Result[I32, String].ok(7)
+    elsif up == "AUG"
+      return Result[I32, String].ok(8)
+    elsif up == "SEP"
+      return Result[I32, String].ok(9)
+    elsif up == "OCT"
+      return Result[I32, String].ok(10)
+    elsif up == "NOV"
+      return Result[I32, String].ok(11)
+    elsif up == "DEC"
+      return Result[I32, String].ok(12)
+    end
+  end
+  if is_dow
+    if up == "SUN"
+      return Result[I32, String].ok(0)
+    elsif up == "MON"
+      return Result[I32, String].ok(1)
+    elsif up == "TUE"
+      return Result[I32, String].ok(2)
+    elsif up == "WED"
+      return Result[I32, String].ok(3)
+    elsif up == "THU"
+      return Result[I32, String].ok(4)
+    elsif up == "FRI"
+      return Result[I32, String].ok(5)
+    elsif up == "SAT"
+      return Result[I32, String].ok(6)
+    end
+  end
+  if tok.len == 0
+    return Result[I32, String].err("empty cron field token")
+  end
+  i: Usize = 0
+  while i < tok.len
+    if tok[i] < 48 or tok[i] > 57
+      return Result[I32, String].err("invalid cron token: " + tok)
+    end
+    i += 1
+  end
+  p = str.parse_i64(tok)
+  if p == nil
+    return Result[I32, String].err("invalid cron number: " + tok)
+  end
+  v = p.to_i32
+  if is_dow and v == 7
+    v = 0
+  end
+  if v < min_v or v > max_v
+    return Result[I32, String].err("cron value out of range: " + tok)
+  end
+  Result[I32, String].ok(v)
+end
+
+priv def parse_field(field: String, min_v: I32, max_v: I32, is_month: Bool, is_dow: Bool) -> Result[U64, String]
+  if field.len == 0
+    return Result[U64, String].err("empty cron field")
+  end
+  mask: U64 = 0
+  parts = str.split(field, 44)
+  pi: Usize = 0
+  while pi < parts.len
+    part = parts[pi]
+    if part.len == 0
+      return Result[U64, String].err("empty element in cron list")
+    end
+    slash = str.index_of(part, "/")
+    base = part
+    step: I32 = 1
+    if slash != nil
+      s_idx = slash
+      base = substr(part, 0, s_idx)
+      step_s = substr(part, s_idx + 1, part.len)
+      if step_s.len == 0
+        return Result[U64, String].err("missing cron step")
+      end
+      si: Usize = 0
+      while si < step_s.len
+        if step_s[si] < 48 or step_s[si] > 57
+          return Result[U64, String].err("invalid cron step")
+        end
+        si += 1
+      end
+      sp = str.parse_i64(step_s)
+      if sp == nil or sp <= 0
+        return Result[U64, String].err("cron step must be positive")
+      end
+      step = sp.to_i32
+    end
+    lo = min_v
+    hi = max_v
+    if base == "*"
+      lo = min_v
+      hi = max_v
+    else
+      dash = str.index_of(base, "-")
+      if dash != nil
+        d_idx = dash
+        lo_s = substr(base, 0, d_idx)
+        hi_s = substr(base, d_idx + 1, base.len)
+        lo_raw = parse_atom(lo_s, min_v, max_v, is_month, is_dow)?
+        hi_raw = parse_atom(hi_s, min_v, max_v, is_month, is_dow)?
+        # Keep Sunday=7 as upper range bound when written like 1-7 or 5-7.
+        if is_dow and hi_s == "7"
+          hi_raw = 7
+        end
+        if hi_raw < lo_raw
+          return Result[U64, String].err("cron range end before start")
+        end
+        lo = lo_raw
+        hi = hi_raw
+      else
+        v = parse_atom(base, min_v, max_v, is_month, is_dow)?
+        lo = v
+        if slash != nil
+          hi = max_v
+        else
+          hi = v
+        end
+      end
+    end
+    cur = lo
+    while cur <= hi
+      bit = cur
+      if is_dow and bit == 7
+        bit = 0
+      end
+      mask = mask | (1.to_u64 << bit.to_u64)
+      cur += step
+    end
+    pi += 1
+  end
+  Result[U64, String].ok(mask)
+end
+
+def parse_cron(expr: String) -> Result[CronExpr, String]
+  trimmed = str.trim(expr)
+  if trimmed == "@yearly" or trimmed == "@annually"
+    return parse_cron("0 0 1 1 *")
+  elsif trimmed == "@monthly"
+    return parse_cron("0 0 1 * *")
+  elsif trimmed == "@weekly"
+    return parse_cron("0 0 * * 0")
+  elsif trimmed == "@daily" or trimmed == "@midnight"
+    return parse_cron("0 0 * * *")
+  elsif trimmed == "@hourly"
+    return parse_cron("0 * * * *")
+  end
+  toks = str.fields(trimmed)
+  if toks.len != 5
+    return Result[CronExpr, String].err("cron expression must have 5 fields")
+  end
+  minutes = parse_field(toks[0], 0, 59, false, false)?
+  hours = parse_field(toks[1], 0, 23, false, false)?
+  dom = parse_field(toks[2], 1, 31, false, false)?
+  months = parse_field(toks[3], 1, 12, true, false)?
+  dow = parse_field(toks[4], 0, 6, false, true)?
+  dom_any = toks[2] == "*"
+  dow_any = toks[4] == "*"
+  Result[CronExpr, String].ok(CronExpr {
+    minutes: minutes,
+    hours: hours,
+    dom: dom,
+    months: months,
+    dow: dow,
+    dom_any: dom_any,
+    dow_any: dow_any
+  })
+end

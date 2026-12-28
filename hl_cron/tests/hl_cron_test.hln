@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_cron.
+
+import "std/test" as t
+import "std/result" as result
+import "lib" as cron
+
+def must_cron(s: String) -> cron.CronExpr
+  match cron.parse_cron(s)
+  when .ok(c)
+    c
+  when .err(e)
+    t.fail("parse_cron failed: " + s + ": " + e)
+    cron.CronExpr { minutes: 0, hours: 0, dom: 0, months: 0, dow: 0, dom_any: true, dow_any: true }
+  end
+end
+
+def epoch_utc(y: I32, m: I32, d: I32, hh: I32, mm: I32) -> I64
+  cron.days_from_civil(y, m, d) * 86400 + hh.to_i64 * 3600 + mm.to_i64 * 60
+end
+
+def test_cron_basic_and_names() -> Void
+  # 2026-03-01 is Sunday (dow=0).
+  c = must_cron("*/15 9-17 * MAR SUN")
+  t.assert(c.matches_epoch(epoch_utc(2026, 3, 1, 9, 0)), "matches 09:00 Sun Mar")
+  t.assert(c.matches_epoch(epoch_utc(2026, 3, 1, 17, 45)), "matches 17:45 Sun Mar")
+  t.assert(!c.matches_epoch(epoch_utc(2026, 3, 1, 18, 0)), "rejects 18:00")
+  t.assert(!c.matches_epoch(epoch_utc(2026, 3, 2, 9, 0)), "rejects Monday")
+  t.assert(!c.matches_epoch(epoch_utc(2026, 4, 5, 9, 0)), "rejects April")
+
+  # Sunday = 7 alias.
+  c7 = must_cron("0 12 * * 7")
+  t.assert(c7.matches_epoch(epoch_utc(2026, 3, 1, 12, 0)), "dow 7 is Sunday")
+
+  # Shorthands.
+  d = must_cron("@daily")
+  t.assert(d.matches_epoch(epoch_utc(2026, 1, 2, 0, 0)), "@daily midnight")
+  t.assert(!d.matches_epoch(epoch_utc(2026, 1, 2, 0, 1)), "@daily rejects 00:01")
+end
+
+def test_cron_next_fire_and_leap_year() -> Void
+  # Leap day only fires in 2028 after 2024.
+  leap = must_cron("30 6 29 2 *")
+  after = epoch_utc(2024, 2, 29, 6, 30)
+  match leap.next_fire(after)
+  when .ok(ts)
+    t.assert_eq_i64(ts, epoch_utc(2028, 2, 29, 6, 30), "next leap day 2028")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Wraparound across year boundary.
+  ny = must_cron("0 0 1 1 *")
+  match ny.next_fire(epoch_utc(2026, 12, 31, 23, 59))
+  when .ok(ts)
+    t.assert_eq_i64(ts, epoch_utc(2027, 1, 1, 0, 0), "new year wrap")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Vixie DOM OR DOW semantics when both restricted.
+  both = must_cron("0 0 13 * FRI")
+  t.assert(both.matches_epoch(epoch_utc(2026, 2, 13, 0, 0)), "Fri Feb 13")
+  t.assert(both.matches_epoch(epoch_utc(2026, 3, 13, 0, 0)), "Fri Mar 13")
+  t.assert(both.matches_epoch(epoch_utc(2026, 3, 6, 0, 0)), "Fri Mar 6 matches DOW")
+  t.assert(both.matches_epoch(epoch_utc(2026, 4, 13, 0, 0)), "Mon Apr 13 matches DOM")
+  t.assert(!both.matches_epoch(epoch_utc(2026, 4, 14, 0, 0)), "Tue Apr 14 matches neither")
+end
+
+def test_cron_invalid() -> Void
+  bad = ["", "* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "*/0 * * * *", "5-2 * * * *"]
+  i: Usize = 0
+  while i < bad.len
+    match cron.parse_cron(bad[i])
+    when .ok(_)
+      t.fail("expected error for invalid cron: " + bad[i])
+    when .err(_)
+      t.assert(true, "rejected invalid cron")
+    end
+    i += 1
+  end
+end

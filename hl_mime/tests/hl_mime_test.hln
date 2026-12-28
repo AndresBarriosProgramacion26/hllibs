@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hl_mime.
+
+import "std/test" as t
+import "std/str" as str
+import "std/result" as result
+import "lib" as mime
+
+def test_headers_folding_and_crlf_guard() -> Void
+  hdrs = [
+    mime.MimeHeader { name: "Subject", value: "A very long subject line that should fold cleanly across multiple RFC 5322 header lines safely" },
+    mime.MimeHeader { name: "X-Custom", value: "ok" }
+  ]
+  match mime.format_headers(hdrs)
+  when .ok(raw)
+    t.assert(str.contains(raw, "\r\n "), "folded continuation")
+    match mime.parse_headers(raw)
+    when .ok(parsed)
+      t.assert_eq_i64(parsed.len.to_i64, 2, "2 headers parsed")
+      t.assert_eq_str(mime.header_get(parsed, "x-custom") ?? "", "ok", "case-insensitive get")
+    when .err(e)
+      t.fail(e)
+    end
+  when .err(e)
+    t.fail(e)
+  end
+
+  # CRLF injection must be rejected.
+  bad = [mime.MimeHeader { name: "X-Bad", value: "a\r\nBcc: evil@example.invalid" }]
+  match mime.format_headers(bad)
+  when .ok(_)
+    t.fail("expected CRLF rejection")
+  when .err(_)
+    t.assert(true, "CRLF rejected")
+  end
+end
+
+def str_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def test_quoted_printable_roundtrip() -> Void
+  sample = "Price = 100% café \nline2"
+  sb = str_bytes(sample)
+  enc = mime.qp_encode(sb.as_slice)
+  t.assert(str.contains(enc, "=3D"), "escaped equals")
+  match mime.qp_decode(enc)
+  when .ok(raw)
+    dec = String.from_bytes(raw.as_slice.ptr, raw.len)
+    t.assert(str.contains(dec, "Price = 100%"), "roundtrip prefix")
+    t.assert(str.contains(dec, "line2"), "roundtrip suffix")
+  when .err(e)
+    t.fail(e)
+  end
+end
+
+def test_multipart_and_rfc5322_email() -> Void
+  att = mime.EmailAttachment {
+    filename: "note.txt",
+    content_type: "text/plain",
+    data: [72, 101, 108, 108, 111]
+  }
+  msg = mime.EmailMessage {
+    from_addr: "sender@example.invalid",
+    to_addrs: ["recv@example.invalid"],
+    cc_addrs: Array[String].new(),
+    subject: "Test Email",
+    body_text: "Hello plain world",
+    body_html: "<p>Hello HTML world</p>",
+    extra_headers: Array[mime.MimeHeader].new(),
+    attachments: [att]
+  }
+  match mime.build_rfc5322(msg, "test_bnd")
+  when .ok(raw)
+    t.assert(str.contains(raw, "multipart/mixed; boundary=\"test_bnd_mix\""), "mixed header")
+    t.assert(str.contains(raw, "multipart/alternative; boundary=\"test_bnd_alt\""), "alt nested")
+    t.assert(str.contains(raw, "SGVsbG8="), "base64 attachment payload")
+    match mime.parse_multipart("test_bnd_mix", raw)
+    when .ok(parts)
+      t.assert_eq_i64(parts.len.to_i64, 2, "2 top-level parts")
+    when .err(e)
+      t.fail(e)
+    end
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Boundary collision inside body must fail.
+  p_bad = [mime.MultipartPart { headers: Array[mime.MimeHeader].new(), body: [45, 45, 97, 98, 99] }]
+  match mime.build_multipart("mixed", "abc", p_bad)
+  when .ok(_)
+    t.fail("expected boundary collision error")
+  when .err(_)
+    t.assert(true, "boundary collision rejected")
+  end
+end
