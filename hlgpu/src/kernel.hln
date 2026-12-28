@@ -27,6 +27,7 @@ const spv_cap_group_non_uniform_shuffle: U32 = 65
 const spv_cap_group_non_uniform_shuffle_rel: U32 = 66
 const spv_cap_storage_buffer_16bit: U32 = 4433
 priv const spv_cap_storage_push_constant_16: U32 = 4435
+const spv_cap_coop_mat_khr: U32 = 6022
 
 # Storage classes
 const spv_sc_input: U32 = 1
@@ -87,7 +88,17 @@ const spv_op_type_function: U32 = 33
 const spv_op_constant_true: U32 = 41
 const spv_op_constant_false: U32 = 42
 const spv_op_constant: U32 = 43
+const spv_op_constant_null: U32 = 46
 const spv_op_spec_constant_true: U32 = 48
+const spv_op_type_coop_mat_khr: U32 = 4456
+const spv_op_coop_mat_load_khr: U32 = 4457
+const spv_op_coop_mat_store_khr: U32 = 4458
+const spv_op_coop_mat_mul_add_khr: U32 = 4459
+const spv_coop_use_a: U32 = 0
+const spv_coop_use_b: U32 = 1
+const spv_coop_use_acc: U32 = 2
+const spv_coop_layout_row_major: U32 = 0
+const spv_coop_layout_col_major: U32 = 1
 const spv_op_spec_constant_false: U32 = 49
 const spv_op_spec_constant: U32 = 50
 const spv_op_function: U32 = 54
@@ -332,6 +343,7 @@ class KernelBuilder
   emitted_caps: Array[U32]
   exts: Array[U32]
   has_ext_16bit_storage: Bool
+  has_ext_coop_mat: Bool
   ext_imps: Array[U32]
   mem_models: Array[U32]
   entries: Array[U32]
@@ -452,6 +464,7 @@ class KernelBuilder
     @emitted_caps = Array[U32].new()
     @exts = Array[U32].new()
     @has_ext_16bit_storage = false
+    @has_ext_coop_mat = false
     @ext_imps = Array[U32].new()
     @mem_models = Array[U32].new()
     @entries = Array[U32].new()
@@ -684,6 +697,87 @@ class KernelBuilder
       @exts.push(tmp[i])
       i += 1
     end
+  end
+
+  def require_ext_coop_mat() -> Void
+    if @has_ext_coop_mat
+      return
+    end
+    @has_ext_coop_mat = true
+    self.require_cap(spv_cap_coop_mat_khr)
+    tmp = Array[U32].new()
+    self.push_str(tmp, "SPV_KHR_cooperative_matrix")
+    @exts.push(((1 + tmp.len).to_u32 << 16) | spv_op_extension)
+    i: Usize = 0
+    while i < tmp.len
+      @exts.push(tmp[i])
+      i += 1
+    end
+  end
+
+  def coop_mat_type(elem_ty: ScalarType, scope: U32, rows: U32, cols: U32, use_kind: U32) -> U32
+    self.require_ext_coop_mat()
+    comp_t = self.type_id(elem_ty)
+    sc_id = self.const_u32(scope).id
+    r_id = self.const_u32(rows).id
+    c_id = self.const_u32(cols).id
+    u_id = self.const_u32(use_kind).id
+    res = self.fresh()
+    @types.push((7.to_u32 << 16) | spv_op_type_coop_mat_khr)
+    @types.push(res)
+    @types.push(comp_t)
+    @types.push(sc_id)
+    @types.push(r_id)
+    @types.push(c_id)
+    @types.push(u_id)
+    res
+  end
+
+  def coop_mat_null(mat_t: U32) -> U32
+    res = self.fresh()
+    self.emit2(@types, spv_op_constant_null, mat_t, res)
+    res
+  end
+
+  def coop_mat_var(mat_t: U32) -> U32
+    ptr_t = self.fresh()
+    self.emit3(@types, spv_op_type_pointer, ptr_t, spv_sc_function, mat_t)
+    var_id = self.fresh()
+    self.emit3(@fn_vars, spv_op_variable, ptr_t, var_id, spv_sc_function)
+    var_id
+  end
+
+  def coop_mat_load_var(mat_t: U32, var_id: U32) -> U32
+    res = self.fresh()
+    self.emit3(@fn_body, spv_op_load, mat_t, res, var_id)
+    res
+  end
+
+  def coop_mat_store_var(var_id: U32, val_id: U32) -> Void
+    self.emit2(@fn_body, spv_op_store, var_id, val_id)
+  end
+
+  def coop_mat_load_shared(mat_t: U32, arr: SharedArrayHandle, idx: KernelVal, layout: U32, stride: KernelVal) -> U32
+    ptr_id = self.shared_ptr(arr, idx)
+    res = self.fresh()
+    self.emit5(@fn_body, spv_op_coop_mat_load_khr, mat_t, res, ptr_id, self.const_u32(layout).id, stride.id)
+    res
+  end
+
+  def coop_mat_store_buffer(buf: BufferHandle, idx: KernelVal, val_id: U32, layout: U32, stride: KernelVal) -> Void
+    ptr_id = self.buffer_ptr(buf, idx)
+    self.emit4(@fn_body, spv_op_coop_mat_store_khr, ptr_id, val_id, self.const_u32(layout).id, stride.id)
+  end
+
+  def coop_mat_store_shared(arr: SharedArrayHandle, idx: KernelVal, val_id: U32, layout: U32, stride: KernelVal) -> Void
+    ptr_id = self.shared_ptr(arr, idx)
+    self.emit4(@fn_body, spv_op_coop_mat_store_khr, ptr_id, val_id, self.const_u32(layout).id, stride.id)
+  end
+
+  def coop_mat_mul_add(acc_t: U32, a_id: U32, b_id: U32, c_id: U32) -> U32
+    res = self.fresh()
+    self.emit5(@fn_body, spv_op_coop_mat_mul_add_khr, acc_t, res, a_id, b_id, c_id)
+    res
   end
 
   def is_float_ty(ty: ScalarType) -> Bool
@@ -2742,7 +2836,7 @@ def spv_section_rank(op: U32) -> U32
     return 8
   elsif op == spv_op_function
     return 10
-  elsif op == 1 or (op >= 19 and op <= 52) or op == spv_op_variable
+  elsif op == 1 or (op >= 19 and op <= 52) or op == spv_op_variable or op == spv_op_type_coop_mat_khr
     return 9
   end
   0

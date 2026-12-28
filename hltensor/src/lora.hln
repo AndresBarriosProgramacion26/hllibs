@@ -1,0 +1,473 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# LoRA adapter representation, .safetensors serialization (compatible with both
+# flat `layers.<i>.<proj>.lora_a/b` and PEFT `...layers.<i>.<mod>.<proj>.lora_A/B.weight`
+# tensor names), dynamic CPU application, and offline FP32 merge.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/result" as result
+import "std/str" as str
+import plane
+import safetensors
+import safetensors_write
+
+class LoraLayerWeights
+  layer_idx: Usize
+  target: String
+  in_dim: Usize
+  out_dim: Usize
+  rank: Usize
+  alpha: F32
+  scale: F32
+  a: Array[F32]
+  b: Array[F32]
+
+  def initialize(
+      @layer_idx: Usize,
+      @target: String,
+      @in_dim: Usize,
+      @out_dim: Usize,
+      @rank: Usize,
+      @alpha: F32,
+      @a: Array[F32],
+      @b: Array[F32]
+    )
+    if @rank > 0
+      @scale = @alpha / @rank.to_f32
+    else
+      @scale = 0.0.to_f32
+    end
+  end
+end
+
+class LoraAdapter
+  rank: Usize
+  alpha: F32
+  display_name: String
+  base_model: String
+  layers: Array[LoraLayerWeights]
+
+  def initialize(
+      @rank: Usize,
+      @alpha: F32,
+      @display_name: String,
+      @base_model: String,
+      @layers: Array[LoraLayerWeights]
+    )
+  end
+
+  def find_layer(layer_idx: Usize, target: String) -> LoraLayerWeights?
+    i: Usize = 0
+    while i < @layers.len
+      lw = @layers[i]
+      if lw.layer_idx == layer_idx and lw.target == target
+        return lw
+      end
+      i += 1
+    end
+    nil
+  end
+end
+
+priv def parse_u64_digits(s: String) -> Usize?
+  if s.len == 0
+    return nil
+  end
+  v: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b < '0' or b > '9'
+      return nil
+    end
+    v = v * 10 + (b - '0').to_usize
+    i += 1
+  end
+  v
+end
+
+priv def parse_f32_simple(s: String) -> F32?
+  t = str.trim(s)
+  if t.len == 0
+    return nil
+  end
+  neg = false
+  i: Usize = 0
+  if t[0] == '-'
+    neg = true
+    i = 1
+  elsif t[0] == '+'
+    i = 1
+  end
+  int_part: F64 = 0.0
+  frac_part: F64 = 0.0
+  frac_div: F64 = 1.0
+  seen_dot = false
+  seen_digit = false
+  while i < t.len
+    b = t[i]
+    if b >= '0' and b <= '9'
+      seen_digit = true
+      d = (b - '0').to_f64
+      if !seen_dot
+        int_part = int_part * 10.0 + d
+      else
+        frac_div *= 10.0
+        frac_part += d / frac_div
+      end
+    elsif b == '.' and !seen_dot
+      seen_dot = true
+    else
+      return nil
+    end
+    i += 1
+  end
+  if !seen_digit
+    return nil
+  end
+  val = int_part + frac_part
+  if neg
+    val = -val
+  end
+  val.to_f32
+end
+
+priv def lora_target_canonical(raw: String) -> String
+  if raw == "wq" or raw == "q_proj"
+    return "q_proj"
+  elsif raw == "wk" or raw == "k_proj"
+    return "k_proj"
+  elsif raw == "wv" or raw == "v_proj"
+    return "v_proj"
+  elsif raw == "wo" or raw == "o_proj"
+    return "o_proj"
+  elsif raw == "w1" or raw == "gate_proj"
+    return "gate_proj"
+  elsif raw == "w2" or raw == "down_proj"
+    return "down_proj"
+  elsif raw == "w3" or raw == "up_proj"
+    return "up_proj"
+  end
+  raw
+end
+
+# Parse a tensor name into [layer_idx_str, target, is_b_str] if it is a LoRA A/B weight.
+priv def parse_lora_tensor_name(name: String) -> Array[String]?
+  is_b = ""
+  stem = name
+  if str.ends_with(name, ".lora_a")
+    is_b = "0"
+    stem = name.slice(0, name.len - 7).to_string
+  elsif str.ends_with(name, ".lora_b")
+    is_b = "1"
+    stem = name.slice(0, name.len - 7).to_string
+  elsif str.ends_with(name, ".lora_A.weight")
+    is_b = "0"
+    stem = name.slice(0, name.len - 14).to_string
+  elsif str.ends_with(name, ".lora_B.weight")
+    is_b = "1"
+    stem = name.slice(0, name.len - 14).to_string
+  elsif str.ends_with(name, ".lora_A.default.weight")
+    is_b = "0"
+    stem = name.slice(0, name.len - 22).to_string
+  elsif str.ends_with(name, ".lora_B.default.weight")
+    is_b = "1"
+    stem = name.slice(0, name.len - 22).to_string
+  else
+    return nil
+  end
+
+  parts = str.split(stem, '.')
+  if parts.len < 2
+    return nil
+  end
+  target = lora_target_canonical(parts[parts.len - 1])
+  layer_str = ""
+  pi: Usize = 0
+  while pi + 1 < parts.len
+    if parts[pi] == "layers" or parts[pi] == "h" or parts[pi] == "blocks"
+      layer_str = parts[pi + 1]
+    end
+    pi += 1
+  end
+  if layer_str.len == 0
+    return nil
+  end
+  if parse_u64_digits(layer_str) == nil
+    return nil
+  end
+  [layer_str, target, is_b]
+end
+
+priv def read_tensor_as_f32(f: fs.File, data_start: I64, entry: safetensors.TensorEntry) -> Result[Array[F32], String]
+  elem_sz = safetensors.float_dtype_elem_bytes(entry.dtype)
+  if elem_sz <= 0
+    return Result[Array[F32], String].err("unsupported LoRA dtype '#{entry.dtype}' for '#{entry.name}'")
+  end
+  n_bytes = (entry.end_off - entry.start_off).to_usize
+  n_elems = n_bytes / elem_sz.to_usize
+  raw = Heap.alloc_slice[U8](n_bytes)
+  defer Heap.free_slice(raw)
+  _ = f.read_exact_at(raw, data_start + entry.start_off)?
+
+  fbuf = Heap.alloc_slice[F32](n_elems)
+  defer Heap.free_slice(fbuf)
+  safetensors.float_raw_to_f32(entry.dtype, raw.ptr, n_elems, fbuf.ptr)
+
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < n_elems
+    out.push(fbuf[i])
+    i += 1
+  end
+  Result[Array[F32], String].ok(out)
+end
+
+def save_lora_adapter(adapter: LoraAdapter, out_path: String) -> Result[U64, String]
+  meta = Array[safetensors_write.StMetaKV].new()
+  meta.push(safetensors_write.StMetaKV.new("lora_rank", "#{adapter.rank}"))
+  meta.push(safetensors_write.StMetaKV.new("lora_alpha", "#{adapter.alpha}"))
+  if adapter.display_name.len > 0
+    meta.push(safetensors_write.StMetaKV.new("display_name", adapter.display_name))
+  end
+  if adapter.base_model.len > 0
+    meta.push(safetensors_write.StMetaKV.new("base_model", adapter.base_model))
+  end
+
+  tensors = Array[safetensors_write.StWriteTensor].new()
+  i: Usize = 0
+  while i < adapter.layers.len
+    lw = adapter.layers[i]
+    shape_a: Array[Usize] = [lw.rank, lw.in_dim]
+    shape_b: Array[Usize] = [lw.out_dim, lw.rank]
+    name_a = "layers.#{lw.layer_idx}.#{lw.target}.lora_a"
+    name_b = "layers.#{lw.layer_idx}.#{lw.target}.lora_b"
+    a_sl = lw.a.as_slice
+    b_sl = lw.b.as_slice
+    tensors.push(safetensors_write.StWriteTensor.new(name_a, "F32", shape_a, bitcast[Ptr[U8]](a_sl.ptr), a_sl.len * 4))
+    tensors.push(safetensors_write.StWriteTensor.new(name_b, "F32", shape_b, bitcast[Ptr[U8]](b_sl.ptr), b_sl.len * 4))
+    i += 1
+  end
+  safetensors_write.write_safetensors_file(out_path, tensors, meta)
+end
+
+class LoraPairBuf
+  layer_idx: Usize
+  target: String
+  has_a: Bool
+  has_b: Bool
+  rank_a: Usize
+  in_dim: Usize
+  out_dim: Usize
+  rank_b: Usize
+  a: Array[F32]
+  b: Array[F32]
+
+  def initialize(@layer_idx: Usize, @target: String)
+    @has_a = false
+    @has_b = false
+    @rank_a = 0
+    @in_dim = 0
+    @out_dim = 0
+    @rank_b = 0
+    @a = Array[F32].new()
+    @b = Array[F32].new()
+  end
+end
+
+def load_lora_adapter(path: String) -> Result[LoraAdapter, String]
+  f = fs.open_read(path)?
+  defer f.close()
+  hdr = safetensors.read_safetensors_header_from_file(f)?
+
+  meta_alpha: F32 = 0.0.to_f32
+  meta_rank: Usize = 0
+  display_name = ""
+  base_model = ""
+  hdr_json = hdr.hdr_buf.to_string
+  parsed_j = json.parse(hdr_json)
+  match parsed_j
+  when .ok(root)
+    md = json.obj_get(root, "__metadata__")
+    if md != nil
+      ma = json.obj_get_str(md, "lora_alpha")
+      if ma != nil
+        pf = parse_f32_simple(ma)
+        if pf != nil
+          meta_alpha = pf
+        end
+      end
+      mr = json.obj_get_str(md, "lora_rank")
+      if mr != nil
+        pr = parse_u64_digits(mr)
+        if pr != nil
+          meta_rank = pr
+        end
+      end
+      dn = json.obj_get_str(md, "display_name")
+      if dn != nil
+        display_name = dn
+      end
+      bm = json.obj_get_str(md, "base_model")
+      if bm != nil
+        base_model = bm
+      end
+    end
+  when .err(_)
+  end
+
+  data_start = hdr.summary.data_offset
+  pairs = Array[LoraPairBuf].new()
+
+  ei: Usize = 0
+  while ei < hdr.summary.tensors.len
+    en = hdr.summary.tensors[ei]
+    parsed_name = parse_lora_tensor_name(en.name)
+    if parsed_name != nil
+      li_opt = parse_u64_digits(parsed_name[0])
+      if li_opt != nil and en.shape.len == 2
+        lidx = li_opt
+        tgt = parsed_name[1]
+        is_b = parsed_name[2] == "1"
+
+        found_idx: I64 = -1
+        pi: Usize = 0
+        while pi < pairs.len
+          if pairs[pi].layer_idx == lidx and pairs[pi].target == tgt
+            found_idx = pi.to_i64
+            break
+          end
+          pi += 1
+        end
+        if found_idx < 0
+          found_idx = pairs.len.to_i64
+          pairs.push(LoraPairBuf.new(lidx, tgt))
+        end
+        pb = pairs[found_idx.to_usize]
+        vals = read_tensor_as_f32(f, data_start, en)?
+        if !is_b
+          pb.has_a = true
+          pb.rank_a = en.shape[0]
+          pb.in_dim = en.shape[1]
+          pb.a = vals
+        else
+          pb.has_b = true
+          pb.out_dim = en.shape[0]
+          pb.rank_b = en.shape[1]
+          pb.b = vals
+        end
+      end
+    end
+    ei += 1
+  end
+
+  layers = Array[LoraLayerWeights].new()
+  eff_rank = meta_rank
+  ki: Usize = 0
+  while ki < pairs.len
+    pb = pairs[ki]
+    if pb.has_a and pb.has_b
+      if pb.rank_a == 0 or pb.rank_a != pb.rank_b
+        return Result[LoraAdapter, String].err("LoRA rank mismatch for layer #{pb.layer_idx}.#{pb.target}: A=#{pb.rank_a}, B=#{pb.rank_b}")
+      end
+      if eff_rank == 0
+        eff_rank = pb.rank_a
+      end
+      eff_alpha = meta_alpha
+      if eff_alpha == 0.0.to_f32
+        eff_alpha = pb.rank_a.to_f32
+      end
+      layers.push(LoraLayerWeights.new(pb.layer_idx, pb.target, pb.in_dim, pb.out_dim, pb.rank_a, eff_alpha, pb.a, pb.b))
+    end
+    ki += 1
+  end
+
+  if layers.len == 0
+    return Result[LoraAdapter, String].err("no LoRA A/B pairs found in '#{path}'")
+  end
+  final_alpha = meta_alpha
+  if final_alpha == 0.0.to_f32
+    final_alpha = eff_rank.to_f32
+  end
+  Result[LoraAdapter, String].ok(LoraAdapter.new(eff_rank, final_alpha, display_name, base_model, layers))
+end
+
+# Dynamic CPU LoRA delta: y[tok, out] += (alpha/rank) * (B @ (A @ x[tok, :]))
+@[nogc]
+def apply_lora_layer_cpu(lw: LoraLayerWeights, x: Ptr[F32], y: Ptr[F32], n_tokens: Usize = 1) -> Void
+  r = lw.rank
+  in_d = lw.in_dim
+  out_d = lw.out_dim
+  if r == 0 or in_d == 0 or out_d == 0 or n_tokens == 0
+    return
+  end
+  scale = lw.scale
+  a_ptr = lw.a.as_slice.ptr
+  b_ptr = lw.b.as_slice.ptr
+  with_arena(r * 4 + 64) do |arena|
+    h = arena.alloc_slice[F32](r)
+    tok: Usize = 0
+    while tok < n_tokens
+      xp = &x[tok * in_d]
+      yp = &y[tok * out_d]
+      ri: Usize = 0
+      while ri < r
+        ap = &a_ptr[ri * in_d]
+        acc: F32 = 0.0.to_f32
+        c: Usize = 0
+        while c < in_d
+          acc += ap[c] * xp[c]
+          c += 1
+        end
+        h[ri] = acc * scale
+        ri += 1
+      end
+      oi: Usize = 0
+      while oi < out_d
+        bp = &b_ptr[oi * r]
+        acc: F32 = 0.0.to_f32
+        rj: Usize = 0
+        while rj < r
+          acc += bp[rj] * h[rj]
+          rj += 1
+        end
+        yp[oi] += acc
+        oi += 1
+      end
+      tok += 1
+    end
+  end
+end
+
+# Offline merge into row-major FP32 base weight W[out_dim, in_dim]:
+#   W[o, i] += (alpha/rank) * sum_{k=0..rank-1} B[o, k] * A[k, i]
+@[nogc]
+def merge_lora_into_f32(lw: LoraLayerWeights, w_f32: Ptr[F32]) -> Void
+  r = lw.rank
+  in_d = lw.in_dim
+  out_d = lw.out_dim
+  scale = lw.scale
+  a_ptr = lw.a.as_slice.ptr
+  b_ptr = lw.b.as_slice.ptr
+  oi: Usize = 0
+  while oi < out_d
+    wp = &w_f32[oi * in_d]
+    bp = &b_ptr[oi * r]
+    ri: Usize = 0
+    while ri < r
+      s = bp[ri] * scale
+      if s != 0.0.to_f32
+        ap = &a_ptr[ri * in_d]
+        ci: Usize = 0
+        while ci < in_d
+          wp[ci] += s * ap[ci]
+          ci += 1
+        end
+      end
+      ri += 1
+    end
+    oi += 1
+  end
+end

@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Tests for safetensors_write, LoRA adapter round-trip/merge parity, and GpuPrefill parity.
+
+import "std/fs" as fs
+import "std/math" as math
+import "std/test" as t
+import "../src/safetensors" as st
+import "../src/safetensors_write" as stw
+import "../src/lora" as lora
+import "../src/model" as model
+import "../src/quant" as quant
+import "../src/gpu" as gpu_mod
+import "../src/gpu_graph" as gg
+import "../src/gpu_prefill" as gp
+
+def abs_f64(x: F64) -> F64
+  if x < 0.0
+    return 0.0 - x
+  end
+  x
+end
+
+def test_safetensors_write_and_lora_roundtrip() -> Void
+  out_path = "/tmp/hltensor_lora_roundtrip_test.safetensors"
+  _ = fs.remove(out_path)
+  defer fs.remove(out_path)
+
+  # Build a rank-4 LoRA layer for q_proj (in=16, out=12)
+  in_d: Usize = 16
+  out_d: Usize = 12
+  r: Usize = 4
+  a = Array[F32].new()
+  b = Array[F32].new()
+  i: Usize = 0
+  while i < r * in_d
+    a.push(((i % 7).to_f32 - 3.0.to_f32) * 0.05.to_f32)
+    i += 1
+  end
+  j: Usize = 0
+  while j < out_d * r
+    b.push(((j % 5).to_f32 - 2.0.to_f32) * 0.08.to_f32)
+    j += 1
+  end
+
+  layers = Array[lora.LoraLayerWeights].new()
+  layers.push(lora.LoraLayerWeights.new(3, "q_proj", in_d, out_d, r, 8.0.to_f32, a, b))
+  adapter = lora.LoraAdapter.new(r, 8.0.to_f32, "Kiln-7B", "Qwen/Qwen2.5-Coder-7B-Instruct", layers)
+
+  saved = lora.save_lora_adapter(adapter, out_path)
+  match saved
+  when .ok(nbytes)
+    t.assert(nbytes > 0.to_u64, "saved safetensors byte count > 0")
+  when .err(e)
+    t.assert(false, "save_lora_adapter failed: #{e}")
+    return
+  end
+
+  insp = st.inspect_safetensors_file(out_path)
+  match insp
+  when .ok(sum)
+    t.assert_eq_u64(sum.tensors.len.to_u64, 2, "2 tensors in LoRA file")
+  when .err(e)
+    t.assert(false, "inspect_safetensors_file failed: #{e}")
+    return
+  end
+
+  loaded_res = lora.load_lora_adapter(out_path)
+  match loaded_res
+  when .ok(loaded)
+    t.assert_eq_u64(loaded.rank.to_u64, 4, "loaded rank == 4")
+    t.assert(abs_f64(loaded.alpha.to_f64 - 8.0) < 0.0001, "loaded alpha == 8.0")
+    t.assert(loaded.display_name == "Kiln-7B", "loaded display_name preserved")
+    t.assert(loaded.base_model == "Qwen/Qwen2.5-Coder-7B-Instruct", "loaded base_model preserved")
+    lw_opt = loaded.find_layer(3, "q_proj")
+    t.assert(lw_opt != nil, "found layer 3 q_proj")
+    if lw_opt != nil
+      lw = lw_opt
+      # Compare dynamic unmerged application vs merged base weight
+      x = Array[F32].new()
+      xi: Usize = 0
+      while xi < in_d * 2
+        x.push(((xi % 11).to_f32 - 5.0.to_f32) * 0.1.to_f32)
+        xi += 1
+      end
+      base_w = Array[F32].new()
+      wi: Usize = 0
+      while wi < out_d * in_d
+        base_w.push(((wi % 13).to_f32 - 6.0.to_f32) * 0.02.to_f32)
+        wi += 1
+      end
+      y_dyn = Array[F32].new()
+      y_mrg = Array[F32].new()
+      tok: Usize = 0
+      while tok < 2
+        oi: Usize = 0
+        while oi < out_d
+          acc: F32 = 0.0.to_f32
+          ci: Usize = 0
+          while ci < in_d
+            acc += base_w[oi * in_d + ci] * x[tok * in_d + ci]
+            ci += 1
+          end
+          y_dyn.push(acc)
+          y_mrg.push(0.0.to_f32)
+          oi += 1
+        end
+        tok += 1
+      end
+      lora.apply_lora_layer_cpu(lw, x.as_slice.ptr, y_dyn.as_slice.ptr, 2)
+
+      w_mrg = Array[F32].new()
+      mk: Usize = 0
+      while mk < base_w.len
+        w_mrg.push(base_w[mk])
+        mk += 1
+      end
+      lora.merge_lora_into_f32(lw, w_mrg.as_slice.ptr)
+
+      max_err: F64 = 0.0
+      tk: Usize = 0
+      while tk < 2
+        oi: Usize = 0
+        while oi < out_d
+          acc: F32 = 0.0.to_f32
+          ci: Usize = 0
+          while ci < in_d
+            acc += w_mrg[oi * in_d + ci] * x[tk * in_d + ci]
+            ci += 1
+          end
+          err = abs_f64((acc - y_dyn[tk * out_d + oi]).to_f64)
+          if err > max_err
+            max_err = err
+          end
+          oi += 1
+        end
+        tk += 1
+      end
+      t.assert(max_err < 0.0001, "LoRA unmerged vs merged parity")
+    end
+  when .err(e)
+    t.assert(false, "load_lora_adapter failed: #{e}")
+  end
+end
+
+def test_gpu_prefill_matches_token_by_token() -> Void
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+
+  cfg = model.TransformerConfig.new(256, 512, 2, 4, 2, 32, 64, 10000.0, 0.00001, true)
+  qpool = quant.QuantPool.new(4)
+  defer qpool.shutdown()
+
+  rng: U64 = 0x51A7F00D
+  dim = cfg.dim
+  hidden_dim = cfg.hidden_dim
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+
+  w_sq = Heap.alloc_slice[F32](q_dim * dim)
+  w_so = Heap.alloc_slice[F32](dim * q_dim)
+  w_skv = Heap.alloc_slice[F32](kv_dim * dim)
+  w_sm = Heap.alloc_slice[F32](hidden_dim * dim)
+  w_sd = Heap.alloc_slice[F32](dim * hidden_dim)
+  w_sv = Heap.alloc_slice[F32](cfg.vocab_size * dim)
+  defer Heap.free_slice(w_sq)
+  defer Heap.free_slice(w_so)
+  defer Heap.free_slice(w_skv)
+  defer Heap.free_slice(w_sm)
+  defer Heap.free_slice(w_sd)
+  defer Heap.free_slice(w_sv)
+
+  mode = quant.gemv_mode_q4k_rep
+  layers = Array[model.TransformerLayerWeights].new()
+  li: Usize = 0
+  while li < cfg.n_layers
+    an = Heap.alloc_slice[F32](dim)
+    fn_w = Heap.alloc_slice[F32](dim)
+    model.fill_scaled_norm_weights(an, &rng, 1.0.to_f32)
+    model.fill_scaled_norm_weights(fn_w, &rng, 1.0.to_f32)
+    model.fill_scaled_proj_f32(w_sq, q_dim, dim, &rng, 0.8)
+    wq = model.build_linear_for_mode(w_sq, q_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wk = model.build_linear_for_mode(w_skv, kv_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wv = model.build_linear_for_mode(w_skv, kv_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_so, dim, q_dim, &rng, 0.5)
+    wo = model.build_linear_for_mode(w_so, dim, q_dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
+    w1 = model.build_linear_for_mode(w_sm, hidden_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
+    w3 = model.build_linear_for_mode(w_sm, hidden_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_sd, dim, hidden_dim, &rng, 0.5)
+    w2 = model.build_linear_for_mode(w_sd, dim, hidden_dim, mode, qpool)
+    layers.push(model.TransformerLayerWeights.new(an, fn_w, wq, wk, wv, wo, w1, w3, w2))
+    li += 1
+  end
+  out_norm = Heap.alloc_slice[F32](dim)
+  model.fill_scaled_norm_weights(out_norm, &rng, 1.0.to_f32)
+  model.fill_scaled_proj_f32(w_sv, cfg.vocab_size, dim, &rng, 1.0)
+  lm_head = model.build_linear_for_mode(w_sv, cfg.vocab_size, dim, mode, qpool)
+
+  g_ref_opt = gg.open_gpu_graph(cfg, layers, out_norm, lm_head, mode, tgpu)
+  g_bat_opt = gg.open_gpu_graph(cfg, layers, out_norm, lm_head, mode, tgpu)
+  t.assert(g_ref_opt != nil and g_bat_opt != nil, "opened ref and batched GpuGraphs")
+  if g_ref_opt == nil or g_bat_opt == nil
+    return
+  end
+  g_ref = g_ref_opt
+  g_bat = g_bat_opt
+  defer g_ref.destroy()
+  defer g_bat.destroy()
+
+  pf_opt = gp.open_gpu_prefill(g_bat, 8)
+  t.assert(pf_opt != nil, "opened GpuPrefill(max_chunk=8)")
+  if pf_opt == nil
+    return
+  end
+  pf = pf_opt
+  defer pf.destroy()
+
+  # Prefill 11 tokens (multi-chunk: 8 + 3) and decode token 12 on both graphs.
+  n_prefill: Usize = 11
+  embeds = Array[F32].new()
+  ei: Usize = 0
+  while ei < (n_prefill + 1) * dim
+    embeds.push((((ei * 17) % 23).to_f32 - 11.0.to_f32) * 0.05.to_f32)
+    ei += 1
+  end
+
+  logits_ref = Array[F32].new()
+  logits_bat = Array[F32].new()
+  vi: Usize = 0
+  while vi < cfg.vocab_size
+    logits_ref.push(0.0.to_f32)
+    logits_bat.push(0.0.to_f32)
+    vi += 1
+  end
+
+  pos: Usize = 0
+  while pos <= n_prefill
+    t.assert(g_ref.forward_token_logits(&embeds.as_slice.ptr[pos * dim], pos, logits_ref.as_slice.ptr), "ref token step ok")
+    pos += 1
+  end
+
+  t.assert(pf.prefill_chunk_kv(embeds.as_slice.ptr, 8, 0), "prefill chunk 0 (8 toks) ok")
+  t.assert(pf.prefill_chunk_kv(&embeds.as_slice.ptr[8 * dim], 3, 8), "prefill chunk 1 (3 toks) ok")
+  t.assert(g_bat.forward_token_logits(&embeds.as_slice.ptr[n_prefill * dim], n_prefill, logits_bat.as_slice.ptr), "batched decode token 11 ok")
+
+  max_err: F64 = 0.0
+  k: Usize = 0
+  while k < cfg.vocab_size
+    err = abs_f64((logits_ref[k] - logits_bat[k]).to_f64)
+    if err > max_err
+      max_err = err
+    end
+    k += 1
+  end
+  t.assert(max_err < 0.01, "batched prefill vs token-by-token logits match (max_err < 0.01)")
+end

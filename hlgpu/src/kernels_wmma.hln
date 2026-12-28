@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Hardware cooperative-matrix (VK_KHR_cooperative_matrix, 16x16x16 FP16xFP16 -> FP32)
+# quantized GEMM kernels for RDNA3 WMMA / Tensor-Core GPUs (requires requiredSubgroupSize=32).
+#
+#   - kernel_gemm_wmma_q4k_rep_f32_builder:   Y[M, N] = X[M, K] * W[N, K]^T (K % 256 == 0)
+#   - kernel_gemm_t_wmma_q4k_rep_f32_builder: dX[M, K] = dY[M, N] * W[N, K] (K % 256 == 0)
+#
+# Tile: TILE_M=32, TILE_N/K=32, TILE_K=32; 128 threads = 4 wave32 subgroups in a 2x2 grid.
+# Shared memory: s_a[32x32] F16 (2 KiB) + s_w[32x32] F16 (2 KiB) + s_out[4x256] F32 (4 KiB) = 8 KiB.
+# Dispatch:
+#   - fwd: (div_ceil(N, 32), div_ceil(M, 32), 1)
+#   - bwd: (K / 32,          div_ceil(M, 32), 1)
+
+import "kernel"
+import "kernels"
+
+const wm_scope_subgroup: U32 = 3
+const wm_use_a: U32 = 0
+const wm_use_b: U32 = 1
+const wm_use_acc: U32 = 2
+const wm_layout_row: U32 = 0
+const wm_layout_col: U32 = 1
+
+priv def emit_load_q4k_32x32_to_f16(
+  kb: KernelBuilder,
+  buf_q: BufferHandle,
+  s_w: SharedArrayHandle,
+  lid: KernelVal,
+  row_base: KernelVal,
+  n_rows: KernelVal,
+  b_blk: KernelVal,
+  sub_idx: KernelVal,
+  blocks_per_row: KernelVal
+) -> Void
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_2 = kb.const_u32(2)
+  c_3 = kb.const_u32(3)
+  c_4 = kb.const_u32(4)
+  c_6 = kb.const_u32(6)
+  c_7 = kb.const_u32(7)
+  c_15 = kb.const_u32(15)
+  c_16 = kb.const_u32(16)
+  c_32 = kb.const_u32(32)
+  c_36 = kb.const_u32(36)
+  c_ffff = kb.const_u32(0xFFFF)
+  c_zero_h = kb.cast_f32_to_f16(kb.const_f32(0.0.to_f32))
+
+  wi = kb.bit_and(lid, c_7)
+  row_half = kb.shr(lid, c_3) # 0..15
+  is_hi = kb.ge(sub_idx, c_4)
+  g = kb.bit_and(sub_idx, c_3)
+  bit_off = kb.mul(sub_idx, c_6)
+  q_off = kb.add(c_4, kb.add(kb.shl(g, c_3), wi))
+
+  rh: U32 = 0
+  while rh < 2
+    r_loc = kb.add(row_half, kb.const_u32(rh * 16))
+    row = kb.add(row_base, r_loc)
+    s_base = kb.add(kb.mul(r_loc, c_32), kb.shl(wi, kb.const_u32(2)))
+    kb.begin_if(kb.lt(row, n_rows))
+    w_base = kb.mul(kb.add(kb.mul(row, blocks_per_row), b_blk), c_36)
+    hdr0 = kb.load_buffer(buf_q, w_base)
+    d_f = kb_fp16_to_f32(kb, kb.bit_and(hdr0, c_ffff))
+    dmin_f = kb_fp16_to_f32(kb, kb.shr(hdr0, c_16))
+    hdr1 = kb.load_buffer(buf_q, kb.add(w_base, c_1))
+    hdr2 = kb.load_buffer(buf_q, kb.add(w_base, c_2))
+    hdr3 = kb.load_buffer(buf_q, kb.add(w_base, c_3))
+    s_lo = hdr1
+    s_hi = kb.bit_and(hdr2, c_ffff)
+    m_lo = kb.bit_or(kb.shr(hdr2, c_16), kb.shl(hdr3, c_16))
+    m_hi = kb.shr(hdr3, c_16)
+    eff_s = kb.mul(d_f, kb.cast_u32_to_f32(kb_extract_6bit(kb, s_lo, s_hi, bit_off)))
+    eff_m = kb.neg(kb.mul(dmin_f, kb.cast_u32_to_f32(kb_extract_6bit(kb, m_lo, m_hi, bit_off))))
+    packed = kb.load_buffer(buf_q, kb.add(w_base, q_off))
+    nib_add = kb.select(is_hi, c_4, c_0)
+    bi: U32 = 0
+    while bi < 4
+      sh = kb.add(kb.const_u32(bi * 8), nib_add)
+      qv = kb.cast_u32_to_f32(kb.bit_and(kb.shr(packed, sh), c_15))
+      wv = kb.cast_f32_to_f16(kb.fma(eff_s, qv, eff_m))
+      kb.store_shared(s_w, kb.add(s_base, kb.const_u32(bi)), wv)
+      bi += 1
+    end
+    kb.begin_else()
+    bi: U32 = 0
+    while bi < 4
+      kb.store_shared(s_w, kb.add(s_base, kb.const_u32(bi)), c_zero_h)
+      bi += 1
+    end
+    kb.end_if()
+    rh += 1
+  end
+end
+
+priv def emit_load_f32_32x32_to_f16(
+  kb: KernelBuilder,
+  buf_x: BufferHandle,
+  s_x: SharedArrayHandle,
+  lid: KernelVal,
+  tok_base: KernelVal,
+  m_rows: KernelVal,
+  k_base: KernelVal,
+  k_cols: KernelVal
+) -> Void
+  c_3 = kb.const_u32(3)
+  c_32 = kb.const_u32(32)
+  c_zero_h = kb.cast_f32_to_f16(kb.const_f32(0.0.to_f32))
+  r_loc = kb.shr(lid, kb.const_u32(2))         # 0..31
+  c_base = kb.shl(kb.bit_and(lid, c_3), c_3)   # 0, 8, 16, 24
+  tok = kb.add(tok_base, r_loc)
+  s_row = kb.add(kb.mul(r_loc, c_32), c_base)
+  x_row = kb.add(kb.mul(tok, k_cols), kb.add(k_base, c_base))
+  kb.begin_if(kb.lt(tok, m_rows))
+  ci: U32 = 0
+  while ci < 8
+    c_off = kb.const_u32(ci)
+    kb.begin_if(kb.lt(kb.add(kb.add(k_base, c_base), c_off), k_cols))
+    kb.store_shared(s_x, kb.add(s_row, c_off), kb.cast_f32_to_f16(kb.load_buffer(buf_x, kb.add(x_row, c_off))))
+    kb.begin_else()
+    kb.store_shared(s_x, kb.add(s_row, c_off), c_zero_h)
+    kb.end_if()
+    ci += 1
+  end
+  kb.begin_else()
+  ci: U32 = 0
+  while ci < 8
+    kb.store_shared(s_x, kb.add(s_row, kb.const_u32(ci)), c_zero_h)
+    ci += 1
+  end
+  kb.end_if()
+end
+
+priv def emit_epilogue_store(
+  kb: KernelBuilder,
+  buf_out: BufferHandle,
+  s_out: SharedArrayHandle,
+  acc_t: U32,
+  acc_var: U32,
+  lid: KernelVal,
+  sg_id: KernelVal,
+  wy: KernelVal,
+  wx: KernelVal,
+  tok_base: KernelVal,
+  col_base: KernelVal,
+  m_rows: KernelVal,
+  n_cols: KernelVal
+) -> Void
+  c_16 = kb.const_u32(16)
+  c_256 = kb.const_u32(256)
+  kb.coop_mat_store_shared(s_out, kb.mul(sg_id, c_256), kb.coop_mat_load_var(acc_t, acc_var), wm_layout_row, c_16)
+  kb.barrier()
+  # Each subgroup stores its own 16x16=256 floats across its 32 lanes (8 elements/lane).
+  lane = kb.bit_and(lid, kb.const_u32(31))
+  s_sg_base = kb.mul(sg_id, c_256)
+  r0 = kb.shr(lane, kb.const_u32(1))             # 0..15
+  c_half = kb.shl(kb.bit_and(lane, kb.const_u32(1)), kb.const_u32(3)) # 0 or 8
+  tok = kb.add(tok_base, kb.add(kb.mul(wy, c_16), r0))
+  col_start = kb.add(col_base, kb.add(kb.mul(wx, c_16), c_half))
+  kb.begin_if(kb.lt(tok, m_rows))
+  out_row = kb.mul(tok, n_cols)
+  sr = kb.add(s_sg_base, kb.add(kb.mul(r0, c_16), c_half))
+  ci: U32 = 0
+  while ci < 8
+    c_off = kb.const_u32(ci)
+    col = kb.add(col_start, c_off)
+    kb.begin_if(kb.lt(col, n_cols))
+    kb.store_buffer(buf_out, kb.add(out_row, col), kb.load_shared(s_out, kb.add(sr, c_off)))
+    kb.end_if()
+    ci += 1
+  end
+  kb.end_if()
+end
+
+# Forward WMMA Q4_K_REP GEMM: Y[M, N] = X[M, K] * W[N, K]^T (K multiple of 256).
+# Bindings: 0=w_q4k_rep (U32), 1=x (F32, [M, K]), 2=y (F32, [M, N]).
+# Push: m, n, k (U32). Dispatch: (div_ceil(N, 32), div_ceil(M, 32), 1). Workgroup: (128, 1, 1), req_sg=32.
+def kernel_gemm_wmma_q4k_rep_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(128, 1, 1)
+  buf_q = kb.storage_buffer_u32(0)
+  buf_x = kb.storage_buffer_f32(1)
+  buf_y = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_n = kb.push_u32()
+  p_k = kb.push_u32()
+
+  s_x = kb.shared_array(ScalarType.f16, 1024)
+  s_w = kb.shared_array(ScalarType.f16, 1024)
+  s_out = kb.shared_array_f32(1024)
+
+  mat_a_t = kb.coop_mat_type(ScalarType.f16, wm_scope_subgroup, 16, 16, wm_use_a)
+  mat_b_t = kb.coop_mat_type(ScalarType.f16, wm_scope_subgroup, 16, 16, wm_use_b)
+  mat_c_t = kb.coop_mat_type(ScalarType.f32, wm_scope_subgroup, 16, 16, wm_use_acc)
+  acc_var = kb.coop_mat_var(mat_c_t)
+  kb.coop_mat_store_var(acc_var, kb.coop_mat_null(mat_c_t))
+
+  m = kb.load_push(p_m)
+  n = kb.load_push(p_n)
+  k = kb.load_push(p_k)
+  lid = kb.local_id_x()
+  sg_id = kb.shr(lid, kb.const_u32(5)) # 0..3
+  wy = kb.shr(sg_id, kb.const_u32(1))  # 0..1
+  wx = kb.bit_and(sg_id, kb.const_u32(1)) # 0..1
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_16 = kb.const_u32(16)
+  c_32 = kb.const_u32(32)
+  tok_base = kb.mul(kb.workgroup_id_y(), c_32)
+  row_base = kb.mul(kb.workgroup_id_x(), c_32)
+  blocks_per_row = kb.shr(k, kb.const_u32(8))
+
+  k_var = kb.local_u32(0)
+  kb.begin_loop()
+  k_base = kb.load_local(k_var)
+  kb.loop_break_if(kb.ge(k_base, k))
+
+  b_blk = kb.shr(k_base, kb.const_u32(8))
+  sub_idx = kb.bit_and(kb.shr(k_base, kb.const_u32(5)), kb.const_u32(7))
+  emit_load_f32_32x32_to_f16(kb, buf_x, s_x, lid, tok_base, m, k_base, k)
+  emit_load_q4k_32x32_to_f16(kb, buf_q, s_w, lid, row_base, n, b_blk, sub_idx, blocks_per_row)
+  kb.barrier()
+
+  a0 = kb.coop_mat_load_shared(mat_a_t, s_x, kb.mul(kb.mul(wy, c_16), c_32), wm_layout_row, c_32)
+  b0 = kb.coop_mat_load_shared(mat_b_t, s_w, kb.mul(kb.mul(wx, c_16), c_32), wm_layout_col, c_32)
+  c0 = kb.coop_mat_mul_add(mat_c_t, a0, b0, kb.coop_mat_load_var(mat_c_t, acc_var))
+
+  a1 = kb.coop_mat_load_shared(mat_a_t, s_x, kb.add(kb.mul(kb.mul(wy, c_16), c_32), c_16), wm_layout_row, c_32)
+  b1 = kb.coop_mat_load_shared(mat_b_t, s_w, kb.add(kb.mul(kb.mul(wx, c_16), c_32), c_16), wm_layout_col, c_32)
+  c1 = kb.coop_mat_mul_add(mat_c_t, a1, b1, c0)
+  kb.coop_mat_store_var(acc_var, c1)
+  kb.barrier()
+
+  kb.store_local(k_var, kb.add(k_base, c_32))
+  kb.end_loop()
+
+  emit_epilogue_store(kb, buf_y, s_out, mat_c_t, acc_var, lid, sg_id, wy, wx, tok_base, row_base, m, n)
+  kb
+end
+
+# Transpose WMMA Q4_K_REP GEMM: dX[M, K] = dY[M, N] * W[N, K] (K multiple of 256).
+# Bindings: 0=w_q4k_rep (U32), 1=dy (F32, [M, N]), 2=dx (F32, [M, K]).
+# Push: m, n, k (U32). Dispatch: (K / 32, div_ceil(M, 32), 1). Workgroup: (128, 1, 1), req_sg=32.
+def kernel_gemm_t_wmma_q4k_rep_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(128, 1, 1)
+  buf_q = kb.storage_buffer_u32(0)
+  buf_dy = kb.storage_buffer_f32(1)
+  buf_dx = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_n = kb.push_u32()
+  p_k = kb.push_u32()
+
+  s_dy = kb.shared_array(ScalarType.f16, 1024)
+  s_w = kb.shared_array(ScalarType.f16, 1024)
+  s_out = kb.shared_array_f32(1024)
+
+  mat_a_t = kb.coop_mat_type(ScalarType.f16, wm_scope_subgroup, 16, 16, wm_use_a)
+  mat_b_t = kb.coop_mat_type(ScalarType.f16, wm_scope_subgroup, 16, 16, wm_use_b)
+  mat_c_t = kb.coop_mat_type(ScalarType.f32, wm_scope_subgroup, 16, 16, wm_use_acc)
+  acc_var = kb.coop_mat_var(mat_c_t)
+  kb.coop_mat_store_var(acc_var, kb.coop_mat_null(mat_c_t))
+
+  m = kb.load_push(p_m)
+  n = kb.load_push(p_n)
+  k = kb.load_push(p_k)
+  lid = kb.local_id_x()
+  sg_id = kb.shr(lid, kb.const_u32(5))
+  wy = kb.shr(sg_id, kb.const_u32(1))
+  wx = kb.bit_and(sg_id, kb.const_u32(1))
+  c_16 = kb.const_u32(16)
+  c_32 = kb.const_u32(32)
+  tok_base = kb.mul(kb.workgroup_id_y(), c_32)
+  k_out_base = kb.mul(kb.workgroup_id_x(), c_32)
+  blocks_per_row = kb.shr(k, kb.const_u32(8))
+  b_blk = kb.shr(k_out_base, kb.const_u32(8))
+  sub_idx = kb.bit_and(kb.shr(k_out_base, kb.const_u32(5)), kb.const_u32(7))
+
+  n_var = kb.local_u32(0)
+  kb.begin_loop()
+  n_base = kb.load_local(n_var)
+  kb.loop_break_if(kb.ge(n_base, n))
+
+  emit_load_f32_32x32_to_f16(kb, buf_dy, s_dy, lid, tok_base, m, n_base, n)
+  emit_load_q4k_32x32_to_f16(kb, buf_q, s_w, lid, n_base, n, b_blk, sub_idx, blocks_per_row)
+  kb.barrier()
+
+  a0 = kb.coop_mat_load_shared(mat_a_t, s_dy, kb.mul(kb.mul(wy, c_16), c_32), wm_layout_row, c_32)
+  b0 = kb.coop_mat_load_shared(mat_b_t, s_w, kb.mul(wx, c_16), wm_layout_row, c_32)
+  c0 = kb.coop_mat_mul_add(mat_c_t, a0, b0, kb.coop_mat_load_var(mat_c_t, acc_var))
+
+  a1 = kb.coop_mat_load_shared(mat_a_t, s_dy, kb.add(kb.mul(kb.mul(wy, c_16), c_32), c_16), wm_layout_row, c_32)
+  b1 = kb.coop_mat_load_shared(mat_b_t, s_w, kb.add(kb.mul(c_16, c_32), kb.mul(wx, c_16)), wm_layout_row, c_32)
+  c1 = kb.coop_mat_mul_add(mat_c_t, a1, b1, c0)
+  kb.coop_mat_store_var(acc_var, c1)
+  kb.barrier()
+
+  kb.store_local(n_var, kb.add(n_base, c_32))
+  kb.end_loop()
+
+  emit_epilogue_store(kb, buf_dx, s_out, mat_c_t, acc_var, lid, sg_id, wy, wx, tok_base, k_out_base, m, k)
+  kb
+end

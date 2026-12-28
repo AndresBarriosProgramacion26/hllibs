@@ -5728,6 +5728,7 @@ method hlgpu.device.GpuDevice.load_pipeline_cache(path: String) -> Bool
 method hlgpu.device.GpuDevice.get_cached_pipeline(key: String) -> ComputePipeline?
 method hlgpu.device.GpuDevice.cache_pipeline(key: String, pipe: ComputePipeline) -> Void
 method hlgpu.device.GpuDevice.get_or_create_pipeline(key: String, kb: KernelBuilder) -> ComputePipeline?
+method hlgpu.device.GpuDevice.get_or_create_pipeline_sg(key: String, kb: KernelBuilder, req_sg_size: U32) -> ComputePipeline?
 method hlgpu.device.GpuDevice.info() -> GpuDeviceInfo
 method hlgpu.device.GpuDevice.create_storage_buffer(bytes: U64, host_visible: Bool = true) -> GpuBuffer?
 method hlgpu.device.GpuDevice.create_buffer_f32(values: Slice[F32], host_visible: Bool = true) -> GpuBuffer?
@@ -5766,6 +5767,7 @@ const hlgpu.kernel.spv_cap_group_non_uniform_ballot: U32
 const hlgpu.kernel.spv_cap_group_non_uniform_shuffle: U32
 const hlgpu.kernel.spv_cap_group_non_uniform_shuffle_rel: U32
 const hlgpu.kernel.spv_cap_storage_buffer_16bit: U32
+const hlgpu.kernel.spv_cap_coop_mat_khr: U32
 const hlgpu.kernel.spv_sc_input: U32
 const hlgpu.kernel.spv_sc_workgroup: U32
 const hlgpu.kernel.spv_sc_function: U32
@@ -5816,7 +5818,17 @@ const hlgpu.kernel.spv_op_type_function: U32
 const hlgpu.kernel.spv_op_constant_true: U32
 const hlgpu.kernel.spv_op_constant_false: U32
 const hlgpu.kernel.spv_op_constant: U32
+const hlgpu.kernel.spv_op_constant_null: U32
 const hlgpu.kernel.spv_op_spec_constant_true: U32
+const hlgpu.kernel.spv_op_type_coop_mat_khr: U32
+const hlgpu.kernel.spv_op_coop_mat_load_khr: U32
+const hlgpu.kernel.spv_op_coop_mat_store_khr: U32
+const hlgpu.kernel.spv_op_coop_mat_mul_add_khr: U32
+const hlgpu.kernel.spv_coop_use_a: U32
+const hlgpu.kernel.spv_coop_use_b: U32
+const hlgpu.kernel.spv_coop_use_acc: U32
+const hlgpu.kernel.spv_coop_layout_row_major: U32
+const hlgpu.kernel.spv_coop_layout_col_major: U32
 const hlgpu.kernel.spv_op_spec_constant_false: U32
 const hlgpu.kernel.spv_op_spec_constant: U32
 const hlgpu.kernel.spv_op_function: U32
@@ -5981,6 +5993,16 @@ method hlgpu.kernel.KernelBuilder.emit6(dst: Array[U32], op: U32, a: U32, b: U32
 method hlgpu.kernel.KernelBuilder.emit_ext_glsl450() -> U32
 method hlgpu.kernel.KernelBuilder.require_cap(cap: U32) -> Void
 method hlgpu.kernel.KernelBuilder.require_ext_16bit_storage() -> Void
+method hlgpu.kernel.KernelBuilder.require_ext_coop_mat() -> Void
+method hlgpu.kernel.KernelBuilder.coop_mat_type(elem_ty: ScalarType, scope: U32, rows: U32, cols: U32, use_kind: U32) -> U32
+method hlgpu.kernel.KernelBuilder.coop_mat_null(mat_t: U32) -> U32
+method hlgpu.kernel.KernelBuilder.coop_mat_var(mat_t: U32) -> U32
+method hlgpu.kernel.KernelBuilder.coop_mat_load_var(mat_t: U32, var_id: U32) -> U32
+method hlgpu.kernel.KernelBuilder.coop_mat_store_var(var_id: U32, val_id: U32) -> Void
+method hlgpu.kernel.KernelBuilder.coop_mat_load_shared(mat_t: U32, arr: SharedArrayHandle, idx: KernelVal, layout: U32, stride: KernelVal) -> U32
+method hlgpu.kernel.KernelBuilder.coop_mat_store_buffer(buf: BufferHandle, idx: KernelVal, val_id: U32, layout: U32, stride: KernelVal) -> Void
+method hlgpu.kernel.KernelBuilder.coop_mat_store_shared(arr: SharedArrayHandle, idx: KernelVal, val_id: U32, layout: U32, stride: KernelVal) -> Void
+method hlgpu.kernel.KernelBuilder.coop_mat_mul_add(acc_t: U32, a_id: U32, b_id: U32, c_id: U32) -> U32
 method hlgpu.kernel.KernelBuilder.is_float_ty(ty: ScalarType) -> Bool
 method hlgpu.kernel.KernelBuilder.is_signed_ty(ty: ScalarType) -> Bool
 method hlgpu.kernel.KernelBuilder.scalar_size_bytes(ty: ScalarType) -> U32
@@ -6282,6 +6304,33 @@ struct hlgpu.kernels_hlg2.Hlg2Hop2
 struct hlgpu.kernels_hlg2.Hlg2Hop3
 fn hlgpu.kernels_hlg2.kernel_gemv_hlg2_f32_builder(local_x: U32 = 64, rows_per_wg: U32 = 4, use_subgroups: Bool = true) -> KernelBuilder
 fn hlgpu.kernels_hlg2.kernel_gemv_hlg2_f32(local_x: U32 = 64, rows_per_wg: U32 = 4, use_subgroups: Bool = true) -> Array[U32]
+fn hlgpu.kernels_prefill.kernel_gemm_q4k_rep_f32_builder(tile_m: U32 = 8) -> KernelBuilder
+fn hlgpu.kernels_prefill.kernel_gemm_q4k_rep_f32(tile_m: U32 = 8) -> Array[U32]
+fn hlgpu.kernels_prefill.kernel_gemm_q8k_rep_f32_builder(tile_m: U32 = 8) -> KernelBuilder
+fn hlgpu.kernels_prefill.kernel_gemm_q8k_rep_f32(tile_m: U32 = 8) -> Array[U32]
+fn hlgpu.kernels_prefill.kernel_gemm_f32_nt_builder(tile_m: U32 = 8) -> KernelBuilder
+fn hlgpu.kernels_prefill.kernel_gemm_f32_nt(tile_m: U32 = 8) -> Array[U32]
+fn hlgpu.kernels_train.kernel_gemm_t_q4k_rep_f32_builder(tile_m: U32 = 4) -> KernelBuilder
+fn hlgpu.kernels_train.kernel_gemm_t_q8k_rep_f32_builder(tile_m: U32 = 4) -> KernelBuilder
+fn hlgpu.kernels_train.kernel_matmul_ab_f32_builder(mode: I32) -> KernelBuilder
+fn hlgpu.kernels_train.kernel_rmsnorm_bwd_dx_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_rope_bwd_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_swiglu_bwd_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_attn_fwd_lse_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_attn_bwd_dq_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_attn_bwd_dkv_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_ce_fwd_bwd_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_adamw_step_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_vec_zero_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_train.kernel_grad_norm_sq_f32_builder() -> KernelBuilder
+const hlgpu.kernels_wmma.wm_scope_subgroup: U32
+const hlgpu.kernels_wmma.wm_use_a: U32
+const hlgpu.kernels_wmma.wm_use_b: U32
+const hlgpu.kernels_wmma.wm_use_acc: U32
+const hlgpu.kernels_wmma.wm_layout_row: U32
+const hlgpu.kernels_wmma.wm_layout_col: U32
+fn hlgpu.kernels_wmma.kernel_gemm_wmma_q4k_rep_f32_builder() -> KernelBuilder
+fn hlgpu.kernels_wmma.kernel_gemm_t_wmma_q4k_rep_f32_builder() -> KernelBuilder
 const hlgpu.vk_compute.vkc_rtld_lazy: I32
 const hlgpu.vk_compute.vkc_stype_app_info: U32
 const hlgpu.vk_compute.vkc_stype_inst_create: U32
@@ -6311,6 +6360,13 @@ const hlgpu.vk_compute.vkc_stype_phys_dev_props2: U32
 const hlgpu.vk_compute.vkc_stype_shader_f16_i8_features: U32
 const hlgpu.vk_compute.vkc_stype_16bit_storage_features: U32
 const hlgpu.vk_compute.vkc_stype_subgroup_props: U32
+const hlgpu.vk_compute.vkc_stype_pipeline_req_sg_size: U32
+const hlgpu.vk_compute.vkc_stype_sg_size_ctrl_features: U32
+const hlgpu.vk_compute.vkc_stype_coop_mat_features: U32
+const hlgpu.vk_compute.vkc_stype_coop_mat_props: U32
+const hlgpu.vk_compute.vkc_comp_type_f16: U32
+const hlgpu.vk_compute.vkc_comp_type_f32: U32
+const hlgpu.vk_compute.vkc_scope_subgroup: U32
 const hlgpu.vk_compute.vkc_queue_graphics_bit: U32
 const hlgpu.vk_compute.vkc_queue_compute_bit: U32
 const hlgpu.vk_compute.vkc_shader_stage_compute: U32
@@ -6371,7 +6427,7 @@ fn hlgpu.vk_compute.vkc_compute_vram_bytes(mem_props: Ptr[U8]) -> U64 @[nogc]
 fn hlgpu.vk_compute.vkc_align_up(val: U64, align: U64) -> U64 @[nogc]
 fn hlgpu.vk_compute.vkc_destroy_pool_blocks(ctx: Ptr[VkComputeCtx]) -> Void @[nogc]
 fn hlgpu.vk_compute.vkc_destroy(ctx: Ptr[VkComputeCtx]) -> Void @[nogc]
-fn hlgpu.vk_compute.vkc_populate_props(inst: Ptr[U8], get_iproc: @[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?, pdev: Ptr[U8], qf: U32, ts_valid_bits: U32, props_buf: Ptr[U8], mem_props: Ptr[U8], has_f16_ext: Bool, out_props: Ptr[VkComputeProps]) -> Void @[nogc]
+fn hlgpu.vk_compute.vkc_populate_props(inst: Ptr[U8], get_iproc: @[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?, pdev: Ptr[U8], qf: U32, ts_valid_bits: U32, props_buf: Ptr[U8], mem_props: Ptr[U8], has_f16_ext: Bool, has_coop_ext: Bool, out_props: Ptr[VkComputeProps]) -> Void @[nogc]
 fn hlgpu.vk_compute.vkc_enumerate_devices(out_props: Ptr[VkComputeProps], max_count: U32) -> U32 @[nogc]
 fn hlgpu.vk_compute.vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool @[nogc]
 fn hlgpu.vk_compute.vkc_init_external(ctx: Ptr[VkComputeCtx], instance: Ptr[U8], phys_dev: Ptr[U8], device: Ptr[U8], queue: Ptr[U8], queue_family: U32) -> Bool @[nogc]
@@ -6392,6 +6448,8 @@ fn hlgpu.vk_compute.vkc_upload_staged(ctx: Ptr[VkComputeCtx], dst_buf: U64, dst_
 fn hlgpu.vk_compute.vkc_download_staged(ctx: Ptr[VkComputeCtx], src_buf: U64, src_offset: U64, dst: Ptr[U8], bytes: U64) -> Bool @[nogc]
 fn hlgpu.vk_compute.vkc_destroy_pipeline(ctx: Ptr[VkComputeCtx], pipe: Ptr[VkPipelineHandle]) -> Void @[nogc]
 fn hlgpu.vk_compute.vkc_create_pipeline_spec(ctx: Ptr[VkComputeCtx], spv_words: Ptr[U32], word_count: Usize, binding_count: U32, push_bytes: U32, spec_ids: Ptr[U32]?, spec_vals: Ptr[U32]?, spec_count: U32, out_pipe: Ptr[VkPipelineHandle]) -> Bool @[nogc]
+fn hlgpu.vk_compute.vkc_create_pipeline_spec_sg(ctx: Ptr[VkComputeCtx], spv_words: Ptr[U32], word_count: Usize, binding_count: U32, push_bytes: U32, spec_ids: Ptr[U32]?, spec_vals: Ptr[U32]?, spec_count: U32, req_sg_size: U32, out_pipe: Ptr[VkPipelineHandle]) -> Bool @[nogc]
+fn hlgpu.vk_compute.vkc_create_pipeline_sg(ctx: Ptr[VkComputeCtx], spv_words: Ptr[U32], word_count: Usize, binding_count: U32, push_bytes: U32, req_sg_size: U32, out_pipe: Ptr[VkPipelineHandle]) -> Bool @[nogc]
 fn hlgpu.vk_compute.vkc_create_pipeline(ctx: Ptr[VkComputeCtx], spv_words: Ptr[U32], word_count: Usize, binding_count: U32, push_bytes: U32, out_pipe: Ptr[VkPipelineHandle]) -> Bool @[nogc]
 fn hlgpu.vk_compute.vkc_alloc_and_bind_desc_set_ranges(ctx: Ptr[VkComputeCtx], pipe: Ptr[VkPipelineHandle], buf_handles: Ptr[U64], buf_offsets: Ptr[U64]?, buf_sizes: Ptr[U64], buf_count: U32, out_set: Ptr[U64]) -> Bool @[nogc]
 fn hlgpu.vk_compute.vkc_alloc_and_bind_desc_set(ctx: Ptr[VkComputeCtx], pipe: Ptr[VkPipelineHandle], buf_handles: Ptr[U64], buf_sizes: Ptr[U64], buf_count: U32, out_set: Ptr[U64]) -> Bool @[nogc]
@@ -7472,6 +7530,9 @@ method hltensor.gpu.TensorGpu.register_weight_buffer(wb: GpuWeightBuffer) -> Gpu
 method hltensor.gpu.TensorGpu.owns_weight_buffer(wb: GpuWeightBuffer) -> Bool
 method hltensor.gpu.TensorGpu.ensure_act_buffers(x_bytes: U64, y_bytes: U64) -> Bool
 method hltensor.gpu.TensorGpu.get_gemv_pipeline(mode: I32) -> ComputePipeline?
+method hltensor.gpu.TensorGpu.get_gemm_nt_pipeline(mode: I32) -> ComputePipeline?
+method hltensor.gpu.TensorGpu.gemm_resident_buf(w: GpuWeightBuffer, x_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+method hltensor.gpu.TensorGpu.gemm_resident_f32(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32], m: Usize) -> Bool
 method hltensor.gpu.TensorGpu.is_valid() -> Bool
 method hltensor.gpu.TensorGpu.device_name() -> String
 method hltensor.gpu.TensorGpu.vendor_name() -> String
@@ -7547,6 +7608,19 @@ method hltensor.gpu_graph.GpuGraph.forward_token_argmax(x_embed: Ptr[F32], pos: 
 method hltensor.gpu_graph.GpuGraph.download_hidden(out_hidden: Ptr[F32]) -> Bool
 method hltensor.gpu_graph.GpuGraph.destroy() -> Void
 fn hltensor.gpu_graph.open_gpu_graph(cfg: TransformerConfig, layers: Array[TransformerLayerWeights], out_norm: Slice[F32], lm_head: LinearStorage, mode: I32, tgpu: TensorGpu) -> GpuGraph?
+const hltensor.gpu_prefill.pf_desc_pool_limit: U32
+fn hltensor.gpu_prefill.kernel_prefill_rmsnorm_f32_builder(local_x: U32 = 256) -> KernelBuilder
+fn hltensor.gpu_prefill.kernel_prefill_bias_add_f32_builder(local_x: U32 = 256) -> KernelBuilder
+fn hltensor.gpu_prefill.kernel_prefill_rope_kv_write_f32_builder(local_x: U32 = 64) -> KernelBuilder
+fn hltensor.gpu_prefill.kernel_prefill_gqa_attn_f32_builder(local_x: U32 = 64) -> KernelBuilder
+class hltensor.gpu_prefill.GpuPrefill
+method hltensor.gpu_prefill.GpuPrefill.initialize(@graph: GpuGraph, @max_chunk: Usize, @x_stage: GpuBuffer, @x_buf: GpuBuffer, @xb_buf: GpuBuffer, @q_buf: GpuBuffer, @k_buf: GpuBuffer, @v_buf: GpuBuffer, @hb_buf: GpuBuffer, @hb2_buf: GpuBuffer, @p_rms: ComputePipeline, @p_bias: ComputePipeline, @p_rope: ComputePipeline, @p_attn: ComputePipeline, @p_add: ComputePipeline, @p_swiglu: ComputePipeline, @p_gemm_q4k_rep: ComputePipeline?, @p_gemm_q8k_rep: ComputePipeline?, @p_gemm_f32_nt: ComputePipeline?) -> Void
+method hltensor.gpu_prefill.GpuPrefill.is_valid() -> Bool
+method hltensor.gpu_prefill.GpuPrefill.can_prefill_mode(mode: I32) -> Bool
+method hltensor.gpu_prefill.GpuPrefill.encode_gemm(enc: ComputeEncoder, gw: GpuGraphWeight, x_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+method hltensor.gpu_prefill.GpuPrefill.prefill_chunk_kv(x_embeds: Ptr[F32], chunk_len: Usize, start_pos: Usize) -> Bool
+method hltensor.gpu_prefill.GpuPrefill.destroy() -> Void
+fn hltensor.gpu_prefill.open_gpu_prefill(g: GpuGraph, max_chunk: Usize = 64) -> GpuPrefill?
 const hltensor.lib.quant_block_size: Usize
 const hltensor.lib.q8_block_bytes: Usize
 const hltensor.lib.q4_block_bytes: Usize
@@ -7651,6 +7725,23 @@ fn hltensor.lib.plan_vram_allocation(specs: Array[TensorSpec], vram_budget_bytes
 fn hltensor.lib.format_vram_plan_summary(plan: VramPlan) -> String
 fn hltensor.lib.parse_qwen3_moe_config_json(src: String, max_ctx: Usize = 0) -> Result[Qwen3MoeConfig, String]
 fn hltensor.lib.load_qwen3_moe_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0, lossless_heads: Bool = false) -> Result[Qwen3MoeWeights, String]
+fn hltensor.lib.write_safetensors_file(out_path: String, tensors: Array[StWriteTensor], metadata: Array[StMetaKV] = Array[StMetaKV].new()) -> Result[U64, String]
+fn hltensor.lib.save_lora_adapter(adapter: LoraAdapter, out_path: String) -> Result[U64, String]
+fn hltensor.lib.load_lora_adapter(path: String) -> Result[LoraAdapter, String]
+fn hltensor.lib.apply_lora_layer_cpu(lw: LoraLayerWeights, x: Ptr[F32], y: Ptr[F32], n_tokens: Usize = 1) -> Void @[nogc]
+fn hltensor.lib.merge_lora_into_f32(lw: LoraLayerWeights, w_f32: Ptr[F32]) -> Void @[nogc]
+fn hltensor.lib.open_gpu_prefill(g: GpuGraph, max_chunk: Usize = 64) -> GpuPrefill?
+class hltensor.lora.LoraLayerWeights
+method hltensor.lora.LoraLayerWeights.initialize(@layer_idx: Usize, @target: String, @in_dim: Usize, @out_dim: Usize, @rank: Usize, @alpha: F32, @a: Array[F32], @b: Array[F32]) -> Void
+class hltensor.lora.LoraAdapter
+method hltensor.lora.LoraAdapter.initialize(@rank: Usize, @alpha: F32, @display_name: String, @base_model: String, @layers: Array[LoraLayerWeights]) -> Void
+method hltensor.lora.LoraAdapter.find_layer(layer_idx: Usize, target: String) -> LoraLayerWeights?
+fn hltensor.lora.save_lora_adapter(adapter: LoraAdapter, out_path: String) -> Result[U64, String]
+class hltensor.lora.LoraPairBuf
+method hltensor.lora.LoraPairBuf.initialize(@layer_idx: Usize, @target: String) -> Void
+fn hltensor.lora.load_lora_adapter(path: String) -> Result[LoraAdapter, String]
+fn hltensor.lora.apply_lora_layer_cpu(lw: LoraLayerWeights, x: Ptr[F32], y: Ptr[F32], n_tokens: Usize = 1) -> Void @[nogc]
+fn hltensor.lora.merge_lora_into_f32(lw: LoraLayerWeights, w_f32: Ptr[F32]) -> Void @[nogc]
 fn hltensor.main.print_usage() -> Void
 fn hltensor.main.next_u64(st: Ptr[U64]) -> U64
 fn hltensor.main.fill_synthetic_weights(f32_buf: Slice[F32], bf16_buf: Slice[U8], n_elems: Usize, seed: U64) -> Void
@@ -8125,6 +8216,11 @@ fn hltensor.safetensors.pack_safetensors_quant_file(path: String, verify_roundtr
 fn hltensor.safetensors.unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I32 = 16) -> Result[UnpackSafetensorsStats, String]
 const hltensor.safetensors.eval_chunk_elems: Usize
 fn hltensor.safetensors.eval_safetensors_file(path: String, max_tensors: Usize, threads: I32 = 16) -> Result[Array[TensorQuantEval], String]
+class hltensor.safetensors_write.StMetaKV
+method hltensor.safetensors_write.StMetaKV.initialize(@key: String, @value: String) -> Void
+class hltensor.safetensors_write.StWriteTensor
+method hltensor.safetensors_write.StWriteTensor.initialize(@name: String, @dtype: String, @shape: Array[Usize], @data: Ptr[U8], @byte_len: Usize) -> Void
+fn hltensor.safetensors_write.write_safetensors_file(out_path: String, tensors: Array[StWriteTensor], metadata: Array[StMetaKV] = Array[StMetaKV].new()) -> Result[U64, String]
 class hltensor.sample.RngState
 method hltensor.sample.RngState.initialize(seed: U64 = 0) -> Void
 method hltensor.sample.RngState.next_u64() -> U64

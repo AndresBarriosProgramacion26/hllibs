@@ -11,6 +11,7 @@ import "std/time" as time
 import "hlgpu/device"
 import "hlgpu/kernels"
 import "hlgpu/kernels_hlg2"
+import "hlgpu/kernels_prefill"
 import plane
 import quant
 
@@ -238,6 +239,61 @@ class TensorGpu
       return @dev.get_or_create_pipeline("hlt_gemv_hlg2", kernel_gemv_hlg2_f32_builder(64, 1, false))
     end
     @dev.get_or_create_pipeline("hlt_gemv_f32", kernel_gemv_f32_builder(64))
+  end
+
+  def get_gemm_nt_pipeline(mode: I32) -> ComputePipeline?
+    if mode == quant.gemv_mode_q4k_rep
+      return @dev.get_or_create_pipeline("hlt_gemm_q4k_rep_m8", kernel_gemm_q4k_rep_f32_builder(8))
+    elsif mode == quant.gemv_mode_q8k_rep
+      return @dev.get_or_create_pipeline("hlt_gemm_q8k_rep_m8", kernel_gemm_q8k_rep_f32_builder(8))
+    elsif mode == quant.gemv_mode_f32
+      return @dev.get_or_create_pipeline("hlt_gemm_f32_nt_m8", kernel_gemm_f32_nt_builder(8))
+    end
+    nil
+  end
+
+  def gemm_resident_buf(w: GpuWeightBuffer, x_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+    if !self.owns_weight_buffer(w) or m == 0 or w.rows == 0 or w.cols == 0
+      return false
+    end
+    pipe_opt = self.get_gemm_nt_pipeline(w.mode)
+    if pipe_opt == nil
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(w.rows.to_u32).push_u32(w.cols.to_u32)
+    bufs: Array[GpuBuffer] = [w.buf, x_b, y_b]
+    @dev.dispatch(pipe_opt, bufs.as_slice, pk.as_slice(), div_ceil_u32(w.rows.to_u32, 2), div_ceil_u32(m.to_u32, 8), 1)
+  end
+
+  def gemm_resident_f32(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32], m: Usize) -> Bool
+    if !self.owns_weight_buffer(w) or m == 0 or w.rows == 0 or w.cols == 0
+      return false
+    end
+    pipe_opt = self.get_gemm_nt_pipeline(w.mode)
+    if pipe_opt == nil
+      return false
+    end
+    x_bytes = (m * w.cols * 4).to_u64
+    y_bytes = (m * w.rows * 4).to_u64
+    if !self.ensure_act_buffers(x_bytes, y_bytes)
+      return false
+    end
+    bx = @act_x_buf
+    by = @act_y_buf
+    if bx == nil or by == nil
+      return false
+    end
+    if !bx.upload_raw(bitcast[Ptr[U8]](x), x_bytes, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(w.rows.to_u32).push_u32(w.cols.to_u32)
+    bufs: Array[GpuBuffer] = [w.buf, bx, by]
+    if !@dev.dispatch(pipe_opt, bufs.as_slice, pk.as_slice(), div_ceil_u32(w.rows.to_u32, 2), div_ceil_u32(m.to_u32, 8), 1)
+      return false
+    end
+    by.download_raw(bitcast[Ptr[U8]](y), y_bytes, 0)
   end
 
   def is_valid() -> Bool

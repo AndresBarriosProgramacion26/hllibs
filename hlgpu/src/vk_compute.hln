@@ -56,6 +56,13 @@ const vkc_stype_phys_dev_props2: U32 = 1000059001
 const vkc_stype_shader_f16_i8_features: U32 = 1000082000
 const vkc_stype_16bit_storage_features: U32 = 1000083000
 const vkc_stype_subgroup_props: U32 = 1000094000
+const vkc_stype_pipeline_req_sg_size: U32 = 1000225001
+const vkc_stype_sg_size_ctrl_features: U32 = 1000225002
+const vkc_stype_coop_mat_features: U32 = 1000506000
+const vkc_stype_coop_mat_props: U32 = 1000506001
+const vkc_comp_type_f16: U32 = 0
+const vkc_comp_type_f32: U32 = 1
+const vkc_scope_subgroup: U32 = 3
 
 # Vulkan compute & buffer flags
 const vkc_queue_graphics_bit: U32 = 0x1
@@ -204,6 +211,8 @@ struct VkComputeProps
   supports_f64: Bool
   supports_i64: Bool
   supports_f16: Bool
+  supports_coop_mat_f16: Bool
+  supports_sg_size_ctrl: Bool
 end
 
 struct VkBufferHandle
@@ -565,6 +574,7 @@ def vkc_populate_props(
   props_buf: Ptr[U8],
   mem_props: Ptr[U8],
   has_f16_ext: Bool,
+  has_coop_ext: Bool,
   out_props: Ptr[VkComputeProps]
 ) -> Void
   out_props.* = VkComputeProps.zero()
@@ -633,6 +643,72 @@ def vkc_populate_props(
     get_feats2(pdev, &f2[0])
     if vkc_get_u32(&f16_s[0], 16) != 0 and vkc_get_u32(&f16_f[0], 16) != 0
       out_props.supports_f16 = true
+    end
+  end
+
+  # Query Vulkan 1.3 subgroupSizeControl feature
+  if gf2_opt != nil and (out_props.api_major > 1 or out_props.api_minor >= 3)
+    get_feats2 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](gf2_opt)
+    sgc_f = StaticArray[U8, 24].zero()
+    vkc_put_u32(&sgc_f[0], 0, vkc_stype_sg_size_ctrl_features)
+    f2_s = StaticArray[U8, 240].zero()
+    vkc_put_u32(&f2_s[0], 0, vkc_stype_phys_dev_features2)
+    vkc_put_ptr(&f2_s[0], 8, &sgc_f[0])
+    get_feats2(pdev, &f2_s[0])
+    if vkc_get_u32(&sgc_f[0], 16) != 0
+      out_props.supports_sg_size_ctrl = true
+    end
+  end
+
+  # Query VK_KHR_cooperative_matrix 16x16x16 FP16xFP16 -> FP32 Subgroup support
+  if gf2_opt != nil and has_coop_ext and out_props.supports_f16 and (out_props.api_major > 1 or out_props.api_minor >= 2)
+    get_feats2 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](gf2_opt)
+    cm_f = StaticArray[U8, 24].zero()
+    vkc_put_u32(&cm_f[0], 0, vkc_stype_coop_mat_features)
+    f2_c = StaticArray[U8, 240].zero()
+    vkc_put_u32(&f2_c[0], 0, vkc_stype_phys_dev_features2)
+    vkc_put_ptr(&f2_c[0], 8, &cm_f[0])
+    get_feats2(pdev, &f2_c[0])
+    if vkc_get_u32(&cm_f[0], 16) != 0
+      gcm_opt = get_iproc(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")
+      if gcm_opt != nil
+        get_cmp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U32], Ptr[U8]?) -> I32](gcm_opt)
+        cmp_cnt: U32 = 0
+        if get_cmp(pdev, &cmp_cnt, nil) == 0 and cmp_cnt > 0
+          cbuf_opt = vkc_calloc(cmp_cnt.to_usize, 56)
+          if cbuf_opt != nil
+            cbuf: Ptr[U8] = cbuf_opt
+            ci: U32 = 0
+            while ci < cmp_cnt
+              vkc_put_u32(&cbuf[ci.to_usize * 56], 0, vkc_stype_coop_mat_props)
+              ci += 1
+            end
+            if get_cmp(pdev, &cmp_cnt, cbuf) == 0
+              ci = 0
+              while ci < cmp_cnt
+                off: Usize = ci.to_usize * 56
+                mm = vkc_get_u32(&cbuf[off], 16)
+                nn = vkc_get_u32(&cbuf[off], 20)
+                kk = vkc_get_u32(&cbuf[off], 24)
+                at = vkc_get_u32(&cbuf[off], 28)
+                bt = vkc_get_u32(&cbuf[off], 32)
+                ct = vkc_get_u32(&cbuf[off], 36)
+                rt = vkc_get_u32(&cbuf[off], 40)
+                sc = vkc_get_u32(&cbuf[off], 48)
+                if mm == 16 and nn == 16 and kk == 16 and \
+                   at == vkc_comp_type_f16 and bt == vkc_comp_type_f16 and \
+                   ct == vkc_comp_type_f32 and rt == vkc_comp_type_f32 and \
+                   sc == vkc_scope_subgroup
+                  out_props.supports_coop_mat_f16 = true
+                  break
+                end
+                ci += 1
+              end
+            end
+            vkc_free(cbuf_opt)
+          end
+        end
+      end
     end
   end
 end
@@ -777,6 +853,7 @@ def vkc_enumerate_devices(out_props: Ptr[VkComputeProps], max_count: U32) -> U32
               if found_qf >= 0
                 ts_bits = vkc_get_u32(&qbuf[0], found_qf.to_usize * 24 + 8)
                 has_f16_ext = false
+                has_coop_ext = false
                 if ed_opt != nil
                   enum_dext = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?, Ptr[U32], Ptr[U8]?) -> I32](ed_opt)
                   decnt: U32 = 0
@@ -789,7 +866,8 @@ def vkc_enumerate_devices(out_props: Ptr[VkComputeProps], max_count: U32) -> U32
                         while dei < decnt
                           if vkc_cstr_eq(&debuf[dei.to_usize * 260], "VK_KHR_shader_float16_int8")
                             has_f16_ext = true
-                            break
+                          elsif vkc_cstr_eq(&debuf[dei.to_usize * 260], "VK_KHR_cooperative_matrix")
+                            has_coop_ext = true
                           end
                           dei += 1
                         end
@@ -802,7 +880,7 @@ def vkc_enumerate_devices(out_props: Ptr[VkComputeProps], max_count: U32) -> U32
                 get_mprops(cand, &mem_buf[0])
                 vkc_populate_props(
                   inst, get_iproc, cand, found_qf.to_u32, ts_bits,
-                  &props_buf[0], &mem_buf[0], has_f16_ext, &out_props[found.to_usize]
+                  &props_buf[0], &mem_buf[0], has_f16_ext, has_coop_ext, &out_props[found.to_usize]
                 )
                 found += 1
               end
@@ -1026,9 +1104,10 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
   ctx.phys_dev = pdev
   ctx.queue_family = best_qf
 
-  # Probe device extensions (MoltenVK portability subset & float16/int8)
+  # Probe device extensions (MoltenVK portability subset, float16/int8, cooperative matrix)
   has_port_subset = false
   has_f16_ext = false
+  has_coop_ext = false
   if ed_opt != nil
     enum_dext = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?, Ptr[U32], Ptr[U8]?) -> I32](ed_opt)
     decnt: U32 = 0
@@ -1043,6 +1122,8 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
               has_port_subset = true
             elsif vkc_cstr_eq(&debuf[dei.to_usize * 260], "VK_KHR_shader_float16_int8")
               has_f16_ext = true
+            elsif vkc_cstr_eq(&debuf[dei.to_usize * 260], "VK_KHR_cooperative_matrix")
+              has_coop_ext = true
             end
             dei += 1
           end
@@ -1057,10 +1138,10 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
   get_mprops(pdev, &ctx.mem_props[0])
   vkc_populate_props(
     inst, get_iproc, pdev, best_qf, best_ts_bits,
-    &props_buf[0], &ctx.mem_props[0], has_f16_ext, &ctx.props
+    &props_buf[0], &ctx.mem_props[0], has_f16_ext, has_coop_ext, &ctx.props
   )
 
-  # Create logical VkDevice with 1 compute queue and supported extended scalar features
+  # Create logical VkDevice with 1 compute queue and supported extended scalar/matrix features
   qprio: F32 = 1.0.to_f32
   dqci = StaticArray[U8, 40].zero()
   vkc_put_u32(&dqci[0], 0, vkc_stype_dev_queue_create)
@@ -1068,7 +1149,7 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
   vkc_put_u32(&dqci[0], 24, 1)
   vkc_put_ptr(&dqci[0], 32, bitcast[Ptr[U8]](&qprio))
 
-  dev_exts = StaticArray[Ptr[U8]?, 2].zero()
+  dev_exts = StaticArray[Ptr[U8]?, 3].zero()
   dev_ext_cnt: U32 = 0
   if has_port_subset
     dev_exts[dev_ext_cnt.to_usize] = "VK_KHR_portability_subset"
@@ -1076,6 +1157,10 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
   end
   if ctx.props.supports_f16 and has_f16_ext
     dev_exts[dev_ext_cnt.to_usize] = "VK_KHR_shader_float16_int8"
+    dev_ext_cnt += 1
+  end
+  if ctx.props.supports_coop_mat_f16 and has_coop_ext
+    dev_exts[dev_ext_cnt.to_usize] = "VK_KHR_cooperative_matrix"
     dev_ext_cnt += 1
   end
 
@@ -1111,10 +1196,31 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
   vkc_put_ptr(&f16_shader[0], 8, &f16_storage[0])
   vkc_put_u32(&f16_shader[0], 16, 1) # shaderFloat16
 
+  sgc_enable = StaticArray[U8, 24].zero()
+  vkc_put_u32(&sgc_enable[0], 0, vkc_stype_sg_size_ctrl_features)
+  vkc_put_u32(&sgc_enable[0], 16, 1) # subgroupSizeControl
+
+  coop_enable = StaticArray[U8, 24].zero()
+  vkc_put_u32(&coop_enable[0], 0, vkc_stype_coop_mat_features)
+  vkc_put_u32(&coop_enable[0], 16, 1) # cooperativeMatrix
+
+  pnext_head: Ptr[U8]? = nil
+  if ctx.props.supports_f16 and has_f16_ext
+    pnext_head = &f16_shader[0]
+  end
+  if ctx.props.supports_sg_size_ctrl
+    vkc_put_ptr(&sgc_enable[0], 8, pnext_head)
+    pnext_head = &sgc_enable[0]
+  end
+  if ctx.props.supports_coop_mat_f16 and has_coop_ext
+    vkc_put_ptr(&coop_enable[0], 8, pnext_head)
+    pnext_head = &coop_enable[0]
+  end
+
   dci = StaticArray[U8, 72].zero()
   vkc_put_u32(&dci[0], 0, vkc_stype_dev_create)
-  if ctx.props.supports_f16 and has_f16_ext
-    vkc_put_ptr(&dci[0], 8, &f16_shader[0])
+  if pnext_head != nil
+    vkc_put_ptr(&dci[0], 8, pnext_head)
   end
   vkc_put_u32(&dci[0], 20, 1)
   vkc_put_ptr(&dci[0], 24, &dqci[0])
@@ -1355,7 +1461,7 @@ def vkc_init_external(
   get_mprops(phys_dev, &ctx.mem_props[0])
   vkc_populate_props(
     instance, get_iproc, phys_dev, queue_family, ts_bits,
-    &props_buf[0], &ctx.mem_props[0], false, &ctx.props
+    &props_buf[0], &ctx.mem_props[0], false, false, &ctx.props
   )
 
   ctx.fn_device_wait_idle = get_dproc(device, "vkDeviceWaitIdle")
@@ -2228,6 +2334,22 @@ def vkc_create_pipeline_spec(
   spec_count: U32,
   out_pipe: Ptr[VkPipelineHandle]
 ) -> Bool
+  vkc_create_pipeline_spec_sg(ctx, spv_words, word_count, binding_count, push_bytes, spec_ids, spec_vals, spec_count, 0, out_pipe)
+end
+
+@[nogc]
+def vkc_create_pipeline_spec_sg(
+  ctx: Ptr[VkComputeCtx],
+  spv_words: Ptr[U32],
+  word_count: Usize,
+  binding_count: U32,
+  push_bytes: U32,
+  spec_ids: Ptr[U32]?,
+  spec_vals: Ptr[U32]?,
+  spec_count: U32,
+  req_sg_size: U32,
+  out_pipe: Ptr[VkPipelineHandle]
+) -> Bool
   out_pipe.* = VkPipelineHandle.zero()
   dev_opt = ctx.device
   csm_opt = ctx.fn_create_shader_module
@@ -2329,9 +2451,16 @@ def vkc_create_pipeline_spec(
   end
 
   # 4. ComputePipeline (VkComputePipelineCreateInfo: 96 bytes, embedded stage at offset 24)
+  req_sg = StaticArray[U8, 24].zero()
+  vkc_put_u32(&req_sg[0], 0, vkc_stype_pipeline_req_sg_size)
+  vkc_put_u32(&req_sg[0], 16, req_sg_size)
+
   cpci = StaticArray[U8, 96].zero()
   vkc_put_u32(&cpci[0], 0, vkc_stype_compute_pipeline_create)
   vkc_put_u32(&cpci[0], 24, vkc_stype_pipeline_stage_create)
+  if req_sg_size > 0 and ctx.props.supports_sg_size_ctrl
+    vkc_put_ptr(&cpci[0], 32, &req_sg[0])
+  end
   vkc_put_u32(&cpci[0], 44, vkc_shader_stage_compute)
   vkc_put_u64(&cpci[0], 48, sh_mod)
   vkc_put_ptr(&cpci[0], 56, "main")
@@ -2375,6 +2504,19 @@ def vkc_create_pipeline_spec(
 end
 
 @[nogc]
+def vkc_create_pipeline_sg(
+  ctx: Ptr[VkComputeCtx],
+  spv_words: Ptr[U32],
+  word_count: Usize,
+  binding_count: U32,
+  push_bytes: U32,
+  req_sg_size: U32,
+  out_pipe: Ptr[VkPipelineHandle]
+) -> Bool
+  vkc_create_pipeline_spec_sg(ctx, spv_words, word_count, binding_count, push_bytes, nil, nil, 0, req_sg_size, out_pipe)
+end
+
+@[nogc]
 def vkc_create_pipeline(
   ctx: Ptr[VkComputeCtx],
   spv_words: Ptr[U32],
@@ -2383,7 +2525,7 @@ def vkc_create_pipeline(
   push_bytes: U32,
   out_pipe: Ptr[VkPipelineHandle]
 ) -> Bool
-  vkc_create_pipeline_spec(ctx, spv_words, word_count, binding_count, push_bytes, nil, nil, 0, out_pipe)
+  vkc_create_pipeline_spec_sg(ctx, spv_words, word_count, binding_count, push_bytes, nil, nil, 0, 0, out_pipe)
 end
 
 @[nogc]

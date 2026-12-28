@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Atomic streaming .safetensors writer supporting F32, BF16, and F16 tensors
+# plus __metadata__ string key-value pairs.
+
+import "std/fs" as fs
+import "std/result" as result
+import plane
+
+class StMetaKV
+  key: String
+  value: String
+
+  def initialize(@key: String, @value: String)
+  end
+end
+
+class StWriteTensor
+  name: String
+  dtype: String
+  shape: Array[Usize]
+  data: Ptr[U8]
+  byte_len: Usize
+
+  def initialize(
+      @name: String,
+      @dtype: String,
+      @shape: Array[Usize],
+      @data: Ptr[U8],
+      @byte_len: Usize
+    )
+  end
+end
+
+priv def st_dtype_elem_size(dtype: String) -> Usize
+  if dtype == "F32" or dtype == "I32" or dtype == "U32"
+    return 4
+  elsif dtype == "BF16" or dtype == "F16" or dtype == "I16" or dtype == "U16"
+    return 2
+  elsif dtype == "F64" or dtype == "I64" or dtype == "U64"
+    return 8
+  elsif dtype == "U8" or dtype == "I8" or dtype == "BOOL"
+    return 1
+  end
+  0
+end
+
+priv def st_append_json_escaped(out: Array[U8], s: String) -> Void
+  out.push('"')
+  hex = "0123456789abcdef"
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == '"'
+      out.push('\\')
+      out.push('"')
+    elsif b == '\\'
+      out.push('\\')
+      out.push('\\')
+    elsif b == '\n'
+      out.push('\\')
+      out.push('n')
+    elsif b == '\r'
+      out.push('\\')
+      out.push('r')
+    elsif b == '\t'
+      out.push('\\')
+      out.push('t')
+    elsif b < 0x20
+      out.push('\\')
+      out.push('u')
+      out.push('0')
+      out.push('0')
+      out.push(hex[(b >> 4).to_usize])
+      out.push(hex[(b & 0x0F).to_usize])
+    else
+      out.push(b)
+    end
+    i += 1
+  end
+  out.push('"')
+end
+
+priv def st_append_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+priv def st_append_u64(out: Array[U8], v: U64) -> Void
+  st_append_str(out, "#{v}")
+end
+
+priv def st_write_all_ptr(f: fs.File, ptr: Ptr[U8], byte_len: Usize) -> Result[Bool, String]
+  if byte_len == 0
+    return Result[Bool, String].ok(true)
+  end
+  chunk: Usize = 1048576
+  if byte_len < chunk
+    chunk = byte_len
+  end
+  stage = Heap.alloc_slice[U8](chunk)
+  defer Heap.free_slice(stage)
+
+  off: Usize = 0
+  while off < byte_len
+    n = byte_len - off
+    if n > chunk
+      n = chunk
+    end
+    _ = plane.hlt_memcpy(stage.ptr, &ptr[off], n)
+    sl = stage.slice(0, n)
+    wres = f.write_all(sl)
+    match wres
+    when .ok(_)
+      off += n
+    when .err(e)
+      return Result[Bool, String].err(e)
+    end
+  end
+  Result[Bool, String].ok(true)
+end
+
+# Write tensors and optional string metadata atomically to `out_path` via `<out_path>.part`.
+def write_safetensors_file(
+    out_path: String,
+    tensors: Array[StWriteTensor],
+    metadata: Array[StMetaKV] = Array[StMetaKV].new()
+  ) -> Result[U64, String]
+  if out_path.len == 0
+    return Result[U64, String].err("empty safetensors output path")
+  end
+
+  hdr = Array[U8].new()
+  hdr.push('{')
+  first = true
+
+  if metadata.len > 0
+    st_append_str(hdr, "\"__metadata__\":{")
+    mi: Usize = 0
+    while mi < metadata.len
+      if mi > 0
+        hdr.push(',')
+      end
+      st_append_json_escaped(hdr, metadata[mi].key)
+      hdr.push(':')
+      st_append_json_escaped(hdr, metadata[mi].value)
+      mi += 1
+    end
+    hdr.push('}')
+    first = false
+  end
+
+  data_off: U64 = 0
+  ti: Usize = 0
+  while ti < tensors.len
+    tw = tensors[ti]
+    elem_sz = st_dtype_elem_size(tw.dtype)
+    if elem_sz == 0
+      return Result[U64, String].err("unsupported safetensors dtype '#{tw.dtype}' for tensor '#{tw.name}'")
+    end
+    n_elems: U64 = 1
+    si: Usize = 0
+    while si < tw.shape.len
+      n_elems *= tw.shape[si].to_u64
+      si += 1
+    end
+    expected_bytes = n_elems * elem_sz.to_u64
+    if expected_bytes != tw.byte_len.to_u64
+      return Result[U64, String].err("byte length mismatch for tensor '#{tw.name}': got #{tw.byte_len}, expected #{expected_bytes}")
+    end
+
+    begin_off = data_off
+    end_off = data_off + expected_bytes
+    data_off = end_off
+
+    if !first
+      hdr.push(',')
+    end
+    first = false
+    st_append_json_escaped(hdr, tw.name)
+    st_append_str(hdr, ":{\"dtype\":")
+    st_append_json_escaped(hdr, tw.dtype)
+    st_append_str(hdr, ",\"shape\":[")
+    sj: Usize = 0
+    while sj < tw.shape.len
+      if sj > 0
+        hdr.push(',')
+      end
+      st_append_u64(hdr, tw.shape[sj].to_u64)
+      sj += 1
+    end
+    st_append_str(hdr, "],\"data_offsets\":[")
+    st_append_u64(hdr, begin_off)
+    hdr.push(',')
+    st_append_u64(hdr, end_off)
+    st_append_str(hdr, "]}")
+    ti += 1
+  end
+
+  hdr.push('}')
+  while (hdr.len & 7) != 0
+    hdr.push(' ')
+  end
+
+  hdr_len = hdr.len.to_u64
+  len_buf = Heap.alloc_slice[U8](8)
+  defer Heap.free_slice(len_buf)
+  li: Usize = 0
+  while li < 8
+    len_buf[li] = ((hdr_len >> (li * 8).to_u64) & 0xFF.to_u64).to_u8
+    li += 1
+  end
+
+  tmp_path = "#{out_path}.part"
+  f = fs.open_create(tmp_path)?
+  match f.write_all(len_buf)
+  when .ok(_)
+  when .err(e)
+    f.close()
+    _ = fs.remove(tmp_path)
+    return Result[U64, String].err(e)
+  end
+
+  match f.write_all(hdr.as_slice)
+  when .ok(_)
+  when .err(e)
+    f.close()
+    _ = fs.remove(tmp_path)
+    return Result[U64, String].err(e)
+  end
+
+  tj: Usize = 0
+  while tj < tensors.len
+    tw = tensors[tj]
+    w_dat = st_write_all_ptr(f, tw.data, tw.byte_len)
+    match w_dat
+    when .ok(_)
+    when .err(e)
+      f.close()
+      _ = fs.remove(tmp_path)
+      return Result[U64, String].err(e)
+    end
+    tj += 1
+  end
+
+  f.close()
+  if !fs.rename(tmp_path, out_path)
+    _ = fs.remove(tmp_path)
+    return Result[U64, String].err("failed to atomically rename '#{tmp_path}' -> '#{out_path}'")
+  end
+  Result[U64, String].ok(8.to_u64 + hdr_len + data_off)
+end

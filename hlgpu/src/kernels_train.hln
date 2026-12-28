@@ -1,0 +1,1154 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic, atomic-free FP32 training kernels for LoRA fine-tuning on Vulkan 1.1+:
+#   - Transpose GEMMs for frozen base input gradients (dX[M, K] = dY[M, N] * W[N, K]):
+#       kernel_gemm_t_q4k_rep_f32, kernel_gemm_t_q8k_rep_f32, kernel_gemm_t_f32
+#   - Parameterized FP32 GEMMs with (alpha, beta) for LoRA fwd/bwd/dA/dB/dX:
+#       kernel_matmul_nn_f32, kernel_matmul_nt_f32, kernel_matmul_tn_f32
+#   - Backward ops:
+#       kernel_rmsnorm_bwd_dx_f32, kernel_rope_bwd_f32, kernel_swiglu_bwd_f32
+#   - Tiled online-softmax causal GQA attention (zero M*M materialization):
+#       kernel_attn_fwd_lse_f32, kernel_attn_bwd_dq_f32, kernel_attn_bwd_dkv_f32
+#   - Chunked cross-entropy with ignore_index (< 0):
+#       kernel_ce_fwd_bwd_f32
+#   - Optimizer & utility:
+#       kernel_adamw_step_f32, kernel_vec_zero_f32, kernel_grad_norm_sq_f32
+
+import "kernel"
+import "kernels"
+
+priv def clamp_tm4(tile_m: U32) -> U32
+  if tile_m < 1
+    return 1
+  elsif tile_m > 4
+    return 4
+  end
+  tile_m
+end
+
+priv def emit_reduce_256_sum(kb: KernelBuilder, sdata: SharedArrayHandle, lid: KernelVal, val: KernelVal) -> KernelVal
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  kb.store_shared(sdata, lid, val)
+  kb.barrier()
+  sv = kb.local_u32(128)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.load_shared(sdata, c_0)
+end
+
+priv def emit_reduce_256_max(kb: KernelBuilder, sdata: SharedArrayHandle, lid: KernelVal, val: KernelVal) -> KernelVal
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  kb.store_shared(sdata, lid, val)
+  kb.barrier()
+  sv = kb.local_u32(128)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.fmax(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.load_shared(sdata, c_0)
+end
+
+# Transpose Q4_K_REP GEMM: dX[M, K] = dY[M, N] * W[N, K] (K multiple of 256).
+# Bindings: 0=w_q4k_rep (U32), 1=dy (F32, [M, N]), 2=dx (F32, [M, K]).
+# Push constants: m (U32), n (U32), k (U32).
+# Dispatch: (K / 256, div_ceil(M, tile_m), 1). Workgroup: (64, 1, 1).
+def kernel_gemm_t_q4k_rep_f32_builder(tile_m: U32 = 4) -> KernelBuilder
+  eff_tm = clamp_tm4(tile_m)
+  kb = KernelBuilder.new(64, 1, 1)
+  buf_q = kb.storage_buffer_u32(0)
+  buf_dy = kb.storage_buffer_f32(1)
+  buf_dx = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_n = kb.push_u32()
+  p_k = kb.push_u32()
+
+  # 32 lanes * 8 cols * eff_tm tokens (eff_tm <= 4 -> <= 1024 floats = 4 KiB).
+  sdata = kb.shared_array_f32(32 * 8 * eff_tm)
+
+  m = kb.load_push(p_m)
+  n = kb.load_push(p_n)
+  k = kb.load_push(p_k)
+  lid = kb.local_id_x()
+  b = kb.workgroup_id_x()
+  wg_y = kb.workgroup_id_y()
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_2 = kb.const_u32(2)
+  c_3 = kb.const_u32(3)
+  c_4 = kb.const_u32(4)
+  c_5 = kb.const_u32(5)
+  c_6 = kb.const_u32(6)
+  c_7 = kb.const_u32(7)
+  c_8 = kb.const_u32(8)
+  c_16 = kb.const_u32(16)
+  c_31 = kb.const_u32(31)
+  c_36 = kb.const_u32(36)
+  c_128 = kb.const_u32(128)
+  c_mask_f = kb.const_u32(15)
+  c_mask_ffff = kb.const_u32(0xFFFF)
+  c_stride_s = kb.const_u32(8 * eff_tm)
+
+  half = kb.shr(lid, c_5)
+  lane = kb.bit_and(lid, c_31)
+  tok_base = kb.mul(wg_y, kb.const_u32(eff_tm))
+  blocks_per_row = kb.shr(k, c_8)
+
+  g = kb.shr(lane, c_3)
+  wi = kb.bit_and(lane, c_7)
+  bit0 = kb.mul(g, c_6)
+  bit1 = kb.mul(kb.add(g, c_4), c_6)
+  q_lane_off = kb.add(c_4, lane)
+
+  # accs[t * 8 + c_slot] where c_slot 0..3 -> lo[0..3], 4..7 -> hi[0..3]
+  accs = Array[LocalVar].new()
+  ai: U32 = 0
+  while ai < eff_tm * 8
+    accs.push(kb.local_f32(0.0.to_f32))
+    ai += 1
+  end
+
+  r_var = kb.local_var(half)
+  kb.begin_loop()
+  r = kb.load_local(r_var)
+  kb.loop_break_if(kb.ge(r, n))
+
+  w_base = kb.mul(kb.add(kb.mul(r, blocks_per_row), b), c_36)
+  hdr0 = kb.load_buffer(buf_q, w_base)
+  d_f = kb_fp16_to_f32(kb, kb.bit_and(hdr0, c_mask_ffff))
+  dmin_f = kb_fp16_to_f32(kb, kb.shr(hdr0, c_16))
+  hdr1 = kb.load_buffer(buf_q, kb.add(w_base, c_1))
+  hdr2 = kb.load_buffer(buf_q, kb.add(w_base, c_2))
+  hdr3 = kb.load_buffer(buf_q, kb.add(w_base, c_3))
+  s_lo = hdr1
+  s_hi = kb.bit_and(hdr2, c_mask_ffff)
+  m_lo = kb.bit_or(kb.shr(hdr2, c_16), kb.shl(hdr3, c_16))
+  m_hi = kb.shr(hdr3, c_16)
+  eff_s0 = kb.mul(d_f, kb.cast_u32_to_f32(kb_extract_6bit(kb, s_lo, s_hi, bit0)))
+  eff_m0 = kb.neg(kb.mul(dmin_f, kb.cast_u32_to_f32(kb_extract_6bit(kb, m_lo, m_hi, bit0))))
+  eff_s1 = kb.mul(d_f, kb.cast_u32_to_f32(kb_extract_6bit(kb, s_lo, s_hi, bit1)))
+  eff_m1 = kb.neg(kb.mul(dmin_f, kb.cast_u32_to_f32(kb_extract_6bit(kb, m_lo, m_hi, bit1))))
+  packed = kb.load_buffer(buf_q, kb.add(w_base, q_lane_off))
+
+  w_vals = Array[KernelVal].new()
+  bi: U32 = 0
+  while bi < 4
+    sh_lo = kb.const_u32(bi * 8)
+    sh_hi = kb.const_u32(bi * 8 + 4)
+    q_lo = kb.cast_u32_to_f32(kb.bit_and(kb.shr(packed, sh_lo), c_mask_f))
+    w_vals.push(kb.fma(eff_s0, q_lo, eff_m0))
+    bi += 1
+  end
+  bi = 0
+  while bi < 4
+    sh_hi = kb.const_u32(bi * 8 + 4)
+    q_hi = kb.cast_u32_to_f32(kb.bit_and(kb.shr(packed, sh_hi), c_mask_f))
+    w_vals.push(kb.fma(eff_s1, q_hi, eff_m1))
+    bi += 1
+  end
+
+  ti: U32 = 0
+  while ti < eff_tm
+    tok = kb.add(tok_base, kb.const_u32(ti))
+    kb.begin_if(kb.lt(tok, m))
+    dy_v = kb.load_buffer(buf_dy, kb.add(kb.mul(tok, n), r))
+    ci: U32 = 0
+    while ci < 8
+      idx = (ti * 8 + ci).to_usize
+      kb.store_local(accs[idx], kb.fma(dy_v, w_vals[ci.to_usize], kb.load_local(accs[idx])))
+      ci += 1
+    end
+    kb.end_if()
+    ti += 1
+  end
+
+  kb.store_local(r_var, kb.add(r, c_2))
+  kb.end_loop()
+
+  # Combine half 1 into half 0 in 1 barrier.
+  lane_sbase = kb.mul(lane, c_stride_s)
+  kb.begin_if(kb.eq(half, c_1))
+  si: U32 = 0
+  while si < eff_tm * 8
+    kb.store_shared(sdata, kb.add(lane_sbase, kb.const_u32(si)), kb.load_local(accs[si.to_usize]))
+    si += 1
+  end
+  kb.end_if()
+  kb.barrier()
+
+  kb.begin_if(kb.eq(half, c_0))
+  col_lo_base = kb.add(kb.shl(b, c_8), kb.add(kb.shl(g, c_5), kb.shl(wi, c_2)))
+  ti = 0
+  while ti < eff_tm
+    tok = kb.add(tok_base, kb.const_u32(ti))
+    kb.begin_if(kb.lt(tok, m))
+    dx_row = kb.mul(tok, k)
+    ci: U32 = 0
+    while ci < 8
+      slot = ti * 8 + ci
+      sum_v = kb.add(kb.load_local(accs[slot.to_usize]), kb.load_shared(sdata, kb.add(lane_sbase, kb.const_u32(slot))))
+      c_off = ci
+      if ci >= 4
+        c_off = (ci - 4)
+        col = kb.add(kb.add(col_lo_base, c_128), kb.const_u32(c_off))
+        kb.store_buffer(buf_dx, kb.add(dx_row, col), sum_v)
+      else
+        col = kb.add(col_lo_base, kb.const_u32(c_off))
+        kb.store_buffer(buf_dx, kb.add(dx_row, col), sum_v)
+      end
+      ci += 1
+    end
+    kb.end_if()
+    ti += 1
+  end
+  kb.end_if()
+  kb
+end
+
+# Transpose Q8_K_REP GEMM: dX[M, K] = dY[M, N] * W[N, K] (K multiple of 256).
+# Bindings: 0=w_q8k_rep (U32), 1=dy (F32, [M, N]), 2=dx (F32, [M, K]).
+# Push constants: m (U32), n (U32), k (U32).
+# Dispatch: (K / 256, div_ceil(M, tile_m), 1). Workgroup: (64, 1, 1).
+def kernel_gemm_t_q8k_rep_f32_builder(tile_m: U32 = 4) -> KernelBuilder
+  eff_tm = clamp_tm4(tile_m)
+  kb = KernelBuilder.new(64, 1, 1)
+  buf_q = kb.storage_buffer_u32(0)
+  buf_dy = kb.storage_buffer_f32(1)
+  buf_dx = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_n = kb.push_u32()
+  p_k = kb.push_u32()
+
+  sdata = kb.shared_array_f32(32 * 8 * eff_tm)
+
+  m = kb.load_push(p_m)
+  n = kb.load_push(p_n)
+  k = kb.load_push(p_k)
+  lid = kb.local_id_x()
+  b = kb.workgroup_id_x()
+  wg_y = kb.workgroup_id_y()
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_2 = kb.const_u32(2)
+  c_5 = kb.const_u32(5)
+  c_8 = kb.const_u32(8)
+  c_16 = kb.const_u32(16)
+  c_24 = kb.const_u32(24)
+  c_31 = kb.const_u32(31)
+  c_32 = kb.const_u32(32)
+  c_65 = kb.const_u32(65)
+  c_ff = kb.const_u32(0xFF)
+  c_neg_128 = kb.const_f32((-128.0).to_f32)
+  c_stride_s = kb.const_u32(8 * eff_tm)
+
+  half = kb.shr(lid, c_5)
+  lane = kb.bit_and(lid, c_31)
+  tok_base = kb.mul(wg_y, kb.const_u32(eff_tm))
+  blocks_per_row = kb.shr(k, c_8)
+
+  accs = Array[LocalVar].new()
+  ai: U32 = 0
+  while ai < eff_tm * 8
+    accs.push(kb.local_f32(0.0.to_f32))
+    ai += 1
+  end
+
+  r_var = kb.local_var(half)
+  kb.begin_loop()
+  r = kb.load_local(r_var)
+  kb.loop_break_if(kb.ge(r, n))
+
+  w_base = kb.mul(kb.add(kb.mul(r, blocks_per_row), b), c_65)
+  scale = kb.bitcast_val(kb.load_buffer(buf_q, w_base), ScalarType.f32)
+  bias = kb.mul(c_neg_128, scale)
+  pk0 = kb.load_buffer(buf_q, kb.add(kb.add(w_base, c_1), lane))
+  pk1 = kb.load_buffer(buf_q, kb.add(kb.add(w_base, c_1), kb.add(lane, c_32)))
+
+  w_vals = Array[KernelVal].new()
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.bit_and(pk0, c_ff)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.bit_and(kb.shr(pk0, c_8), c_ff)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.bit_and(kb.shr(pk0, c_16), c_ff)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.shr(pk0, c_24)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.bit_and(pk1, c_ff)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.bit_and(kb.shr(pk1, c_8), c_ff)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.bit_and(kb.shr(pk1, c_16), c_ff)), scale, bias))
+  w_vals.push(kb.fma(kb.cast_u32_to_f32(kb.shr(pk1, c_24)), scale, bias))
+
+  ti: U32 = 0
+  while ti < eff_tm
+    tok = kb.add(tok_base, kb.const_u32(ti))
+    kb.begin_if(kb.lt(tok, m))
+    dy_v = kb.load_buffer(buf_dy, kb.add(kb.mul(tok, n), r))
+    ci: U32 = 0
+    while ci < 8
+      idx = (ti * 8 + ci).to_usize
+      kb.store_local(accs[idx], kb.fma(dy_v, w_vals[ci.to_usize], kb.load_local(accs[idx])))
+      ci += 1
+    end
+    kb.end_if()
+    ti += 1
+  end
+
+  kb.store_local(r_var, kb.add(r, c_2))
+  kb.end_loop()
+
+  lane_sbase = kb.mul(lane, c_stride_s)
+  kb.begin_if(kb.eq(half, c_1))
+  si: U32 = 0
+  while si < eff_tm * 8
+    kb.store_shared(sdata, kb.add(lane_sbase, kb.const_u32(si)), kb.load_local(accs[si.to_usize]))
+    si += 1
+  end
+  kb.end_if()
+  kb.barrier()
+
+  kb.begin_if(kb.eq(half, c_0))
+  col0 = kb.add(kb.shl(b, c_8), kb.shl(lane, c_2))
+  col1 = kb.add(col0, kb.const_u32(128))
+  ti = 0
+  while ti < eff_tm
+    tok = kb.add(tok_base, kb.const_u32(ti))
+    kb.begin_if(kb.lt(tok, m))
+    dx_row = kb.mul(tok, k)
+    ci: U32 = 0
+    while ci < 8
+      slot = ti * 8 + ci
+      sum_v = kb.add(kb.load_local(accs[slot.to_usize]), kb.load_shared(sdata, kb.add(lane_sbase, kb.const_u32(slot))))
+      if ci >= 4
+        kb.store_buffer(buf_dx, kb.add(dx_row, kb.add(col1, kb.const_u32(ci - 4))), sum_v)
+      else
+        kb.store_buffer(buf_dx, kb.add(dx_row, kb.add(col0, kb.const_u32(ci))), sum_v)
+      end
+      ci += 1
+    end
+    kb.end_if()
+    ti += 1
+  end
+  kb.end_if()
+  kb
+end
+
+# Parameterized FP32 GEMM: C[M, N] = alpha * op(A) * op(B) + beta * C
+#   mode 0 (NN): A[M, K], B[K, N]
+#   mode 1 (NT): A[M, K], B[N, K]
+#   mode 2 (TN): A[K, M], B[K, N]
+# Bindings: 0=A, 1=B, 2=C. Push constants: m, n, k (U32), alpha (F32), beta (F32).
+# Dispatch: (div_ceil(N, 16), div_ceil(M, 16), 1). Workgroup: (16, 16, 1).
+def kernel_matmul_ab_f32_builder(mode: I32) -> KernelBuilder
+  kb = KernelBuilder.new(16, 16, 1)
+  buf_a = kb.storage_buffer_f32(0)
+  buf_b = kb.storage_buffer_f32(1)
+  buf_c = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_n = kb.push_u32()
+  p_k = kb.push_u32()
+  p_alpha = kb.push_f32()
+  p_beta = kb.push_f32()
+
+  sa = kb.shared_array_f32(256)
+  sb = kb.shared_array_f32(256)
+
+  m = kb.load_push(p_m)
+  n = kb.load_push(p_n)
+  k = kb.load_push(p_k)
+  alpha = kb.load_push(p_alpha)
+  beta = kb.load_push(p_beta)
+
+  lx = kb.local_id_x()
+  ly = kb.local_id_y()
+  row = kb.add(kb.mul(kb.workgroup_id_y(), kb.const_u32(16)), ly)
+  col = kb.add(kb.mul(kb.workgroup_id_x(), kb.const_u32(16)), lx)
+  c_0 = kb.const_u32(0)
+  c_16 = kb.const_u32(16)
+  c_0f = kb.const_f32(0.0.to_f32)
+  s_idx = kb.add(kb.mul(ly, c_16), lx)
+
+  acc = kb.local_f32(0.0.to_f32)
+  t_var = kb.local_u32(0)
+  kb.begin_loop()
+  t_base = kb.load_local(t_var)
+  kb.loop_break_if(kb.ge(t_base, k))
+
+  a_k = kb.add(t_base, lx)
+  a_val = kb.local_f32(0.0.to_f32)
+  if mode == 2
+    a_row_k = a_k
+    kb.begin_if(kb.log_and(kb.lt(row, m), kb.lt(a_row_k, k)))
+    kb.store_local(a_val, kb.load_buffer(buf_a, kb.add(kb.mul(a_row_k, m), row)))
+    kb.end_if()
+  else
+    kb.begin_if(kb.log_and(kb.lt(row, m), kb.lt(a_k, k)))
+    kb.store_local(a_val, kb.load_buffer(buf_a, kb.add(kb.mul(row, k), a_k)))
+    kb.end_if()
+  end
+  kb.store_shared(sa, s_idx, kb.load_local(a_val))
+
+  b_k = kb.add(t_base, ly)
+  b_val = kb.local_f32(0.0.to_f32)
+  if mode == 1
+    kb.begin_if(kb.log_and(kb.lt(col, n), kb.lt(b_k, k)))
+    kb.store_local(b_val, kb.load_buffer(buf_b, kb.add(kb.mul(col, k), b_k)))
+    kb.end_if()
+  else
+    kb.begin_if(kb.log_and(kb.lt(col, n), kb.lt(b_k, k)))
+    kb.store_local(b_val, kb.load_buffer(buf_b, kb.add(kb.mul(b_k, n), col)))
+    kb.end_if()
+  end
+  kb.store_shared(sb, s_idx, kb.load_local(b_val))
+  kb.barrier()
+
+  kk_var = kb.local_u32(0)
+  kb.begin_loop()
+  kk = kb.load_local(kk_var)
+  kb.loop_break_if(kb.ge(kk, c_16))
+  av = kb.load_shared(sa, kb.add(kb.mul(ly, c_16), kk))
+  bv = kb.load_shared(sb, kb.add(kb.mul(kk, c_16), lx))
+  kb.store_local(acc, kb.fma(av, bv, kb.load_local(acc)))
+  kb.store_local(kk_var, kb.add(kk, kb.const_u32(1)))
+  kb.end_loop()
+  kb.barrier()
+
+  kb.store_local(t_var, kb.add(t_base, c_16))
+  kb.end_loop()
+
+  kb.begin_if(kb.log_and(kb.lt(row, m), kb.lt(col, n)))
+  out_i = kb.add(kb.mul(row, n), col)
+  res = kb.local_var(kb.mul(alpha, kb.load_local(acc)))
+  kb.begin_if(kb.ne(beta, c_0f))
+  kb.store_local(res, kb.fma(beta, kb.load_buffer(buf_c, out_i), kb.load_local(res)))
+  kb.end_if()
+  kb.store_buffer(buf_c, out_i, kb.load_local(res))
+  kb.end_if()
+  kb
+end
+
+# RMSNorm backward w.r.t. x (weight gamma frozen):
+#   g = dy * gamma; c = mean(g * x) * inv_rms^2; dx = inv_rms * (g - x * c)
+# Bindings: 0=x, 1=gamma, 2=dy, 3=dx. Push: n (U32), eps (F32). Dispatch: (M, 1, 1).
+def kernel_rmsnorm_bwd_dx_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(256, 1, 1)
+  buf_x = kb.storage_buffer_f32(0)
+  buf_w = kb.storage_buffer_f32(1)
+  buf_dy = kb.storage_buffer_f32(2)
+  buf_dx = kb.storage_buffer_f32(3)
+  p_n = kb.push_u32()
+  p_eps = kb.push_f32()
+  sdata = kb.shared_array_f32(256)
+
+  n = kb.load_push(p_n)
+  eps = kb.load_push(p_eps)
+  tok = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+  base = kb.mul(tok, n)
+  c_lx = kb.const_u32(256)
+
+  ss = kb.local_f32(0.0.to_f32)
+  gx_sum = kb.local_f32(0.0.to_f32)
+  cv = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, n))
+  idx = kb.add(base, c)
+  xv = kb.load_buffer(buf_x, idx)
+  gv = kb.mul(kb.load_buffer(buf_dy, idx), kb.load_buffer(buf_w, c))
+  kb.store_local(ss, kb.fma(xv, xv, kb.load_local(ss)))
+  kb.store_local(gx_sum, kb.fma(gv, xv, kb.load_local(gx_sum)))
+  kb.store_local(cv, kb.add(c, c_lx))
+  kb.end_loop()
+
+  tot_ss = emit_reduce_256_sum(kb, sdata, lid, kb.load_local(ss))
+  kb.barrier()
+  tot_gx = emit_reduce_256_sum(kb, sdata, lid, kb.load_local(gx_sum))
+  nf = kb.cast_u32_to_f32(n)
+  inv_r2 = kb.div(kb.const_f32(1.0.to_f32), kb.add(kb.div(tot_ss, nf), eps))
+  inv_r = kb.sqrt(inv_r2)
+  coeff = kb.mul(kb.div(tot_gx, nf), inv_r2)
+
+  kb.store_local(cv, lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, n))
+  idx = kb.add(base, c)
+  xv = kb.load_buffer(buf_x, idx)
+  gv = kb.mul(kb.load_buffer(buf_dy, idx), kb.load_buffer(buf_w, c))
+  kb.store_buffer(buf_dx, idx, kb.mul(inv_r, kb.sub(gv, kb.mul(xv, coeff))))
+  kb.store_local(cv, kb.add(c, c_lx))
+  kb.end_loop()
+  kb
+end
+
+# RoPE inverse rotation in-place on dq, dk across `batch` tokens starting at `start_pos`.
+# Bindings: 0=dq, 1=dk. Push: n_heads, n_kv_heads, head_dim, start_pos, theta (F32), neox (U32), batch (U32).
+# Dispatch: (ceil((q_pairs + k_pairs) / 64), batch, 1).
+def kernel_rope_bwd_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(64, 1, 1)
+  buf_dq = kb.storage_buffer_f32(0)
+  buf_dk = kb.storage_buffer_f32(1)
+  p_nh = kb.push_u32()
+  p_nkv = kb.push_u32()
+  p_hd = kb.push_u32()
+  p_spos = kb.push_u32()
+  p_theta = kb.push_f32()
+  p_neox = kb.push_u32()
+  p_batch = kb.push_u32()
+
+  gid = kb.global_id_x()
+  tok = kb.workgroup_id_y()
+  nh = kb.load_push(p_nh)
+  nkv = kb.load_push(p_nkv)
+  hd = kb.load_push(p_hd)
+  spos = kb.load_push(p_spos)
+  theta = kb.load_push(p_theta)
+  neox = kb.load_push(p_neox)
+  batch = kb.load_push(p_batch)
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  half_hd = kb.shr(hd, c_1)
+  q_pairs = kb.mul(nh, half_hd)
+  total = kb.add(q_pairs, kb.mul(nkv, half_hd))
+
+  kb.begin_if(kb.log_and(kb.lt(tok, batch), kb.lt(gid, total)))
+  pos = kb.add(spos, tok)
+  is_q = kb.lt(gid, q_pairs)
+  lp = kb.select(is_q, gid, kb.sub(gid, q_pairs))
+  h = kb.div(lp, half_hd)
+  pair = kb.rem(lp, half_hd)
+  is_neox = kb.ne(neox, c_0)
+  off0 = kb.add(kb.mul(h, hd), kb.select(is_neox, pair, kb.shl(pair, c_1)))
+  off1 = kb.select(is_neox, kb.add(off0, half_hd), kb.add(off0, c_1))
+  exp_arg = kb.div(kb.cast_u32_to_f32(kb.shl(pair, c_1)), kb.cast_u32_to_f32(hd))
+  ang = kb.mul(kb.cast_u32_to_f32(pos), kb.div(kb.const_f32(1.0.to_f32), kb.pow(theta, exp_arg)))
+  cs = kb.cos(ang)
+  sn = kb.sin(ang)
+  kb.begin_if(is_q)
+  qb = kb.mul(tok, kb.mul(nh, hd))
+  i0 = kb.add(qb, off0)
+  i1 = kb.add(qb, off1)
+  v0 = kb.load_buffer(buf_dq, i0)
+  v1 = kb.load_buffer(buf_dq, i1)
+  kb.store_buffer(buf_dq, i0, kb.add(kb.mul(v0, cs), kb.mul(v1, sn)))
+  kb.store_buffer(buf_dq, i1, kb.sub(kb.mul(v1, cs), kb.mul(v0, sn)))
+  kb.begin_else()
+  kb_base = kb.mul(tok, kb.mul(nkv, hd))
+  i0 = kb.add(kb_base, off0)
+  i1 = kb.add(kb_base, off1)
+  v0 = kb.load_buffer(buf_dk, i0)
+  v1 = kb.load_buffer(buf_dk, i1)
+  kb.store_buffer(buf_dk, i0, kb.add(kb.mul(v0, cs), kb.mul(v1, sn)))
+  kb.store_buffer(buf_dk, i1, kb.sub(kb.mul(v1, cs), kb.mul(v0, sn)))
+  kb.end_if()
+  kb.end_if()
+  kb
+end
+
+# SwiGLU backward: given gate, up, dy -> writes dgate, dup.
+# Bindings: 0=gate, 1=up, 2=dy, 3=dgate, 4=dup. Push: n (U32). Dispatch: (ceil(n/256), 1, 1).
+def kernel_swiglu_bwd_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(256, 1, 1)
+  buf_g = kb.storage_buffer_f32(0)
+  buf_u = kb.storage_buffer_f32(1)
+  buf_dy = kb.storage_buffer_f32(2)
+  buf_dg = kb.storage_buffer_f32(3)
+  buf_du = kb.storage_buffer_f32(4)
+  p_n = kb.push_u32()
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  c_1f = kb.const_f32(1.0.to_f32)
+  kb.begin_if(kb.lt(gid, n))
+  g = kb.load_buffer(buf_g, gid)
+  u = kb.load_buffer(buf_u, gid)
+  dy = kb.load_buffer(buf_dy, gid)
+  s = kb.div(c_1f, kb.add(c_1f, kb.exp(kb.neg(g))))
+  silu = kb.mul(g, s)
+  dsilu = kb.mul(s, kb.fma(g, kb.sub(c_1f, s), c_1f))
+  kb.store_buffer(buf_du, gid, kb.mul(dy, silu))
+  kb.store_buffer(buf_dg, gid, kb.mul(kb.mul(dy, u), dsilu))
+  kb.end_if()
+  kb
+end
+
+# Training causal GQA attention forward saving out[M, q_dim] and lse[M, n_heads].
+# Bindings: 0=Q, 1=K, 2=V, 3=Out, 4=Lse. Push: m, nh, nkv, hd, scale(F32). Dispatch: (nh, m, 1).
+def kernel_attn_fwd_lse_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(64, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_k = kb.storage_buffer_f32(1)
+  buf_v = kb.storage_buffer_f32(2)
+  buf_out = kb.storage_buffer_f32(3)
+  buf_lse = kb.storage_buffer_f32(4)
+  p_m = kb.push_u32()
+  p_nh = kb.push_u32()
+  p_nkv = kb.push_u32()
+  p_hd = kb.push_u32()
+  p_sc = kb.push_f32()
+  sdata = kb.shared_array_f32(64)
+  s_dot = kb.shared_array_f32(1)
+
+  h = kb.workgroup_id_x()
+  qt = kb.workgroup_id_y()
+  lid = kb.local_id_x()
+  _ = kb.load_push(p_m)
+  nh = kb.load_push(p_nh)
+  nkv = kb.load_push(p_nkv)
+  hd = kb.load_push(p_hd)
+  sc = kb.load_push(p_sc)
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_64 = kb.const_u32(64)
+  kv_h = kb.div(h, kb.div(nh, nkv))
+  kv_dim = kb.mul(nkv, hd)
+  q_base = kb.add(kb.mul(qt, kb.mul(nh, hd)), kb.mul(h, hd))
+  kv_h_off = kb.mul(kv_h, hd)
+
+  m_var = kb.local_f32(bitcast[F32](0xFF800000.to_u32))
+  l_var = kb.local_f32(0.0.to_f32)
+  o_arr = Array[LocalVar].new()
+  di: U32 = 0
+  while di < 8
+    o_arr.push(kb.local_f32(0.0.to_f32))
+    di += 1
+  end
+
+  kt_var = kb.local_u32(0)
+  kb.begin_loop()
+  kt = kb.load_local(kt_var)
+  kb.loop_break_if(kb.gt(kt, qt))
+  kb_base = kb.add(kb.mul(kt, kv_dim), kv_h_off)
+  part = kb.local_f32(0.0.to_f32)
+  dv = kb.local_var(lid)
+  kb.begin_loop()
+  d = kb.load_local(dv)
+  kb.loop_break_if(kb.ge(d, hd))
+  kb.store_local(part, kb.fma(kb.load_buffer(buf_q, kb.add(q_base, d)), kb.load_buffer(buf_k, kb.add(kb_base, d)), kb.load_local(part)))
+  kb.store_local(dv, kb.add(d, c_64))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(part))
+  kb.barrier()
+  sv = kb.local_u32(32)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_shared(s_dot, c_0, kb.mul(kb.load_shared(sdata, c_0), sc))
+  kb.end_if()
+  kb.barrier()
+
+  score = kb.load_shared(s_dot, c_0)
+  m_old = kb.load_local(m_var)
+  m_new = kb.fmax(m_old, score)
+  alpha = kb.exp(kb.sub(m_old, m_new))
+  beta = kb.exp(kb.sub(score, m_new))
+  kb.store_local(m_var, m_new)
+  kb.store_local(l_var, kb.fma(alpha, kb.load_local(l_var), beta))
+
+  slot: U32 = 0
+  while slot < 8
+    d_idx = kb.add(lid, kb.const_u32(slot * 64))
+    kb.begin_if(kb.lt(d_idx, hd))
+    vv = kb.load_buffer(buf_v, kb.add(kb_base, d_idx))
+    ov = kb.load_local(o_arr[slot.to_usize])
+    kb.store_local(o_arr[slot.to_usize], kb.fma(beta, vv, kb.mul(alpha, ov)))
+    kb.end_if()
+    slot += 1
+  end
+  kb.store_local(kt_var, kb.add(kt, c_1))
+  kb.end_loop()
+
+  lv = kb.fmax(kb.load_local(l_var), kb.const_f32(0.000000000001.to_f32))
+  inv_l = kb.div(kb.const_f32(1.0.to_f32), lv)
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_buffer(buf_lse, kb.add(kb.mul(qt, nh), h), kb.add(kb.load_local(m_var), kb.log(lv)))
+  kb.end_if()
+  out_s: U32 = 0
+  while out_s < 8
+    d_idx = kb.add(lid, kb.const_u32(out_s * 64))
+    kb.begin_if(kb.lt(d_idx, hd))
+    kb.store_buffer(buf_out, kb.add(q_base, d_idx), kb.mul(kb.load_local(o_arr[out_s.to_usize]), inv_l))
+    kb.end_if()
+    out_s += 1
+  end
+  kb
+end
+
+# Training causal GQA attention backward pass 1: computes D[M, nh] and dQ[M, q_dim].
+# Bindings: 0=Q, 1=K, 2=V, 3=Out, 4=dO, 5=Lse, 6=D_out, 7=dQ.
+# Push: m, nh, nkv, hd, scale(F32). Dispatch: (nh, m, 1).
+def kernel_attn_bwd_dq_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(64, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_k = kb.storage_buffer_f32(1)
+  buf_v = kb.storage_buffer_f32(2)
+  buf_o = kb.storage_buffer_f32(3)
+  buf_do = kb.storage_buffer_f32(4)
+  buf_lse = kb.storage_buffer_f32(5)
+  buf_d = kb.storage_buffer_f32(6)
+  buf_dq = kb.storage_buffer_f32(7)
+  p_m = kb.push_u32()
+  p_nh = kb.push_u32()
+  p_nkv = kb.push_u32()
+  p_hd = kb.push_u32()
+  p_sc = kb.push_f32()
+  sdata = kb.shared_array_f32(64)
+  s_s = kb.shared_array_f32(1)
+  s_dv = kb.shared_array_f32(1)
+
+  h = kb.workgroup_id_x()
+  qt = kb.workgroup_id_y()
+  lid = kb.local_id_x()
+  _ = kb.load_push(p_m)
+  nh = kb.load_push(p_nh)
+  nkv = kb.load_push(p_nkv)
+  hd = kb.load_push(p_hd)
+  sc = kb.load_push(p_sc)
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_64 = kb.const_u32(64)
+  kv_h = kb.div(h, kb.div(nh, nkv))
+  kv_dim = kb.mul(nkv, hd)
+  q_base = kb.add(kb.mul(qt, kb.mul(nh, hd)), kb.mul(h, hd))
+  kv_h_off = kb.mul(kv_h, hd)
+  lse = kb.load_buffer(buf_lse, kb.add(kb.mul(qt, nh), h))
+
+  # Compute D = dot(dO, O)
+  dp = kb.local_f32(0.0.to_f32)
+  dv = kb.local_var(lid)
+  kb.begin_loop()
+  d = kb.load_local(dv)
+  kb.loop_break_if(kb.ge(d, hd))
+  kb.store_local(dp, kb.fma(kb.load_buffer(buf_do, kb.add(q_base, d)), kb.load_buffer(buf_o, kb.add(q_base, d)), kb.load_local(dp)))
+  kb.store_local(dv, kb.add(d, c_64))
+  kb.end_loop()
+  kb.store_shared(sdata, lid, kb.load_local(dp))
+  kb.barrier()
+  sv = kb.local_u32(32)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  d_val = kb.load_shared(sdata, c_0)
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_buffer(buf_d, kb.add(kb.mul(qt, nh), h), d_val)
+  kb.end_if()
+
+  dq_arr = Array[LocalVar].new()
+  di: U32 = 0
+  while di < 8
+    dq_arr.push(kb.local_f32(0.0.to_f32))
+    di += 1
+  end
+
+  kt_var = kb.local_u32(0)
+  kb.begin_loop()
+  kt = kb.load_local(kt_var)
+  kb.loop_break_if(kb.gt(kt, qt))
+  kb_base = kb.add(kb.mul(kt, kv_dim), kv_h_off)
+
+  qk = kb.local_f32(0.0.to_f32)
+  dov = kb.local_f32(0.0.to_f32)
+  kb.store_local(dv, lid)
+  kb.begin_loop()
+  d = kb.load_local(dv)
+  kb.loop_break_if(kb.ge(d, hd))
+  qi = kb.add(q_base, d)
+  ki = kb.add(kb_base, d)
+  kb.store_local(qk, kb.fma(kb.load_buffer(buf_q, qi), kb.load_buffer(buf_k, ki), kb.load_local(qk)))
+  kb.store_local(dov, kb.fma(kb.load_buffer(buf_do, qi), kb.load_buffer(buf_v, ki), kb.load_local(dov)))
+  kb.store_local(dv, kb.add(d, c_64))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(qk))
+  kb.barrier()
+  kb.store_local(sv, kb.const_u32(32))
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_shared(s_s, c_0, kb.mul(kb.load_shared(sdata, c_0), sc))
+  kb.end_if()
+  kb.barrier()
+
+  kb.store_shared(sdata, lid, kb.load_local(dov))
+  kb.barrier()
+  kb.store_local(sv, kb.const_u32(32))
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_shared(s_dv, c_0, kb.load_shared(sdata, c_0))
+  kb.end_if()
+  kb.barrier()
+
+  p_prob = kb.exp(kb.sub(kb.load_shared(s_s, c_0), lse))
+  ds = kb.mul(kb.mul(p_prob, kb.sub(kb.load_shared(s_dv, c_0), d_val)), sc)
+  slot: U32 = 0
+  while slot < 8
+    d_idx = kb.add(lid, kb.const_u32(slot * 64))
+    kb.begin_if(kb.lt(d_idx, hd))
+    kv = kb.load_buffer(buf_k, kb.add(kb_base, d_idx))
+    kb.store_local(dq_arr[slot.to_usize], kb.fma(ds, kv, kb.load_local(dq_arr[slot.to_usize])))
+    kb.end_if()
+    slot += 1
+  end
+  kb.store_local(kt_var, kb.add(kt, c_1))
+  kb.end_loop()
+
+  out_s: U32 = 0
+  while out_s < 8
+    d_idx = kb.add(lid, kb.const_u32(out_s * 64))
+    kb.begin_if(kb.lt(d_idx, hd))
+    kb.store_buffer(buf_dq, kb.add(q_base, d_idx), kb.load_local(dq_arr[out_s.to_usize]))
+    kb.end_if()
+    out_s += 1
+  end
+  kb
+end
+
+# Training causal GQA attention backward pass 2: computes dK[M, kv_dim] and dV[M, kv_dim] with zero atomics.
+# Bindings: 0=Q, 1=K, 2=V, 3=dO, 4=Lse, 5=D_in, 6=dK, 7=dV.
+# Push: m, nh, nkv, hd, scale(F32). Dispatch: (nkv, m, 1).
+def kernel_attn_bwd_dkv_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(64, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_k = kb.storage_buffer_f32(1)
+  buf_v = kb.storage_buffer_f32(2)
+  buf_do = kb.storage_buffer_f32(3)
+  buf_lse = kb.storage_buffer_f32(4)
+  buf_d = kb.storage_buffer_f32(5)
+  buf_dk = kb.storage_buffer_f32(6)
+  buf_dv = kb.storage_buffer_f32(7)
+  p_m = kb.push_u32()
+  p_nh = kb.push_u32()
+  p_nkv = kb.push_u32()
+  p_hd = kb.push_u32()
+  p_sc = kb.push_f32()
+  sdata = kb.shared_array_f32(64)
+  s_s = kb.shared_array_f32(1)
+  s_dv = kb.shared_array_f32(1)
+
+  kv_h = kb.workgroup_id_x()
+  kt = kb.workgroup_id_y()
+  lid = kb.local_id_x()
+  m = kb.load_push(p_m)
+  nh = kb.load_push(p_nh)
+  nkv = kb.load_push(p_nkv)
+  hd = kb.load_push(p_hd)
+  sc = kb.load_push(p_sc)
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_64 = kb.const_u32(64)
+  kv_mul = kb.div(nh, nkv)
+  kv_dim = kb.mul(nkv, hd)
+  q_dim = kb.mul(nh, hd)
+  kb_base = kb.add(kb.mul(kt, kv_dim), kb.mul(kv_h, hd))
+  h_start = kb.mul(kv_h, kv_mul)
+  h_end = kb.add(h_start, kv_mul)
+
+  dk_arr = Array[LocalVar].new()
+  dv_arr = Array[LocalVar].new()
+  di: U32 = 0
+  while di < 8
+    dk_arr.push(kb.local_f32(0.0.to_f32))
+    dv_arr.push(kb.local_f32(0.0.to_f32))
+    di += 1
+  end
+
+  qt_var = kb.local_var(kt)
+  kb.begin_loop()
+  qt = kb.load_local(qt_var)
+  kb.loop_break_if(kb.ge(qt, m))
+  h_var = kb.local_var(h_start)
+  kb.begin_loop()
+  h = kb.load_local(h_var)
+  kb.loop_break_if(kb.ge(h, h_end))
+  q_base = kb.add(kb.mul(qt, q_dim), kb.mul(h, hd))
+  lse = kb.load_buffer(buf_lse, kb.add(kb.mul(qt, nh), h))
+  d_val = kb.load_buffer(buf_d, kb.add(kb.mul(qt, nh), h))
+
+  qk = kb.local_f32(0.0.to_f32)
+  dov = kb.local_f32(0.0.to_f32)
+  dv_i = kb.local_var(lid)
+  kb.begin_loop()
+  d = kb.load_local(dv_i)
+  kb.loop_break_if(kb.ge(d, hd))
+  qi = kb.add(q_base, d)
+  ki = kb.add(kb_base, d)
+  kb.store_local(qk, kb.fma(kb.load_buffer(buf_q, qi), kb.load_buffer(buf_k, ki), kb.load_local(qk)))
+  kb.store_local(dov, kb.fma(kb.load_buffer(buf_do, qi), kb.load_buffer(buf_v, ki), kb.load_local(dov)))
+  kb.store_local(dv_i, kb.add(d, c_64))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(qk))
+  kb.barrier()
+  sv = kb.local_u32(32)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_shared(s_s, c_0, kb.mul(kb.load_shared(sdata, c_0), sc))
+  kb.end_if()
+  kb.barrier()
+
+  kb.store_shared(sdata, lid, kb.load_local(dov))
+  kb.barrier()
+  kb.store_local(sv, kb.const_u32(32))
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_shared(s_dv, c_0, kb.load_shared(sdata, c_0))
+  kb.end_if()
+  kb.barrier()
+
+  p_prob = kb.exp(kb.sub(kb.load_shared(s_s, c_0), lse))
+  ds = kb.mul(kb.mul(p_prob, kb.sub(kb.load_shared(s_dv, c_0), d_val)), sc)
+  slot: U32 = 0
+  while slot < 8
+    d_idx = kb.add(lid, kb.const_u32(slot * 64))
+    kb.begin_if(kb.lt(d_idx, hd))
+    qi = kb.add(q_base, d_idx)
+    kb.store_local(dv_arr[slot.to_usize], kb.fma(p_prob, kb.load_buffer(buf_do, qi), kb.load_local(dv_arr[slot.to_usize])))
+    kb.store_local(dk_arr[slot.to_usize], kb.fma(ds, kb.load_buffer(buf_q, qi), kb.load_local(dk_arr[slot.to_usize])))
+    kb.end_if()
+    slot += 1
+  end
+  kb.store_local(h_var, kb.add(h, c_1))
+  kb.end_loop()
+  kb.store_local(qt_var, kb.add(qt, c_1))
+  kb.end_loop()
+
+  out_s: U32 = 0
+  while out_s < 8
+    d_idx = kb.add(lid, kb.const_u32(out_s * 64))
+    kb.begin_if(kb.lt(d_idx, hd))
+    ki = kb.add(kb_base, d_idx)
+    kb.store_buffer(buf_dk, ki, kb.load_local(dk_arr[out_s.to_usize]))
+    kb.store_buffer(buf_dv, ki, kb.load_local(dv_arr[out_s.to_usize]))
+    kb.end_if()
+    out_s += 1
+  end
+  kb
+end
+
+# Chunked cross-entropy forward + backward with ignore_index (< 0).
+# Bindings: 0=logits [C, V], 1=targets [C] (I32), 2=dlogits [C, V], 3=losses [C].
+# Push: chunk_len (U32), vocab (U32), inv_weight (F32). Dispatch: (chunk_len, 1, 1).
+def kernel_ce_fwd_bwd_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(256, 1, 1)
+  buf_logits = kb.storage_buffer_f32(0)
+  buf_tgt = kb.storage_buffer_i32(1)
+  buf_dl = kb.storage_buffer_f32(2)
+  buf_loss = kb.storage_buffer_f32(3)
+  p_cl = kb.push_u32()
+  p_v = kb.push_u32()
+  p_invw = kb.push_f32()
+  sdata = kb.shared_array_f32(256)
+
+  row = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+  _ = kb.load_push(p_cl)
+  vocab = kb.load_push(p_v)
+  inv_w = kb.load_push(p_invw)
+  c_0 = kb.const_u32(0)
+  c_256 = kb.const_u32(256)
+  c_0f = kb.const_f32(0.0.to_f32)
+  c_1f = kb.const_f32(1.0.to_f32)
+  base = kb.mul(row, vocab)
+
+  tgt = kb.load_buffer(buf_tgt, row)
+  is_valid = kb.ge(tgt, kb.const_i32(0))
+  # Always run reductions unconditionally across all 256 lanes to avoid barrier divergence.
+  # Since tgt is uniform across the workgroup, simple uniform branch is also safe.
+  kb.begin_if(is_valid)
+  mx = kb.local_f32(bitcast[F32](0xFF800000.to_u32))
+  cv = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, vocab))
+  kb.store_local(mx, kb.fmax(kb.load_local(mx), kb.load_buffer(buf_logits, kb.add(base, c))))
+  kb.store_local(cv, kb.add(c, c_256))
+  kb.end_loop()
+  row_max = emit_reduce_256_max(kb, sdata, lid, kb.load_local(mx))
+  kb.barrier()
+
+  se = kb.local_f32(0.0.to_f32)
+  kb.store_local(cv, lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, vocab))
+  kb.store_local(se, kb.add(kb.load_local(se), kb.exp(kb.sub(kb.load_buffer(buf_logits, kb.add(base, c)), row_max))))
+  kb.store_local(cv, kb.add(c, c_256))
+  kb.end_loop()
+  sum_exp = emit_reduce_256_sum(kb, sdata, lid, kb.load_local(se))
+  inv_sum = kb.div(c_1f, kb.fmax(sum_exp, kb.const_f32(0.000000000001.to_f32)))
+  tgt_u = kb.bitcast_val(tgt, ScalarType.u32)
+
+  kb.begin_if(kb.eq(lid, c_0))
+  tgt_l = kb.load_buffer(buf_logits, kb.add(base, tgt_u))
+  kb.store_buffer(buf_loss, row, kb.mul(kb.sub(kb.add(row_max, kb.log(sum_exp)), tgt_l), inv_w))
+  kb.end_if()
+
+  kb.store_local(cv, lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, vocab))
+  idx = kb.add(base, c)
+  p = kb.mul(kb.exp(kb.sub(kb.load_buffer(buf_logits, idx), row_max)), inv_sum)
+  y_oh = kb.select(kb.eq(c, tgt_u), c_1f, c_0f)
+  kb.store_buffer(buf_dl, idx, kb.mul(kb.sub(p, y_oh), inv_w))
+  kb.store_local(cv, kb.add(c, c_256))
+  kb.end_loop()
+
+  kb.begin_else()
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_buffer(buf_loss, row, c_0f)
+  kb.end_if()
+  cv2 = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(cv2)
+  kb.loop_break_if(kb.ge(c, vocab))
+  kb.store_buffer(buf_dl, kb.add(base, c), c_0f)
+  kb.store_local(cv2, kb.add(c, c_256))
+  kb.end_loop()
+  kb.end_if()
+  kb
+end
+
+# Fused AdamW update with global gradient clip scale.
+# Bindings: 0=param, 1=grad, 2=m, 3=v.
+# Push: n (U32), lr, beta1, beta2, bc1_inv, bc2_sqrt_inv, wd, eps, grad_scale (F32).
+# Dispatch: (ceil(n / 256), 1, 1).
+def kernel_adamw_step_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(256, 1, 1)
+  bp = kb.storage_buffer_f32(0)
+  bg = kb.storage_buffer_f32(1)
+  bm = kb.storage_buffer_f32(2)
+  bv = kb.storage_buffer_f32(3)
+  p_n = kb.push_u32()
+  p_lr = kb.push_f32()
+  p_b1 = kb.push_f32()
+  p_b2 = kb.push_f32()
+  p_bc1 = kb.push_f32()
+  p_bc2s = kb.push_f32()
+  p_wd = kb.push_f32()
+  p_eps = kb.push_f32()
+  p_gs = kb.push_f32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  kb.begin_if(kb.lt(gid, n))
+  lr = kb.load_push(p_lr)
+  b1 = kb.load_push(p_b1)
+  b2 = kb.load_push(p_b2)
+  bc1 = kb.load_push(p_bc1)
+  bc2s = kb.load_push(p_bc2s)
+  wd = kb.load_push(p_wd)
+  eps = kb.load_push(p_eps)
+  gs = kb.load_push(p_gs)
+  c_1f = kb.const_f32(1.0.to_f32)
+
+  w = kb.load_buffer(bp, gid)
+  g = kb.mul(kb.load_buffer(bg, gid), gs)
+  mv = kb.fma(b1, kb.load_buffer(bm, gid), kb.mul(kb.sub(c_1f, b1), g))
+  vv = kb.fma(b2, kb.load_buffer(bv, gid), kb.mul(kb.sub(c_1f, b2), kb.mul(g, g)))
+  m_hat = kb.mul(mv, bc1)
+  v_hat_s = kb.mul(kb.sqrt(vv), bc2s)
+  w_dec = kb.mul(w, kb.sub(c_1f, kb.mul(lr, wd)))
+  w_new = kb.sub(w_dec, kb.mul(lr, kb.div(m_hat, kb.add(v_hat_s, eps))))
+  kb.store_buffer(bm, gid, mv)
+  kb.store_buffer(bv, gid, vv)
+  kb.store_buffer(bp, gid, w_new)
+  kb.end_if()
+  kb
+end
+
+# Zero an F32 buffer. Binding: 0=buf. Push: n (U32). Dispatch: (ceil(n / 256), 1, 1).
+def kernel_vec_zero_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(256, 1, 1)
+  b = kb.storage_buffer_f32(0)
+  p_n = kb.push_u32()
+  gid = kb.global_id_x()
+  kb.begin_if(kb.lt(gid, kb.load_push(p_n)))
+  kb.store_buffer(b, gid, kb.const_f32(0.0.to_f32))
+  kb.end_if()
+  kb
+end
+
+# Per-workgroup sum of squares (partial reduction, zero atomics).
+# Bindings: 0=grad, 1=partials. Push: n (U32). Dispatch: (n_wg, 1, 1).
+def kernel_grad_norm_sq_f32_builder() -> KernelBuilder
+  kb = KernelBuilder.new(256, 1, 1)
+  bg = kb.storage_buffer_f32(0)
+  bout = kb.storage_buffer_f32(1)
+  p_n = kb.push_u32()
+  sdata = kb.shared_array_f32(256)
+  lid = kb.local_id_x()
+  wg = kb.workgroup_id_x()
+  n = kb.load_push(p_n)
+  gid = kb.global_id_x()
+  v = kb.local_f32(0.0.to_f32)
+  kb.begin_if(kb.lt(gid, n))
+  gv = kb.load_buffer(bg, gid)
+  kb.store_local(v, kb.mul(gv, gv))
+  kb.end_if()
+  tot = emit_reduce_256_sum(kb, sdata, lid, kb.load_local(v))
+  kb.begin_if(kb.eq(lid, kb.const_u32(0)))
+  kb.store_buffer(bout, wg, tot)
+  kb.end_if()
+  kb
+end

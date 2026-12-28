@@ -1,0 +1,800 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Batched Vulkan prompt prefill over an open GpuGraph.
+# Shares the graph's resident weights and KV caches, executing quantized M>1
+# prefill GEMMs (Q4_K_REP / Q8_K_REP / FP32 NT) in chunks of up to `max_chunk`
+# tokens so prompt weights are read once per chunk instead of once per token.
+
+import "hlgpu/device"
+import "hlgpu/kernel"
+import "hlgpu/kernels"
+import "hlgpu/kernels_prefill"
+import gpu
+import gpu_graph
+import quant
+
+const pf_desc_pool_limit: U32 = 64
+
+# Batched RMSNorm: out[t, i] = (x[t, i] * rsqrt(mean(x[t, :]^2) + eps)) * weight[i].
+# Bindings: 0=x (F32), 1=weight (F32), 2=out (F32).
+# Push constants: n (U32), eps (F32), unit_offset (U32).
+# Dispatch: (batch, 1, 1).
+def kernel_prefill_rmsnorm_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_x = kb.storage_buffer_f32(0)
+  buf_w = kb.storage_buffer_f32(1)
+  buf_out = kb.storage_buffer_f32(2)
+  p_n = kb.push_u32()
+  p_eps = kb.push_f32()
+  p_unit = kb.push_u32()
+
+  sdata = kb.shared_array_f32(eff_lx)
+
+  n = kb.load_push(p_n)
+  eps = kb.load_push(p_eps)
+  unit_off = kb.load_push(p_unit)
+  tok = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+  base = kb.mul(tok, n)
+  c_lx = kb.const_u32(eff_lx)
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_1f = kb.const_f32(1.0.to_f32)
+
+  ss = kb.local_f32(0.0.to_f32)
+  cv = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, n))
+  v = kb.load_buffer(buf_x, kb.add(base, c))
+  kb.store_local(ss, kb.fma(v, v, kb.load_local(ss)))
+  kb.store_local(cv, kb.add(c, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(ss))
+  kb.barrier()
+  sv = kb.local_u32(eff_lx >> 1)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+
+  mean_sq = kb.div(kb.load_shared(sdata, c_0), kb.cast_u32_to_f32(n))
+  inv_rms = kb.inv_sqrt(kb.add(mean_sq, eps))
+  use_unit = kb.ne(unit_off, c_0)
+
+  kb.store_local(cv, lid)
+  kb.begin_loop()
+  c = kb.load_local(cv)
+  kb.loop_break_if(kb.ge(c, n))
+  idx = kb.add(base, c)
+  wv = kb.load_buffer(buf_w, c)
+  sc = kb.select(use_unit, kb.add(c_1f, wv), wv)
+  kb.store_buffer(buf_out, idx, kb.mul(kb.mul(kb.load_buffer(buf_x, idx), inv_rms), sc))
+  kb.store_local(cv, kb.add(c, c_lx))
+  kb.end_loop()
+  kb
+end
+
+# Batched bias add: x[t, i] += bias[i].
+# Bindings: 0=x (F32, in-place), 1=bias (F32).
+# Push constants: dim (U32), batch (U32).
+# Dispatch: (ceil(dim / 256), batch, 1).
+def kernel_prefill_bias_add_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_x = kb.storage_buffer_f32(0)
+  buf_b = kb.storage_buffer_f32(1)
+  p_dim = kb.push_u32()
+  p_batch = kb.push_u32()
+
+  col = kb.global_id_x()
+  tok = kb.workgroup_id_y()
+  dim = kb.load_push(p_dim)
+  batch = kb.load_push(p_batch)
+  kb.begin_if(kb.log_and(kb.lt(col, dim), kb.lt(tok, batch)))
+  idx = kb.add(kb.mul(tok, dim), col)
+  kb.store_buffer(buf_x, idx, kb.add(kb.load_buffer(buf_x, idx), kb.load_buffer(buf_b, col)))
+  kb.end_if()
+  kb
+end
+
+# Batched RoPE + KV cache write across `batch` tokens starting at `start_pos`.
+# Bindings: 0=q (F32), 1=k (F32), 2=v (F32), 3=k_cache (F32), 4=v_cache (F32).
+# Push constants: n_heads, n_kv_heads, head_dim, start_pos, theta (F32), neox (U32), batch (U32).
+# Dispatch: (ceil((q_pairs + k_pairs) / 64), batch, 1).
+def kernel_prefill_rope_kv_write_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_k = kb.storage_buffer_f32(1)
+  buf_v = kb.storage_buffer_f32(2)
+  buf_kc = kb.storage_buffer_f32(3)
+  buf_vc = kb.storage_buffer_f32(4)
+  p_nh = kb.push_u32()
+  p_nkv = kb.push_u32()
+  p_hd = kb.push_u32()
+  p_spos = kb.push_u32()
+  p_theta = kb.push_f32()
+  p_neox = kb.push_u32()
+  p_batch = kb.push_u32()
+
+  gid = kb.global_id_x()
+  tok = kb.workgroup_id_y()
+  nh = kb.load_push(p_nh)
+  nkv = kb.load_push(p_nkv)
+  hd = kb.load_push(p_hd)
+  spos = kb.load_push(p_spos)
+  theta = kb.load_push(p_theta)
+  neox = kb.load_push(p_neox)
+  batch = kb.load_push(p_batch)
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_2 = kb.const_u32(2)
+  half_hd = kb.shr(hd, c_1)
+  q_pairs = kb.mul(nh, half_hd)
+  k_pairs = kb.mul(nkv, half_hd)
+  total_pairs = kb.add(q_pairs, k_pairs)
+
+  kb.begin_if(kb.log_and(kb.lt(tok, batch), kb.lt(gid, total_pairs)))
+  pos = kb.add(spos, tok)
+  is_q = kb.lt(gid, q_pairs)
+  local_p = kb.select(is_q, gid, kb.sub(gid, q_pairs))
+  h = kb.div(local_p, half_hd)
+  pair = kb.rem(local_p, half_hd)
+  is_neox = kb.ne(neox, c_0)
+  off0_in_h = kb.select(is_neox, pair, kb.shl(pair, c_1))
+  off1_in_h = kb.select(is_neox, kb.add(pair, half_hd), kb.add(off0_in_h, c_1))
+  h_off = kb.mul(h, hd)
+  f_off0 = kb.add(h_off, off0_in_h)
+  f_off1 = kb.add(h_off, off1_in_h)
+
+  exp_arg = kb.div(kb.cast_u32_to_f32(kb.shl(pair, c_1)), kb.cast_u32_to_f32(hd))
+  freq = kb.div(kb.const_f32(1.0.to_f32), kb.pow(theta, exp_arg))
+  ang = kb.mul(kb.cast_u32_to_f32(pos), freq)
+  cs = kb.cos(ang)
+  sn = kb.sin(ang)
+
+  kb.begin_if(is_q)
+  q_base = kb.mul(tok, kb.mul(nh, hd))
+  qi0 = kb.add(q_base, f_off0)
+  qi1 = kb.add(q_base, f_off1)
+  qv0 = kb.load_buffer(buf_q, qi0)
+  qv1 = kb.load_buffer(buf_q, qi1)
+  kb.store_buffer(buf_q, qi0, kb.sub(kb.mul(qv0, cs), kb.mul(qv1, sn)))
+  kb.store_buffer(buf_q, qi1, kb.add(kb.mul(qv0, sn), kb.mul(qv1, cs)))
+  kb.begin_else()
+  kv_dim = kb.mul(nkv, hd)
+  k_base = kb.mul(tok, kv_dim)
+  ki0 = kb.add(k_base, f_off0)
+  ki1 = kb.add(k_base, f_off1)
+  kv0 = kb.load_buffer(buf_k, ki0)
+  kv1 = kb.load_buffer(buf_k, ki1)
+  rk0 = kb.sub(kb.mul(kv0, cs), kb.mul(kv1, sn))
+  rk1 = kb.add(kb.mul(kv0, sn), kb.mul(kv1, cs))
+  c_base = kb.mul(pos, kv_dim)
+  ci0 = kb.add(c_base, f_off0)
+  ci1 = kb.add(c_base, f_off1)
+  kb.store_buffer(buf_kc, ci0, rk0)
+  kb.store_buffer(buf_kc, ci1, rk1)
+  kb.store_buffer(buf_vc, ci0, kb.load_buffer(buf_v, ki0))
+  kb.store_buffer(buf_vc, ci1, kb.load_buffer(buf_v, ki1))
+  kb.end_if()
+  kb.end_if()
+  kb
+end
+
+# Batched causal GQA attention (online softmax, reads K/V directly from cache up to start_pos + tok).
+# Bindings: 0=q (F32), 1=k_cache (F32), 2=v_cache (F32), 3=out (F32).
+# Push constants: n_heads, n_kv_heads, head_dim, start_pos, sliding_window, scale (F32).
+# Dispatch: (n_heads, batch, 1).
+def kernel_prefill_gqa_attn_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 64
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_kc = kb.storage_buffer_f32(1)
+  buf_vc = kb.storage_buffer_f32(2)
+  buf_out = kb.storage_buffer_f32(3)
+  p_nh = kb.push_u32()
+  p_nkv = kb.push_u32()
+  p_hd = kb.push_u32()
+  p_spos = kb.push_u32()
+  p_win = kb.push_u32()
+  p_scale = kb.push_f32()
+
+  sdata = kb.shared_array_f32(eff_lx)
+  s_dot = kb.shared_array_f32(1)
+
+  h = kb.workgroup_id_x()
+  tok = kb.workgroup_id_y()
+  lid = kb.local_id_x()
+  nh = kb.load_push(p_nh)
+  nkv = kb.load_push(p_nkv)
+  hd = kb.load_push(p_hd)
+  spos = kb.load_push(p_spos)
+  win = kb.load_push(p_win)
+  sc = kb.load_push(p_scale)
+
+  c_0 = kb.const_u32(0)
+  c_1 = kb.const_u32(1)
+  c_lx = kb.const_u32(eff_lx)
+  c_0f = kb.const_f32(0.0.to_f32)
+  c_neg_inf = kb.const_f32(bitcast[F32](0xFF800000.to_u32))
+
+  kb.begin_if(kb.lt(h, nh))
+  pos = kb.add(spos, tok)
+  kv_mul = kb.div(nh, nkv)
+  kv_h = kb.div(h, kv_mul)
+  kv_dim = kb.mul(nkv, hd)
+  q_dim = kb.mul(nh, hd)
+  q_base = kb.add(kb.mul(tok, q_dim), kb.mul(h, hd))
+  kv_h_off = kb.mul(kv_h, hd)
+
+  # Window start
+  has_win = kb.gt(win, c_0)
+  win_sub = kb.select(kb.ge(pos, win), kb.sub(kb.add(pos, c_1), win), c_0)
+  t_start = kb.select(has_win, win_sub, c_0)
+  t_end = kb.add(pos, c_1)
+
+  # Per-lane output accumulators (supports head_dim <= 512 with local_x=64 -> up to 8 dims/lane).
+  m_var = kb.local_f32(bitcast[F32](0xFF800000.to_u32))
+  l_var = kb.local_f32(0.0.to_f32)
+  o_arr = Array[LocalVar].new()
+  di: U32 = 0
+  while di < 8
+    o_arr.push(kb.local_f32(0.0.to_f32))
+    di += 1
+  end
+
+  t_var = kb.local_var(t_start)
+  kb.begin_loop()
+  t = kb.load_local(t_var)
+  kb.loop_break_if(kb.ge(t, t_end))
+
+  kv_base = kb.add(kb.mul(t, kv_dim), kv_h_off)
+  part = kb.local_f32(0.0.to_f32)
+  dv = kb.local_var(lid)
+  kb.begin_loop()
+  d = kb.load_local(dv)
+  kb.loop_break_if(kb.ge(d, hd))
+  qv = kb.load_buffer(buf_q, kb.add(q_base, d))
+  kv = kb.load_buffer(buf_kc, kb.add(kv_base, d))
+  kb.store_local(part, kb.fma(qv, kv, kb.load_local(part)))
+  kb.store_local(dv, kb.add(d, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(part))
+  kb.barrier()
+  sv = kb.local_u32(eff_lx >> 1)
+  kb.begin_loop()
+  stride = kb.load_local(sv)
+  kb.loop_break_if(kb.eq(stride, c_0))
+  kb.begin_if(kb.lt(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(kb.load_shared(sdata, lid), kb.load_shared(sdata, kb.add(lid, stride))))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(sv, kb.shr(stride, c_1))
+  kb.end_loop()
+
+  kb.begin_if(kb.eq(lid, c_0))
+  kb.store_shared(s_dot, c_0, kb.mul(kb.load_shared(sdata, c_0), sc))
+  kb.end_if()
+  kb.barrier()
+
+  score = kb.load_shared(s_dot, c_0)
+  m_old = kb.load_local(m_var)
+  m_new = kb.fmax(m_old, score)
+  alpha = kb.exp(kb.sub(m_old, m_new))
+  beta = kb.exp(kb.sub(score, m_new))
+  kb.store_local(m_var, m_new)
+  kb.store_local(l_var, kb.fma(alpha, kb.load_local(l_var), beta))
+
+  slot: U32 = 0
+  while slot < 8
+    d_idx = kb.add(lid, kb.const_u32(slot * eff_lx))
+    kb.begin_if(kb.lt(d_idx, hd))
+    vv = kb.load_buffer(buf_vc, kb.add(kv_base, d_idx))
+    ov = kb.load_local(o_arr[slot.to_usize])
+    kb.store_local(o_arr[slot.to_usize], kb.fma(beta, vv, kb.mul(alpha, ov)))
+    kb.end_if()
+    slot += 1
+  end
+
+  kb.store_local(t_var, kb.add(t, c_1))
+  kb.end_loop()
+
+  inv_l = kb.div(kb.const_f32(1.0.to_f32), kb.fmax(kb.load_local(l_var), kb.const_f32(0.000000000001.to_f32)))
+  out_slot: U32 = 0
+  while out_slot < 8
+    d_idx = kb.add(lid, kb.const_u32(out_slot * eff_lx))
+    kb.begin_if(kb.lt(d_idx, hd))
+    kb.store_buffer(buf_out, kb.add(q_base, d_idx), kb.mul(kb.load_local(o_arr[out_slot.to_usize]), inv_l))
+    kb.end_if()
+    out_slot += 1
+  end
+  kb.end_if()
+  kb
+end
+
+class GpuPrefill
+  graph: GpuGraph
+  max_chunk: Usize
+  x_stage: GpuBuffer
+  x_buf: GpuBuffer
+  xb_buf: GpuBuffer
+  q_buf: GpuBuffer
+  k_buf: GpuBuffer
+  v_buf: GpuBuffer
+  hb_buf: GpuBuffer
+  hb2_buf: GpuBuffer
+  p_rms: ComputePipeline
+  p_bias: ComputePipeline
+  p_rope: ComputePipeline
+  p_attn: ComputePipeline
+  p_add: ComputePipeline
+  p_swiglu: ComputePipeline
+  p_gemm_q4k_rep: ComputePipeline?
+  p_gemm_q8k_rep: ComputePipeline?
+  p_gemm_f32_nt: ComputePipeline?
+  valid: Bool
+
+  def initialize(
+      @graph: GpuGraph,
+      @max_chunk: Usize,
+      @x_stage: GpuBuffer,
+      @x_buf: GpuBuffer,
+      @xb_buf: GpuBuffer,
+      @q_buf: GpuBuffer,
+      @k_buf: GpuBuffer,
+      @v_buf: GpuBuffer,
+      @hb_buf: GpuBuffer,
+      @hb2_buf: GpuBuffer,
+      @p_rms: ComputePipeline,
+      @p_bias: ComputePipeline,
+      @p_rope: ComputePipeline,
+      @p_attn: ComputePipeline,
+      @p_add: ComputePipeline,
+      @p_swiglu: ComputePipeline,
+      @p_gemm_q4k_rep: ComputePipeline?,
+      @p_gemm_q8k_rep: ComputePipeline?,
+      @p_gemm_f32_nt: ComputePipeline?
+    )
+    @valid = true
+  end
+
+  def is_valid() -> Bool
+    @valid and @graph.is_valid()
+  end
+
+  def can_prefill_mode(mode: I32) -> Bool
+    if mode == quant.gemv_mode_q4k_rep
+      return @p_gemm_q4k_rep != nil
+    elsif mode == quant.gemv_mode_q8k_rep
+      return @p_gemm_q8k_rep != nil
+    elsif mode == quant.gemv_mode_f32
+      return @p_gemm_f32_nt != nil
+    end
+    false
+  end
+
+  def encode_gemm(enc: ComputeEncoder, gw: GpuGraphWeight, x_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+    mode = gw.wb.mode
+    pipe_opt: ComputePipeline? = nil
+    if mode == quant.gemv_mode_q4k_rep
+      pipe_opt = @p_gemm_q4k_rep
+    elsif mode == quant.gemv_mode_q8k_rep
+      pipe_opt = @p_gemm_q8k_rep
+    elsif mode == quant.gemv_mode_f32
+      pipe_opt = @p_gemm_f32_nt
+    end
+    if pipe_opt == nil
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(gw.wb.rows.to_u32).push_u32(gw.wb.cols.to_u32)
+    bufs: Array[GpuBuffer] = [gw.wb.buf, x_b, y_b]
+    enc.dispatch(pipe_opt, bufs.as_slice, pk.as_slice(), div_ceil_u32(gw.wb.rows.to_u32, 2), div_ceil_u32(m.to_u32, 8), 1)
+  end
+
+  # Prefill a single chunk (1 <= chunk_len <= max_chunk) into the graph's KV caches.
+  # Does not compute logits; call graph.forward_token_logits / forward_token_argmax for the final token.
+  def prefill_chunk_kv(x_embeds: Ptr[F32], chunk_len: Usize, start_pos: Usize) -> Bool
+    if !self.is_valid() or chunk_len == 0 or chunk_len > @max_chunk
+      return false
+    end
+    cfg = @graph.cfg
+    if start_pos + chunk_len > cfg.max_seq
+      return false
+    end
+    # Fall back to unsupported features gracefully so callers can use per-token forward.
+    if cfg.use_embed_norm or cfg.use_weightless_qk_norm
+      return false
+    end
+
+    dim = cfg.dim
+    hidden_dim = cfg.hidden_dim
+    q_dim = cfg.q_dim
+    kv_dim = cfg.kv_dim
+    head_dim = cfg.head_dim
+    eps = cfg.rms_norm_eps.to_f32
+    theta = cfg.rope_theta.to_f32
+    unit_flag: U32 = 0
+    if cfg.rmsnorm_unit_offset
+      unit_flag = 1
+    end
+    neox_flag: U32 = 0
+    if cfg.rope_neox
+      neox_flag = 1
+    end
+
+    in_bytes = (chunk_len * dim * 4).to_u64
+    if !@x_stage.upload_raw(bitcast[Ptr[U8]](x_embeds), in_bytes, 0)
+      return false
+    end
+
+    dev = @graph.tgpu.raw_device()
+    enc_opt = dev.begin_compute()
+    if enc_opt == nil
+      return false
+    end
+    enc = enc_opt
+    if !enc.copy_buffer(@x_stage, @x_buf, in_bytes, 0, 0) or !enc.transfer_to_compute_barrier()
+      enc.release_sets()
+      return false
+    end
+
+    gemm_used = StaticArray[U32, 8].zero()
+    rms_used: U32 = 0
+    bias_used: U32 = 0
+    rope_used: U32 = 0
+    attn_used: U32 = 0
+    add_used: U32 = 0
+    sw_used: U32 = 0
+
+    pk_rms = PushPacker.new()
+    _ = pk_rms.push_u32(dim.to_u32).push_f32(eps).push_u32(unit_flag)
+    pk_bias_q = PushPacker.new()
+    _ = pk_bias_q.push_u32(q_dim.to_u32).push_u32(chunk_len.to_u32)
+    pk_bias_kv = PushPacker.new()
+    _ = pk_bias_kv.push_u32(kv_dim.to_u32).push_u32(chunk_len.to_u32)
+    pk_rope = PushPacker.new()
+    _ = pk_rope.push_u32(cfg.n_heads.to_u32).push_u32(cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32(start_pos.to_u32).push_f32(theta).push_u32(neox_flag).push_u32(chunk_len.to_u32)
+    pk_add = PushPacker.new()
+    _ = pk_add.push_u32((chunk_len * dim).to_u32)
+    pk_sw = PushPacker.new()
+    _ = pk_sw.push_u32((chunk_len * hidden_dim).to_u32)
+
+    q_pairs = cfg.n_heads * (head_dim >> 1)
+    k_pairs = cfg.n_kv_heads * (head_dim >> 1)
+    rope_gx = div_ceil_u32((q_pairs + k_pairs).to_u32, 64)
+    bias_q_gx = div_ceil_u32(q_dim.to_u32, 256)
+    bias_kv_gx = div_ceil_u32(kv_dim.to_u32, 256)
+    add_gx = div_ceil_u32((chunk_len * dim).to_u32, 256)
+    sw_gx = div_ceil_u32((chunk_len * hidden_dim).to_u32, 256)
+
+    scale_f = (1.0 / sqrt_approx_f64(head_dim.to_f64)).to_f32
+    if cfg.qk_scale_factor > 0.0 and cfg.qk_scale_factor != 1.0
+      scale_f = (cfg.qk_scale_factor / sqrt_approx_f64(head_dim.to_f64)).to_f32
+    end
+
+    li: Usize = 0
+    while li < @graph.layers.len
+      lw = @graph.layers[li]
+      if lw.attn_gate != nil or !lw.use_rope
+        enc.release_sets()
+        return false
+      end
+      if !self.can_prefill_mode(lw.wq.wb.mode) or !self.can_prefill_mode(lw.wk.wb.mode) or \
+         !self.can_prefill_mode(lw.wv.wb.mode) or !self.can_prefill_mode(lw.wo.wb.mode) or \
+         !self.can_prefill_mode(lw.w1.wb.mode) or !self.can_prefill_mode(lw.w2.wb.mode) or \
+         !self.can_prefill_mode(lw.w3.wb.mode)
+        enc.release_sets()
+        return false
+      end
+
+      need_flush = rms_used + 2 > pf_desc_pool_limit or \
+                   bias_used + 3 > pf_desc_pool_limit or \
+                   rope_used + 1 > pf_desc_pool_limit or \
+                   attn_used + 1 > pf_desc_pool_limit or \
+                   add_used + 2 > pf_desc_pool_limit or \
+                   sw_used + 1 > pf_desc_pool_limit
+      if !need_flush
+        mi: Usize = 0
+        while mi < 8
+          if gemm_used[mi] + 7 > pf_desc_pool_limit
+            need_flush = true
+            break
+          end
+          mi += 1
+        end
+      end
+      if need_flush
+        if !enc.submit()
+          return false
+        end
+        enc_next = dev.begin_compute()
+        if enc_next == nil
+          return false
+        end
+        enc = enc_next
+        mi: Usize = 0
+        while mi < 8
+          gemm_used[mi] = 0
+          mi += 1
+        end
+        rms_used = 0
+        bias_used = 0
+        rope_used = 0
+        attn_used = 0
+        add_used = 0
+        sw_used = 0
+      end
+
+      # 1. Attn RMSNorm
+      b_an: Array[GpuBuffer] = [@x_buf, lw.attn_norm, @xb_buf]
+      if !enc.dispatch(@p_rms, b_an.as_slice, pk_rms.as_slice(), chunk_len.to_u32) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      rms_used += 1
+
+      # 2. Q, K, V GEMMs
+      if !self.encode_gemm(enc, lw.wq, @xb_buf, @q_buf, chunk_len) or \
+         !self.encode_gemm(enc, lw.wk, @xb_buf, @k_buf, chunk_len) or \
+         !self.encode_gemm(enc, lw.wv, @xb_buf, @v_buf, chunk_len) or \
+         !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      gemm_used[lw.wq.wb.mode.to_usize] += 1
+      gemm_used[lw.wk.wb.mode.to_usize] += 1
+      gemm_used[lw.wv.wb.mode.to_usize] += 1
+
+      # 3. Optional QKV biases
+      has_bias = false
+      bq = lw.bq
+      bk = lw.bk
+      bv = lw.bv
+      if bq != nil
+        b_bq: Array[GpuBuffer] = [@q_buf, bq]
+        if !enc.dispatch(@p_bias, b_bq.as_slice, pk_bias_q.as_slice(), bias_q_gx, chunk_len.to_u32, 1)
+          enc.release_sets()
+          return false
+        end
+        bias_used += 1
+        has_bias = true
+      end
+      if bk != nil
+        b_bk: Array[GpuBuffer] = [@k_buf, bk]
+        if !enc.dispatch(@p_bias, b_bk.as_slice, pk_bias_kv.as_slice(), bias_kv_gx, chunk_len.to_u32, 1)
+          enc.release_sets()
+          return false
+        end
+        bias_used += 1
+        has_bias = true
+      end
+      if bv != nil
+        b_bv: Array[GpuBuffer] = [@v_buf, bv]
+        if !enc.dispatch(@p_bias, b_bv.as_slice, pk_bias_kv.as_slice(), bias_kv_gx, chunk_len.to_u32, 1)
+          enc.release_sets()
+          return false
+        end
+        bias_used += 1
+        has_bias = true
+      end
+      if has_bias and !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 4. RoPE + KV cache write
+      b_rp: Array[GpuBuffer] = [@q_buf, @k_buf, @v_buf, lw.k_cache, lw.v_cache]
+      if !enc.dispatch(@p_rope, b_rp.as_slice, pk_rope.as_slice(), rope_gx, chunk_len.to_u32, 1) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      rope_used += 1
+
+      # 5. Batched causal GQA attention (reuse @hb_buf? No, attn output is [chunk, q_dim], reuse @k_buf if q_dim==kv_dim? No, allocate q_out? Safe: reuse @xb_buf when q_dim == dim, else use @q_buf? Wait: attn reads @q_buf while writing! So use separate @xb_buf when q_dim == dim — wait for Qwen2.5-Coder-7B q_dim == dim == 3584, and what if q_dim > dim? Checked at open_gpu_prefill by sizing @xb_buf to max(dim, q_dim)!)
+      win_val = cfg.sliding_window
+      if lw.window_size > 0
+        win_val = lw.window_size
+      end
+      pk_attn = PushPacker.new()
+      _ = pk_attn.push_u32(cfg.n_heads.to_u32).push_u32(cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32(start_pos.to_u32).push_u32(win_val.to_u32).push_f32(scale_f)
+      b_at: Array[GpuBuffer] = [@q_buf, lw.k_cache, lw.v_cache, @xb_buf]
+      if !enc.dispatch(@p_attn, b_at.as_slice, pk_attn.as_slice(), cfg.n_heads.to_u32, chunk_len.to_u32, 1) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      attn_used += 1
+
+      # 6. Output projection + residual add into @x_buf (reuse @q_buf as output scratch since q_dim >= dim)
+      if !self.encode_gemm(enc, lw.wo, @xb_buf, @q_buf, chunk_len) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      gemm_used[lw.wo.wb.mode.to_usize] += 1
+
+      b_a1: Array[GpuBuffer] = [@x_buf, @q_buf]
+      if !enc.dispatch(@p_add, b_a1.as_slice, pk_add.as_slice(), add_gx) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      add_used += 1
+
+      # 7. FFN RMSNorm
+      b_fn: Array[GpuBuffer] = [@x_buf, lw.ffn_norm, @xb_buf]
+      if !enc.dispatch(@p_rms, b_fn.as_slice, pk_rms.as_slice(), chunk_len.to_u32) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      rms_used += 1
+
+      # 8. Gate (w1) and Up (w3) GEMMs
+      if !self.encode_gemm(enc, lw.w1, @xb_buf, @hb_buf, chunk_len) or \
+         !self.encode_gemm(enc, lw.w3, @xb_buf, @hb2_buf, chunk_len) or \
+         !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      gemm_used[lw.w1.wb.mode.to_usize] += 1
+      gemm_used[lw.w3.wb.mode.to_usize] += 1
+
+      # 9. SwiGLU in-place into @hb_buf
+      b_sw: Array[GpuBuffer] = [@hb_buf, @hb2_buf]
+      if !enc.dispatch(@p_swiglu, b_sw.as_slice, pk_sw.as_slice(), sw_gx) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      sw_used += 1
+
+      # 10. Down (w2) GEMM + residual add
+      if !self.encode_gemm(enc, lw.w2, @hb_buf, @q_buf, chunk_len) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      gemm_used[lw.w2.wb.mode.to_usize] += 1
+
+      b_a2: Array[GpuBuffer] = [@x_buf, @q_buf]
+      if !enc.dispatch(@p_add, b_a2.as_slice, pk_add.as_slice(), add_gx) or !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      add_used += 1
+
+      li += 1
+    end
+
+    enc.submit()
+  end
+
+  def destroy() -> Void
+    if @valid
+      @x_stage.destroy()
+      @x_buf.destroy()
+      @xb_buf.destroy()
+      @q_buf.destroy()
+      @k_buf.destroy()
+      @v_buf.destroy()
+      @hb_buf.destroy()
+      @hb2_buf.destroy()
+      @valid = false
+    end
+  end
+end
+
+priv def sqrt_approx_f64(x: F64) -> F64
+  if x <= 0.0
+    return 0.0
+  end
+  g = x
+  if g < 1.0
+    g = 1.0
+  end
+  i = 0
+  while i < 24
+    g = 0.5 * (g + x / g)
+    i += 1
+  end
+  g
+end
+
+def open_gpu_prefill(g: GpuGraph, max_chunk: Usize = 64) -> GpuPrefill?
+  if !g.is_valid() or max_chunk == 0
+    return nil
+  end
+  cfg = g.cfg
+  if cfg.head_dim == 0 or cfg.head_dim > 512
+    return nil
+  end
+  dev = g.tgpu.raw_device()
+  p_rms = dev.get_or_create_pipeline("hlt_pf_rmsnorm_256", kernel_prefill_rmsnorm_f32_builder(256))
+  p_bias = dev.get_or_create_pipeline("hlt_pf_bias_256", kernel_prefill_bias_add_f32_builder(256))
+  p_rope = dev.get_or_create_pipeline("hlt_pf_rope_kv_64", kernel_prefill_rope_kv_write_f32_builder(64))
+  p_attn = dev.get_or_create_pipeline("hlt_pf_gqa_attn_64", kernel_prefill_gqa_attn_f32_builder(64))
+  p_add = dev.get_or_create_pipeline("hlt_graph_vec_add_in_256", kernel_graph_vec_add_inplace_f32_builder(256))
+  p_sw = dev.get_or_create_pipeline("hlt_graph_swiglu_in_256", kernel_graph_swiglu_inplace_f32_builder(256))
+  if p_rms == nil or p_bias == nil or p_rope == nil or p_attn == nil or p_add == nil or p_sw == nil
+    return nil
+  end
+
+  p_q4 = dev.get_or_create_pipeline("hlt_gemm_q4k_rep_m8", kernel_gemm_q4k_rep_f32_builder(8))
+  p_q8 = dev.get_or_create_pipeline("hlt_gemm_q8k_rep_m8", kernel_gemm_q8k_rep_f32_builder(8))
+  p_f32 = dev.get_or_create_pipeline("hlt_gemm_f32_nt_m8", kernel_gemm_f32_nt_builder(8))
+
+  q_or_dim = cfg.q_dim
+  if cfg.dim > q_or_dim
+    q_or_dim = cfg.dim
+  end
+
+  x_stage = dev.create_storage_buffer((max_chunk * cfg.dim * 4).to_u64, true)
+  x_buf = dev.create_storage_buffer((max_chunk * cfg.dim * 4).to_u64, false)
+  xb_buf = dev.create_storage_buffer((max_chunk * q_or_dim * 4).to_u64, false)
+  q_buf = dev.create_storage_buffer((max_chunk * q_or_dim * 4).to_u64, false)
+  k_buf = dev.create_storage_buffer((max_chunk * cfg.kv_dim * 4).to_u64, false)
+  v_buf = dev.create_storage_buffer((max_chunk * cfg.kv_dim * 4).to_u64, false)
+  hb_buf = dev.create_storage_buffer((max_chunk * cfg.hidden_dim * 4).to_u64, false)
+  hb2_buf = dev.create_storage_buffer((max_chunk * cfg.hidden_dim * 4).to_u64, false)
+  if x_stage == nil or x_buf == nil or xb_buf == nil or q_buf == nil or k_buf == nil or v_buf == nil or hb_buf == nil or hb2_buf == nil
+    if x_stage != nil
+      x_stage.destroy()
+    end
+    if x_buf != nil
+      x_buf.destroy()
+    end
+    if xb_buf != nil
+      xb_buf.destroy()
+    end
+    if q_buf != nil
+      q_buf.destroy()
+    end
+    if k_buf != nil
+      k_buf.destroy()
+    end
+    if v_buf != nil
+      v_buf.destroy()
+    end
+    if hb_buf != nil
+      hb_buf.destroy()
+    end
+    if hb2_buf != nil
+      hb2_buf.destroy()
+    end
+    return nil
+  end
+
+  GpuPrefill.new(
+    g,
+    max_chunk,
+    x_stage,
+    x_buf,
+    xb_buf,
+    q_buf,
+    k_buf,
+    v_buf,
+    hb_buf,
+    hb2_buf,
+    p_rms,
+    p_bias,
+    p_rope,
+    p_attn,
+    p_add,
+    p_sw,
+    p_q4,
+    p_q8,
+    p_f32
+  )
+end

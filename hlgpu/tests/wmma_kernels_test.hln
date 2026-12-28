@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Live RX 7900 XT / Vulkan cooperative-matrix parity test for WMMA Q4_K_REP fwd & transpose GEMMs.
+
+import test
+import "device"
+import "kernel"
+import "kernels_prefill"
+import "kernels_train"
+import "kernels_wmma"
+
+priv def check_wmma_parity(a: Slice[F32], b: Slice[F32], label: String) -> Void
+  dot: F64 = 0.0
+  na: F64 = 0.0
+  nb: F64 = 0.0
+  max_diff: F64 = 0.0
+  max_mag: F64 = 1.0
+  i: Usize = 0
+  while i < a.len
+    av = a[i].to_f64
+    bv = b[i].to_f64
+    dot += av * bv
+    na += av * av
+    nb += bv * bv
+    df = av - bv
+    if df < 0.0
+      df = 0.0 - df
+    end
+    if df > max_diff
+      max_diff = df
+    end
+    am = av
+    if am < 0.0
+      am = 0.0 - am
+    end
+    if am > max_mag
+      max_mag = am
+    end
+    i += 1
+  end
+  cos = dot / ((na * nb).sqrt())
+  assert(cos > 0.99999, "#{label} cosine=#{cos}")
+  assert(max_diff / max_mag < 0.002, "#{label} max_diff=#{max_diff} max_mag=#{max_mag}")
+end
+
+def test_wmma_q4k_rep_spirv_verify() -> Void
+  w_fwd = kernel_gemm_wmma_q4k_rep_f32_builder().build()
+  r1 = verify_spirv(w_fwd.as_slice)
+  assert_eq_i64(r1.error_code.to_i64, 0, "wmma fwd SPIR-V valid")
+  w_bwd = kernel_gemm_t_wmma_q4k_rep_f32_builder().build()
+  r2 = verify_spirv(w_bwd.as_slice)
+  assert_eq_i64(r2.error_code.to_i64, 0, "wmma bwd SPIR-V valid")
+end
+
+def test_wmma_q4k_rep_live_parity() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+  info = dev.info()
+  if !info.supports_coop_mat_f16
+    return
+  end
+
+  p_wf = dev.get_or_create_pipeline_sg("t_wmma_q4_fwd", kernel_gemm_wmma_q4k_rep_f32_builder(), 32)
+  p_wb = dev.get_or_create_pipeline_sg("t_wmma_q4_bwd", kernel_gemm_t_wmma_q4k_rep_f32_builder(), 32)
+  p_rf = dev.get_or_create_pipeline("t_ref_q4_fwd", kernel_gemm_q4k_rep_f32_builder(8))
+  p_rb = dev.get_or_create_pipeline("t_ref_q4_bwd", kernel_gemm_t_q4k_rep_f32_builder(4))
+  assert(p_wf != nil and p_wb != nil and p_rf != nil and p_rb != nil, "WMMA and ref pipelines compiled")
+  if p_wf == nil or p_wb == nil or p_rf == nil or p_rb == nil
+    return
+  end
+
+  # Test non-multiple-of-32 M and N (M=37, N=50, K=256) to verify boundary guards!
+  m: U32 = 37
+  n: U32 = 50
+  k: U32 = 256
+  n_blks = n.to_usize * (k.to_usize / 256)
+  qw = Array[U32].new()
+  bi: Usize = 0
+  while bi < n_blks
+    # hdr0: d = 0.0625 (0x2C00), dmin = 0.03125 (0x2800)
+    qw.push(0x28002C00.to_u32)
+    qw.push((0x04030201.to_u32 + (bi.to_u32 & 3)) & 0x3F3F3F3F.to_u32)
+    qw.push(0x01020201.to_u32)
+    qw.push(0x02010102.to_u32)
+    pi: U32 = 0
+    while pi < 32
+      qw.push(((bi.to_u32 * 13 + pi * 7) * 0x11111111.to_u32) ^ 0x35792468.to_u32)
+      pi += 1
+    end
+    bi += 1
+  end
+
+  x_arr = Array[F32].new()
+  i: U32 = 0
+  while i < m * k
+    x_arr.push((((i * 17 + 3) % 23).to_f32 - 11.0.to_f32) * 0.08.to_f32)
+    i += 1
+  end
+  dy_arr = Array[F32].new()
+  i = 0
+  while i < m * n
+    dy_arr.push((((i * 13 + 5) % 19).to_f32 - 9.0.to_f32) * 0.07.to_f32)
+    i += 1
+  end
+
+  bq = dev.create_buffer_u32(qw.as_slice, true)
+  bx = dev.create_buffer_f32(x_arr.as_slice, true)
+  bdy = dev.create_buffer_f32(dy_arr.as_slice, true)
+  by_ref = dev.create_storage_buffer((m * n * 4).to_u64, true)
+  by_wm = dev.create_storage_buffer((m * n * 4).to_u64, true)
+  bdx_ref = dev.create_storage_buffer((m * k * 4).to_u64, true)
+  bdx_wm = dev.create_storage_buffer((m * k * 4).to_u64, true)
+  assert(bq != nil and bx != nil and bdy != nil and by_ref != nil and by_wm != nil and bdx_ref != nil and bdx_wm != nil, "buffers")
+  if bq == nil or bx == nil or bdy == nil or by_ref == nil or by_wm == nil or bdx_ref == nil or bdx_wm == nil
+    return
+  end
+
+  pk = PushPacker.new()
+  _ = pk.push_u32(m).push_u32(n).push_u32(k)
+  bf_r: Array[GpuBuffer] = [bq, bx, by_ref]
+  bf_w: Array[GpuBuffer] = [bq, bx, by_wm]
+  assert(dev.dispatch(p_rf, bf_r.as_slice, pk.as_slice(), div_ceil_u32(n, 2), div_ceil_u32(m, 8), 1), "ref fwd")
+  assert(dev.dispatch(p_wf, bf_w.as_slice, pk.as_slice(), div_ceil_u32(n, 32), div_ceil_u32(m, 32), 1), "wmma fwd")
+
+  yr = by_ref.download_f32((m * n).to_usize)
+  yw = by_wm.download_f32((m * n).to_usize)
+  check_wmma_parity(yr.as_slice, yw.as_slice, "wmma fwd")
+
+  bb_r: Array[GpuBuffer] = [bq, bdy, bdx_ref]
+  bb_w: Array[GpuBuffer] = [bq, bdy, bdx_wm]
+  assert(dev.dispatch(p_rb, bb_r.as_slice, pk.as_slice(), k / 256, div_ceil_u32(m, 4), 1), "ref bwd")
+  assert(dev.dispatch(p_wb, bb_w.as_slice, pk.as_slice(), k / 32, div_ceil_u32(m, 32), 1), "wmma bwd")
+
+  xr = bdx_ref.download_f32((m * k).to_usize)
+  xw = bdx_wm.download_f32((m * k).to_usize)
+  check_wmma_parity(xr.as_slice, xw.as_slice, "wmma bwd")
+
+  bq.destroy()
+  bx.destroy()
+  bdy.destroy()
+  by_ref.destroy()
+  by_wm.destroy()
+  bdx_ref.destroy()
+  bdx_wm.destroy()
+end

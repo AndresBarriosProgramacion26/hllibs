@@ -38,6 +38,8 @@ struct GpuDeviceInfo
   supports_f64: Bool
   supports_i64: Bool
   supports_f16: Bool
+  supports_coop_mat_f16: Bool
+  supports_sg_size_ctrl: Bool
 end
 
 def gpu_info_from_props(p: Ptr[VkComputeProps]) -> GpuDeviceInfo
@@ -71,7 +73,9 @@ def gpu_info_from_props(p: Ptr[VkComputeProps]) -> GpuDeviceInfo
     p.subgroup_ops,
     p.supports_f64,
     p.supports_i64,
-    p.supports_f16
+    p.supports_f16,
+    p.supports_coop_mat_f16,
+    p.supports_sg_size_ctrl
   )
 end
 
@@ -1267,12 +1271,36 @@ class GpuDevice
     created
   end
 
+  def get_or_create_pipeline_sg(key: String, kb: KernelBuilder, req_sg_size: U32) -> ComputePipeline?
+    existing = self.get_cached_pipeline(key)
+    if existing != nil
+      return existing
+    end
+    ctx_opt = @ctx
+    if !@valid or ctx_opt == nil
+      return nil
+    end
+    ctx: Ptr[VkComputeCtx] = ctx_opt
+    words = kb.build()
+    res = verify_spirv(words.as_slice)
+    if res.error_code != 0
+      return nil
+    end
+    h = VkPipelineHandle.zero()
+    if !vkc_create_pipeline_sg(ctx, words.as_slice.ptr, words.len, kb.storage_buffer_count(), kb.push_constant_bytes(), req_sg_size, &h)
+      return nil
+    end
+    created = ComputePipeline.new(ctx, h)
+    self.cache_pipeline(key, created)
+    created
+  end
+
   def info() -> GpuDeviceInfo
     ctx_opt = @ctx
     if !@valid or ctx_opt == nil
       return GpuDeviceInfo.new(
         "", 0, 0, 0, "Unavailable", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0.0.to_f32, 0, 0, 0, false, false, false
+        0, 0.0.to_f32, 0, 0, 0, false, false, false, false, false
       )
     end
     ctx: Ptr[VkComputeCtx] = ctx_opt

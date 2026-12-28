@@ -7,12 +7,15 @@ import "std/result" as result
 import plane
 import quant
 import safetensors
+import safetensors_write
+import lora
 import model
 import tokenizer
 import weights
 import sample
 import gpu
 import gpu_graph
+import gpu_prefill
 import vram_planner
 import nemotron
 import qwen3_moe
@@ -449,4 +452,34 @@ def load_qwen3_moe_weights(
   lossless_heads: Bool = false
 ) -> Result[Qwen3MoeWeights, String]
   qwen3_moe.load_qwen3_moe_weights(model_path, quant_mode, threads, max_ctx, lossless_heads)
+end
+
+def write_safetensors_file(
+  out_path: String,
+  tensors: Array[StWriteTensor],
+  metadata: Array[StMetaKV] = Array[StMetaKV].new()
+) -> Result[U64, String]
+  safetensors_write.write_safetensors_file(out_path, tensors, metadata)
+end
+
+def save_lora_adapter(adapter: LoraAdapter, out_path: String) -> Result[U64, String]
+  lora.save_lora_adapter(adapter, out_path)
+end
+
+def load_lora_adapter(path: String) -> Result[LoraAdapter, String]
+  lora.load_lora_adapter(path)
+end
+
+@[nogc]
+def apply_lora_layer_cpu(lw: LoraLayerWeights, x: Ptr[F32], y: Ptr[F32], n_tokens: Usize = 1) -> Void
+  lora.apply_lora_layer_cpu(lw, x, y, n_tokens)
+end
+
+@[nogc]
+def merge_lora_into_f32(lw: LoraLayerWeights, w_f32: Ptr[F32]) -> Void
+  lora.merge_lora_into_f32(lw, w_f32)
+end
+
+def open_gpu_prefill(g: GpuGraph, max_chunk: Usize = 64) -> GpuPrefill?
+  gpu_prefill.open_gpu_prefill(g, max_chunk)
 end

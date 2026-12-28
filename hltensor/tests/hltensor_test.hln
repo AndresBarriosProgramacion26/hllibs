@@ -2269,7 +2269,9 @@ def make_mock_gpu_info(name: String, vendor_id: U32, dtype: U32, vram_mib: U64) 
     0,
     true,
     true,
-    true
+    true,
+    false,
+    false
   )
 end
 

@@ -1,0 +1,406 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Offline SPIR-V verification and live Vulkan CPU-vs-GPU parity tests for
+# batched quantized and FP32 NT prefill GEMM kernels.
+
+import "std/math" as math
+import "std/test" as t
+import "kernel"
+import "device"
+import "kernels_prefill"
+
+priv def pack_f16_bits(v: F32) -> U32
+  bits = bitcast[U32](v)
+  sign = (bits >> 16) & 0x8000
+  exp = ((bits >> 23) & 0xFF).to_i32 - 127 + 15
+  mant = (bits >> 13) & 0x03FF
+  if exp <= 0
+    return sign
+  elsif exp >= 31
+    return sign | 0x7C00
+  end
+  sign | (exp.to_u32 << 10) | mant
+end
+
+priv def unpack_f16_bits(h: U32) -> F32
+  sign = (h & 0x8000) << 16
+  exp = (h >> 10) & 31
+  mant = h & 0x03FF
+  if exp == 0
+    return bitcast[F32](sign | bitcast[U32](mant.to_f32 * bitcast[F32](0x33800000.to_u32)))
+  elsif exp == 31
+    return bitcast[F32](sign | 0x7F800000 | (mant << 13))
+  end
+  bitcast[F32](sign | ((exp + 112) << 23) | (mant << 13))
+end
+
+priv def put_6bit_test(lo: U32, hi: U32, bit: U32, val: U32) -> Array[U32]
+  v = val & 0x3F
+  n_lo = lo
+  n_hi = hi
+  if bit < 32
+    n_lo = n_lo | (v << bit)
+    if bit > 26
+      n_hi = n_hi | (v >> (32 - bit))
+    end
+  else
+    n_hi = n_hi | (v << (bit - 32))
+  end
+  [n_lo, n_hi]
+end
+
+priv def get_6bit_test(lo: U32, hi: U32, bit: U32) -> U32
+  if bit < 32
+    part = lo >> bit
+    if bit > 0
+      part = part | (hi << (32 - bit))
+    end
+    return part & 0x3F
+  end
+  (hi >> (bit - 32)) & 0x3F
+end
+
+priv def lcg_next(state: Ptr[U32]) -> U32
+  s = state.volatile_load() * 1664525 + 1013904223
+  state.volatile_store(s)
+  s
+end
+
+priv def rand_f32(state: Ptr[U32], amp: F32) -> F32
+  r = ((lcg_next(state) >> 8) & 0xFFFF).to_f32 / 32768.0.to_f32 - 1.0.to_f32
+  r * amp
+end
+
+priv def make_q8k_rep_weights(rows: Usize, cols: Usize, seed: U32) -> Array[U32]
+  st = seed
+  blocks_per_row = cols / 256
+  out = Array[U32].new()
+  r: Usize = 0
+  while r < rows
+    b: Usize = 0
+    while b < blocks_per_row
+      scale = (0.01.to_f32 + ((lcg_next(&st) & 0x3F).to_f32) * 0.001.to_f32)
+      out.push(bitcast[U32](scale))
+      wi: Usize = 0
+      while wi < 64
+        b0 = lcg_next(&st) & 0xFF
+        b1 = lcg_next(&st) & 0xFF
+        b2 = lcg_next(&st) & 0xFF
+        b3 = lcg_next(&st) & 0xFF
+        out.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        wi += 1
+      end
+      b += 1
+    end
+    r += 1
+  end
+  out
+end
+
+priv def dequant_q8k_rep_dot(w: Slice[U32], x: Slice[F32], row: Usize, tok: Usize, cols: Usize) -> F32
+  blocks_per_row = cols / 256
+  acc: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < blocks_per_row
+    w_base = (row * blocks_per_row + b) * 65
+    scale = bitcast[F32](w[w_base])
+    x_base = tok * cols + b * 256
+    wi: Usize = 0
+    while wi < 64
+      packed = w[w_base + 1 + wi]
+      bi: Usize = 0
+      while bi < 4
+        q = ((packed >> (bi * 8).to_u32) & 0xFF).to_f32
+        wv = (q - 128.0.to_f32) * scale
+        acc += wv * x[x_base + wi * 4 + bi]
+        bi += 1
+      end
+      wi += 1
+    end
+    b += 1
+  end
+  acc
+end
+
+priv def make_q4k_rep_weights(rows: Usize, cols: Usize, seed: U32) -> Array[U32]
+  st = seed
+  blocks_per_row = cols / 256
+  out = Array[U32].new()
+  r: Usize = 0
+  while r < rows
+    b: Usize = 0
+    while b < blocks_per_row
+      d_h = pack_f16_bits(0.05.to_f32 + (lcg_next(&st) & 0x1F).to_f32 * 0.004.to_f32)
+      dm_h = pack_f16_bits(0.02.to_f32 + (lcg_next(&st) & 0x0F).to_f32 * 0.002.to_f32)
+      out.push(d_h | (dm_h << 16))
+      s_lo: U32 = 0
+      s_hi: U32 = 0
+      m_lo: U32 = 0
+      m_hi: U32 = 0
+      sb: U32 = 0
+      while sb < 8
+        ps = put_6bit_test(s_lo, s_hi, sb * 6, (lcg_next(&st) & 0x3F))
+        s_lo = ps[0]
+        s_hi = ps[1]
+        pm = put_6bit_test(m_lo, m_hi, sb * 6, (lcg_next(&st) & 0x3F))
+        m_lo = pm[0]
+        m_hi = pm[1]
+        sb += 1
+      end
+      out.push(s_lo)
+      out.push((s_hi & 0xFFFF) | ((m_lo & 0xFFFF) << 16))
+      out.push((m_lo >> 16) | ((m_hi & 0xFFFF) << 16))
+      wi: Usize = 0
+      while wi < 32
+        out.push(lcg_next(&st))
+        wi += 1
+      end
+      b += 1
+    end
+    r += 1
+  end
+  out
+end
+
+priv def dequant_q4k_rep_dot(w: Slice[U32], x: Slice[F32], row: Usize, tok: Usize, cols: Usize) -> F32
+  blocks_per_row = cols / 256
+  acc: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < blocks_per_row
+    w_base = (row * blocks_per_row + b) * 36
+    hdr0 = w[w_base]
+    d_f = unpack_f16_bits(hdr0 & 0xFFFF)
+    dm_f = unpack_f16_bits(hdr0 >> 16)
+    s_lo = w[w_base + 1]
+    hdr2 = w[w_base + 2]
+    hdr3 = w[w_base + 3]
+    s_hi = hdr2 & 0xFFFF
+    m_lo = (hdr2 >> 16) | (hdr3 << 16)
+    m_hi = hdr3 >> 16
+    x_base = tok * cols + b * 256
+    g: Usize = 0
+    while g < 4
+      sc0 = get_6bit_test(s_lo, s_hi, (g * 6).to_u32).to_f32
+      sc1 = get_6bit_test(s_lo, s_hi, ((g + 4) * 6).to_u32).to_f32
+      mn0 = get_6bit_test(m_lo, m_hi, (g * 6).to_u32).to_f32
+      mn1 = get_6bit_test(m_lo, m_hi, ((g + 4) * 6).to_u32).to_f32
+      eff_s0 = d_f * sc0
+      eff_m0 = dm_f * mn0
+      eff_s1 = d_f * sc1
+      eff_m1 = dm_f * mn1
+      wi: Usize = 0
+      while wi < 8
+        packed = w[w_base + 4 + g * 8 + wi]
+        bi: Usize = 0
+        while bi < 4
+          q_lo = ((packed >> (bi * 8).to_u32) & 0x0F).to_f32
+          q_hi = ((packed >> (bi * 8 + 4).to_u32) & 0x0F).to_f32
+          j = wi * 4 + bi
+          x0 = x[x_base + g * 32 + j]
+          x1 = x[x_base + g * 32 + 128 + j]
+          acc += (eff_s0 * q_lo - eff_m0) * x0
+          acc += (eff_s1 * q_hi - eff_m1) * x1
+          bi += 1
+        end
+        wi += 1
+      end
+      g += 1
+    end
+    b += 1
+  end
+  acc
+end
+
+def test_prefill_spirv_verify() -> Void
+  q4 = kernel_gemm_q4k_rep_f32(8)
+  i4 = verify_spirv(q4.as_slice)
+  t.assert(i4.valid and i4.has_gl_compute and i4.has_push_constants and i4.has_workgroup_memory and i4.has_control_barrier, "gemm_q4k_rep_f32 SPIR-V valid")
+  t.assert_eq_u64(i4.local_x.to_u64, 64, "gemm_q4k_rep_f32 local_x == 64")
+  t.assert_eq_u64(i4.storage_buffer_count.to_u64, 3, "gemm_q4k_rep_f32 3 SSBOs")
+
+  q8 = kernel_gemm_q8k_rep_f32(8)
+  i8 = verify_spirv(q8.as_slice)
+  t.assert(i8.valid and i8.has_gl_compute and i8.has_push_constants and i8.has_workgroup_memory and i8.has_control_barrier, "gemm_q8k_rep_f32 SPIR-V valid")
+  t.assert_eq_u64(i8.local_x.to_u64, 64, "gemm_q8k_rep_f32 local_x == 64")
+  t.assert_eq_u64(i8.storage_buffer_count.to_u64, 3, "gemm_q8k_rep_f32 3 SSBOs")
+
+  f32 = kernel_gemm_f32_nt(8)
+  if32 = verify_spirv(f32.as_slice)
+  t.assert(if32.valid and if32.has_gl_compute and if32.has_push_constants and if32.has_workgroup_memory and if32.has_control_barrier, "gemm_f32_nt SPIR-V valid")
+  t.assert_eq_u64(if32.local_x.to_u64, 64, "gemm_f32_nt local_x == 64")
+  t.assert_eq_u64(if32.storage_buffer_count.to_u64, 3, "gemm_f32_nt 3 SSBOs")
+end
+
+def test_prefill_live_gpu_parity() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+
+  p_q4_opt = dev.create_pipeline_from_builder(kernel_gemm_q4k_rep_f32_builder(8))
+  p_q8_opt = dev.create_pipeline_from_builder(kernel_gemm_q8k_rep_f32_builder(8))
+  p_f32_opt = dev.create_pipeline_from_builder(kernel_gemm_f32_nt_builder(8))
+  t.assert(p_q4_opt != nil and p_q8_opt != nil and p_f32_opt != nil, "prefill pipelines created")
+  if p_q4_opt == nil or p_q8_opt == nil or p_f32_opt == nil
+    return
+  end
+  p_q4 = p_q4_opt
+  p_q8 = p_q8_opt
+  p_f32 = p_f32_opt
+  defer p_q4.destroy()
+  defer p_q8.destroy()
+  defer p_f32.destroy()
+
+  # Test odd M (19, non-multiple of tile_m=8), odd N (13, non-multiple of 2), K=512 (2 super-blocks).
+  m: Usize = 19
+  n: Usize = 13
+  k: Usize = 512
+
+  st: U32 = 0x13579BDF
+  x = Array[F32].new()
+  xi: Usize = 0
+  while xi < m * k
+    x.push(rand_f32(&st, 1.0.to_f32))
+    xi += 1
+  end
+
+  bx_opt = dev.create_buffer_f32(x.as_slice, true)
+  by_opt = dev.create_storage_buffer((m * n * 4).to_u64, false)
+  t.assert(bx_opt != nil and by_opt != nil, "activation/output buffers created")
+  if bx_opt == nil or by_opt == nil
+    return
+  end
+  bx = bx_opt
+  by = by_opt
+  defer bx.destroy()
+  defer by.destroy()
+
+  pk = PushPacker.new()
+  _ = pk.push_u32(m.to_u32)
+  _ = pk.push_u32(n.to_u32)
+  _ = pk.push_u32(k.to_u32)
+  gx = div_ceil_u32(n.to_u32, 2)
+  gy = div_ceil_u32(m.to_u32, 8)
+
+  # 1. Q4_K_REP parity
+  wq4 = make_q4k_rep_weights(n, k, 0xCAFE0001)
+  bq4_opt = dev.create_buffer_u32(wq4.as_slice, true)
+  t.assert(bq4_opt != nil, "q4k_rep buffer created")
+  if bq4_opt != nil
+    bq4 = bq4_opt
+    defer bq4.destroy()
+    b4s: Array[GpuBuffer] = [bq4, bx, by]
+    t.assert(dev.dispatch(p_q4, b4s.as_slice, pk.as_slice(), gx, gy, 1), "gemm_q4k_rep dispatch ok")
+    got4 = by.download_f32(m * n)
+    t.assert_eq_u64(got4.len.to_u64, (m * n).to_u64, "gemm_q4k_rep download len")
+    max_err4: F64 = 0.0
+    tok: Usize = 0
+    while tok < m
+      row: Usize = 0
+      while row < n
+        ref_v = dequant_q4k_rep_dot(wq4.as_slice, x.as_slice, row, tok, k)
+        err = (got4[tok * n + row] - ref_v).to_f64
+        if err < 0.0
+          err = -err
+        end
+        if err > max_err4
+          max_err4 = err
+        end
+        row += 1
+      end
+      tok += 1
+    end
+    t.assert(max_err4 < 0.02, "gemm_q4k_rep max_err < 0.02")
+  end
+
+  # 2. Q8_K_REP parity
+  wq8 = make_q8k_rep_weights(n, k, 0xBEEF0002)
+  bq8_opt = dev.create_buffer_u32(wq8.as_slice, true)
+  t.assert(bq8_opt != nil, "q8k_rep buffer created")
+  if bq8_opt != nil
+    bq8 = bq8_opt
+    defer bq8.destroy()
+    b8s: Array[GpuBuffer] = [bq8, bx, by]
+    t.assert(dev.dispatch(p_q8, b8s.as_slice, pk.as_slice(), gx, gy, 1), "gemm_q8k_rep dispatch ok")
+    got8 = by.download_f32(m * n)
+    max_err8: F64 = 0.0
+    tok: Usize = 0
+    while tok < m
+      row: Usize = 0
+      while row < n
+        ref_v = dequant_q8k_rep_dot(wq8.as_slice, x.as_slice, row, tok, k)
+        err = (got8[tok * n + row] - ref_v).to_f64
+        if err < 0.0
+          err = -err
+        end
+        if err > max_err8
+          max_err8 = err
+        end
+        row += 1
+      end
+      tok += 1
+    end
+    t.assert(max_err8 < 0.01, "gemm_q8k_rep max_err < 0.01")
+  end
+
+  # 3. FP32 NT parity (odd K=137)
+  m3: Usize = 11
+  n3: Usize = 9
+  k3: Usize = 137
+  wf = Array[F32].new()
+  wi: Usize = 0
+  while wi < n3 * k3
+    wf.push(rand_f32(&st, 0.5.to_f32))
+    wi += 1
+  end
+  xf = Array[F32].new()
+  xfi: Usize = 0
+  while xfi < m3 * k3
+    xf.push(rand_f32(&st, 1.0.to_f32))
+    xfi += 1
+  end
+  bwf_opt = dev.create_buffer_f32(wf.as_slice, true)
+  bxf_opt = dev.create_buffer_f32(xf.as_slice, true)
+  byf_opt = dev.create_storage_buffer((m3 * n3 * 4).to_u64, false)
+  if bwf_opt != nil and bxf_opt != nil and byf_opt != nil
+    bwf = bwf_opt
+    bxf = bxf_opt
+    byf = byf_opt
+    defer bwf.destroy()
+    defer bxf.destroy()
+    defer byf.destroy()
+    pk3 = PushPacker.new()
+    _ = pk3.push_u32(m3.to_u32)
+    _ = pk3.push_u32(n3.to_u32)
+    _ = pk3.push_u32(k3.to_u32)
+    bfs: Array[GpuBuffer] = [bwf, bxf, byf]
+    t.assert(dev.dispatch(p_f32, bfs.as_slice, pk3.as_slice(), div_ceil_u32(n3.to_u32, 2), div_ceil_u32(m3.to_u32, 8), 1), "gemm_f32_nt dispatch ok")
+    gotf = byf.download_f32(m3 * n3)
+    max_errf: F64 = 0.0
+    tok: Usize = 0
+    while tok < m3
+      row: Usize = 0
+      while row < n3
+        acc: F32 = 0.0.to_f32
+        c: Usize = 0
+        while c < k3
+          acc += wf[row * k3 + c] * xf[tok * k3 + c]
+          c += 1
+        end
+        err = (gotf[tok * n3 + row] - acc).to_f64
+        if err < 0.0
+          err = -err
+        end
+        if err > max_errf
+          max_errf = err
+        end
+        row += 1
+      end
+      tok += 1
+    end
+    t.assert(max_errf < 0.0001, "gemm_f32_nt max_err < 1e-4")
+  end
+end

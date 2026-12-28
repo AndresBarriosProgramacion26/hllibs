@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.6
+
+### Added
+- `hlgpu` (`0.2.0`): Added batched quantized and FP32 NT prefill GEMM kernels (`src/kernels_prefill.hln`: `kernel_gemm_q4k_rep_f32`, `kernel_gemm_q8k_rep_f32`, `kernel_gemm_f32_nt`), deterministic zero-atomic LoRA training kernels (`src/kernels_train.hln`: transpose `Q4_K_REP`/`Q8_K_REP` GEMMs, parameterized NN/NT/TN FP32 GEMM, RMSNorm/RoPE/SwiGLU backward, tiled causal GQA forward+LSE and backward `dQ`/`dK`/`dV`, chunked cross-entropy with `ignore_index < 0`, fused AdamW, `vec_zero`, and `grad_norm_sq`), and cooperative-matrix RDNA3/WMMA kernels (`src/kernels_wmma.hln`: `kernel_gemm_wmma_q4k_rep_f32_builder`, `kernel_gemm_t_wmma_q4k_rep_f32_builder` using `16x16x16` FP16xFP16 -> FP32 `wave32` tiles).
+- `hlgpu`: Added `VK_KHR_cooperative_matrix` (`SPV_KHR_cooperative_matrix`) and Vulkan 1.3 `subgroupSizeControl` (`VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO`) probing, enablement, SPIR-V emitters, and `GpuDevice.get_or_create_pipeline_sg` (`src/vk_compute.hln`, `src/device.hln`, `src/kernel.hln`, exposing `supports_coop_mat_f16` and `supports_sg_size_ctrl` on `GpuDeviceInfo`), keeping automatic fallback support for devices without cooperative matrix support. Added live parity tests in `tests/prefill_kernels_test.hln`, `tests/train_kernels_test.hln`, and `tests/wmma_kernels_test.hln`.
+- `hltensor` (`0.4.0`): Added atomic `.safetensors` writer (`src/safetensors_write.hln`: `F32`/`BF16`/`F16` + `__metadata__`), LoRA adapter loader/saver/CPU-apply/merge module (`src/lora.hln` supporting flat `layers.<i>.<proj>.lora_a/b` and PEFT tensor names), batched `GpuPrefill` engine sharing an open `GpuGraph` (`src/gpu_prefill.hln`), and resident `gemm_resident_buf`/`gemm_resident_f32`/`get_gemm_nt_pipeline` helpers (`src/gpu.hln`), re-exported from `src/lib.hln` with tests in `tests/lora_and_writer_test.hln`.
+
+### Changed
+- Regenerated `hllibs.sig` (`32 packages, 182 modules, 9,042 symbols`) via `make sig`.
+
 ## 0.5.5
 
 ### Added
