@@ -41,7 +41,7 @@ import "hl_nogc_io/parse_nogc" as pn
 
 ### 2. Pin the whole `hllibs` repository
 
-To make all 32 packages available under a single dependency:
+To make all 45 packages available under a single dependency:
 
 ```sh
 hlpkg pin hllibs
@@ -88,9 +88,9 @@ From the root of a `hllibs` checkout:
 
 ```sh
 hlcheck .     # run static hygiene checks across the repository
-make test     # run every package's test suite (32 packages)
+make test     # run every package's test suite (45 packages)
 make test-c   # build libhlev.so / libhlev.a and run C11 smoke tests against hlev/include/hlev.h
-make sig      # regenerate hllibs.sig compact API signature index (32 packages, 170 modules, 8,645 symbols)
+make sig      # regenerate hllibs.sig compact API signature index (45 packages, 199 modules, 9,411 symbols)
 make clean    # remove build/ directories across all packages
 ```
 
