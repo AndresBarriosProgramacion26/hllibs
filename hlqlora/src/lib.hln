@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hlqlora: Pure-H Vulkan QLoRA / LoRA SFT fine-tuning library and CLI for Qwen2 / LLaMA
+# checkpoints using hlgpu (including VK_KHR_cooperative_matrix WMMA) and hltensor.
+
+import math_rng
+import sft_data
+import lora_train

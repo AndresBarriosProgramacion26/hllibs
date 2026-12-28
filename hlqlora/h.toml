@@ -1,0 +1,11 @@
+[package]
+name = "hlqlora"
+version = "0.1.0"
+
+[build]
+entry = "src/lib.hln"
+opt = 3
+
+[dependencies]
+hlgpu = "../hlgpu"
+hltensor = "../hltensor"

@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `hlqlora` (`0.1.0`): Added pure-H Vulkan LoRA/QLoRA SFT fine-tuning library and CLI package (`src/lib.hln`, `src/main.hln`, `src/math_rng.hln`, `src/sft_data.hln`, `src/lora_train.hln`, `tests/lora_grad_test.hln`) supporting frozen `Q4_K_REP`/`Q8_K_REP`/`F32` base weights, FP32 rank-r adapters, ChatML assistant-only `-100` masking, batched per-layer submissions, VRAM-budgeted activation caching with recompute fallback, automatic `VK_KHR_cooperative_matrix` WMMA acceleration, chunked cross-entropy, fused AdamW, and atomic `.safetensors` export. Added `hlqlora` to `Makefile` `PACKAGES`.
+
 ## 0.5.6
 
 ### Added

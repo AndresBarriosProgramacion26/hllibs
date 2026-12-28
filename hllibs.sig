@@ -7334,6 +7334,80 @@ fn hlgui.widgets_ext.draw_dot_grid(c: Ptr[Canvas], area: Rect, step: I32, col: C
 fn hlgui.widgets_ext.canvas_fill_triangle_aa(c: Ptr[Canvas], x0_in: F32, y0_in: F32, x1_in: F32, y1_in: F32, x2_in: F32, y2_in: F32, col: Color) -> Void @[nogc]
 fn hlgui.widgets_ext.draw_directed_edge_canvas(c: Ptr[Canvas], from_r: Rect, to_r: Rect, curve_bend: F32, thickness: F32, col: Color, out_mx: Ptr[I32], out_my: Ptr[I32]) -> Bool @[nogc]
 fn hlgui.widgets_ext.draw_self_loop_canvas(c: Ptr[Canvas], node_r: Rect, thickness: F32, col: Color, out_mx: Ptr[I32], out_my: Ptr[I32]) -> Void @[nogc]
+class hlqlora.lora_train.LoraTrainConfig
+method hlqlora.lora_train.LoraTrainConfig.initialize(@rank: Usize = 16, @alpha: F32 = 32.0.to_f32, @lr: F32 = 0.0002.to_f32, @beta1: F32 = 0.9.to_f32, @beta2: F32 = 0.999.to_f32, @eps: F32 = 0.00000001.to_f32, @weight_decay: F32 = 0.01.to_f32, @grad_clip: F32 = 1.0.to_f32, @max_seq: Usize = 1024, @ce_chunk: Usize = 64, @grad_accum: Usize = 8, @seed: U64 = 42) -> Void
+class hlqlora.lora_train.LoraGpuProj
+method hlqlora.lora_train.LoraGpuProj.initialize(@layer_idx: Usize, @target: String, @base_w: hltgpu.GpuWeightBuffer, @bias: GpuBuffer?, @in_dim: Usize, @out_dim: Usize, @rank: Usize, @alpha: F32, @a: GpuBuffer, @b: GpuBuffer, @da: GpuBuffer, @db: GpuBuffer, @ma: GpuBuffer, @mb: GpuBuffer, @va: GpuBuffer, @vb: GpuBuffer) -> Void
+method hlqlora.lora_train.LoraGpuProj.destroy(tgpu: hltgpu.TensorGpu) -> Void
+class hlqlora.lora_train.LoraGpuLayer
+method hlqlora.lora_train.LoraGpuLayer.initialize(@attn_norm: GpuBuffer, @ffn_norm: GpuBuffer, @wq: LoraGpuProj, @wk: LoraGpuProj, @wv: LoraGpuProj, @wo: LoraGpuProj, @w1: LoraGpuProj, @w3: LoraGpuProj, @w2: LoraGpuProj) -> Void
+method hlqlora.lora_train.LoraGpuLayer.all_projs() -> Array[LoraGpuProj]
+method hlqlora.lora_train.LoraGpuLayer.destroy(tgpu: hltgpu.TensorGpu) -> Void
+class hlqlora.lora_train.LayerActs
+method hlqlora.lora_train.LayerActs.initialize(@xb_attn: GpuBuffer, @x_mid: GpuBuffer, @xb_ffn: GpuBuffer, @q_buf: GpuBuffer, @k_roped: GpuBuffer, @v_buf: GpuBuffer, @attn_out: GpuBuffer, @attn_lse: GpuBuffer, @g_buf: GpuBuffer, @u_buf: GpuBuffer, @hq: GpuBuffer, @hk: GpuBuffer, @hv: GpuBuffer, @ho: GpuBuffer, @h1: GpuBuffer, @h3: GpuBuffer, @h2: GpuBuffer) -> Void
+method hlqlora.lora_train.LayerActs.destroy() -> Void
+class hlqlora.lora_train.LoraTrainer
+method hlqlora.lora_train.LoraTrainer.initialize(@tgpu: hltgpu.TensorGpu, @model_cfg: hltm.TransformerConfig, @tcfg: LoraTrainConfig, @layers: Array[LoraGpuLayer], @acts: Array[LayerActs], @use_act_cache: Bool, @out_norm: GpuBuffer, @lm_head: hltgpu.GpuWeightBuffer, @saved_x: Array[GpuBuffer], @x_final: GpuBuffer, @x_mid: GpuBuffer, @xb_attn: GpuBuffer, @xb_ffn: GpuBuffer, @q_buf: GpuBuffer, @k_buf: GpuBuffer, @v_buf: GpuBuffer, @attn_out: GpuBuffer, @attn_lse: GpuBuffer, @attn_d: GpuBuffer, @g_buf: GpuBuffer, @u_buf: GpuBuffer, @sw_buf: GpuBuffer, @hq: GpuBuffer, @hk: GpuBuffer, @hv: GpuBuffer, @ho: GpuBuffer, @h1: GpuBuffer, @h3: GpuBuffer, @h2: GpuBuffer, @dx_cur: GpuBuffer, @dx_mid: GpuBuffer, @d_tmp: GpuBuffer, @d_tmp2: GpuBuffer, @dq: GpuBuffer, @dk: GpuBuffer, @dv: GpuBuffer, @dg: GpuBuffer, @du: GpuBuffer, @d_h: GpuBuffer, @ce_logits: GpuBuffer, @ce_dlogits: GpuBuffer, @ce_tgts: GpuBuffer, @ce_losses: GpuBuffer, @ce_dx_chunk: GpuBuffer, @norm_partials: GpuBuffer, @norm_all: GpuBuffer, @norm_all_cap: Usize, @p_zero: ComputePipeline, @p_rms_fwd: ComputePipeline, @p_rms_bwd: ComputePipeline, @p_bias: ComputePipeline, @p_rope_fwd: ComputePipeline, @p_rope_bwd: ComputePipeline, @p_attn_fwd: ComputePipeline, @p_attn_dq: ComputePipeline, @p_attn_dkv: ComputePipeline, @p_sw_fwd: ComputePipeline, @p_sw_bwd: ComputePipeline, @p_add: ComputePipeline, @p_mm_nn: ComputePipeline, @p_mm_nt: ComputePipeline, @p_mm_tn: ComputePipeline, @p_ce: ComputePipeline, @p_adamw: ComputePipeline, @p_gnorm: ComputePipeline, @p_gemm_f32: ComputePipeline?, @p_gemm_q4: ComputePipeline?, @p_gemm_q8: ComputePipeline?, @p_gemm_t_q4: ComputePipeline?, @p_gemm_t_q8: ComputePipeline?, @p_wmma_q4: ComputePipeline?, @p_wmma_t_q4: ComputePipeline?, @use_wmma: Bool) -> Void
+method hlqlora.lora_train.LoraTrainer.is_valid() -> Bool
+method hlqlora.lora_train.LoraTrainer.all_projs() -> Array[LoraGpuProj]
+method hlqlora.lora_train.LoraTrainer.zero_grads() -> Bool
+method hlqlora.lora_train.LoraTrainer.enc_gemm_base(enc: ComputeEncoder, w: hltgpu.GpuWeightBuffer, x_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+method hlqlora.lora_train.LoraTrainer.enc_gemm_t_base(enc: ComputeEncoder, w: hltgpu.GpuWeightBuffer, dy_b: GpuBuffer, dx_b: GpuBuffer, m: Usize) -> Bool
+method hlqlora.lora_train.LoraTrainer.enc_mm(enc: ComputeEncoder, mode: I32, a_b: GpuBuffer, b_b: GpuBuffer, c_b: GpuBuffer, m: Usize, n: Usize, k: Usize, alpha: F32, beta: F32) -> Bool
+method hlqlora.lora_train.LoraTrainer.enc_proj_fwd(enc: ComputeEncoder, pr: LoraGpuProj, x_b: GpuBuffer, h_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+method hlqlora.lora_train.LoraTrainer.enc_proj_bwd(enc: ComputeEncoder, pr: LoraGpuProj, x_b: GpuBuffer, h_b: GpuBuffer, dy_b: GpuBuffer, dx_out: GpuBuffer, accum_dx: Bool, m: Usize) -> Bool
+method hlqlora.lora_train.LoraTrainer.run_layer_fwd(li: Usize, x_in: GpuBuffer, x_out: GpuBuffer, m: Usize, save_cache: Bool) -> Bool
+method hlqlora.lora_train.LoraTrainer.forward_backward_example(x_embeds: Ptr[F32], targets_shifted: Ptr[I32], m: Usize, inv_accum: F32) -> Result[F32, String]
+method hlqlora.lora_train.LoraTrainer.eval_example_loss(x_embeds: Ptr[F32], targets_shifted: Ptr[I32], m: Usize) -> Result[F32, String]
+method hlqlora.lora_train.LoraTrainer.optimizer_step(lr_override: F32) -> F32
+method hlqlora.lora_train.LoraTrainer.export_adapter(out_path: String, display_name: String, base_model: String) -> Result[U64, String]
+method hlqlora.lora_train.LoraTrainer.destroy() -> Void
+fn hlqlora.lora_train.open_lora_trainer(w: hltw.TransformerWeights, tcfg: LoraTrainConfig, device_index: I32 = -1) -> Result[LoraTrainer, String]
+fn hlqlora.lora_train.build_example_embeds(embed_tokens: Slice[F32], ex: sft_data.SftExample, dim: Usize, vocab_size: Usize, max_seq: Usize, dst_emb: Ptr[F32], dst_tgts: Ptr[I32]) -> Usize
+const hlqlora.main.hlqlora_version: String
+fn hlqlora.main.parse_usize_opt(p: args.ArgParser, key: String, fallback: Usize) -> Usize
+fn hlqlora.main.parse_u64_opt(p: args.ArgParser, key: String, fallback: U64) -> U64
+fn hlqlora.main.parse_f64_decimal(s: String, fallback: F64) -> F64
+fn hlqlora.main.fmt_f64_4(x: F64) -> String
+fn hlqlora.main.fmt_f64_2(x: F64) -> String
+fn hlqlora.main.parse_lora_quant_mode(raw: String) -> I32
+fn hlqlora.main.lora_lr_schedule(peak_lr: F64, step: Usize, total_steps: Usize, warmup_steps: Usize) -> F32
+fn hlqlora.main.eval_lora_loss(tr: lora_train.LoraTrainer, embed_tokens: Slice[F32], dim: Usize, vocab: Usize, max_seq: Usize, items: Array[sft_data.SftExample], emb_buf: Slice[F32], tgt_buf: Slice[I32]) -> F64
+fn hlqlora.main.print_usage() -> Void
+fn hlqlora.main.run_lora(p: args.ArgParser, eval_only: Bool) -> I32
+fn hlqlora.main.main() -> I32
+const hlqlora.math_rng.ln2_val: F64
+const hlqlora.math_rng.inv_ln2_val: F64
+const hlqlora.math_rng.sqrt2_val: F64
+const hlqlora.math_rng.pi_val: F64
+fn hlqlora.math_rng.pi() -> F64 @[nogc]
+fn hlqlora.math_rng.pos_inf_f64() -> F64 @[nogc]
+fn hlqlora.math_rng.nan_f64() -> F64 @[nogc]
+fn hlqlora.math_rng.is_nan_f64(x: F64) -> Bool @[nogc]
+fn hlqlora.math_rng.is_finite_f64(x: F64) -> Bool @[nogc]
+fn hlqlora.math_rng.is_finite_f32(x: F32) -> Bool @[nogc]
+fn hlqlora.math_rng.abs_f64(x: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.sqrt_f64(x: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.max_f64(a: F64, b: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.max_usize(a: Usize, b: Usize) -> Usize @[nogc]
+fn hlqlora.math_rng.exp_f64(x: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.ln_f64(x: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.pow_f64(base: F64, exp: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.sin_f64(x: F64) -> F64 @[nogc]
+fn hlqlora.math_rng.cos_f64(x: F64) -> F64 @[nogc]
+struct hlqlora.math_rng.Rng
+method hlqlora.math_rng.Rng.next_u64() -> U64 mut @[nogc]
+method hlqlora.math_rng.Rng.next_f64() -> F64 mut @[nogc]
+method hlqlora.math_rng.Rng.next_f32() -> F32 mut @[nogc]
+method hlqlora.math_rng.Rng.next_normal_f64() -> F64 mut @[nogc]
+method hlqlora.math_rng.Rng.next_normal_f32(std: F32) -> F32 mut @[nogc]
+fn hlqlora.math_rng.rng_seed(seed_val: U64) -> Rng @[nogc]
+class hlqlora.sft_data.SftExample
+method hlqlora.sft_data.SftExample.initialize(@input_ids: Array[Usize], @targets: Array[I32]) -> Void
+method hlqlora.sft_data.SftExample.valid_target_count() -> Usize
+fn hlqlora.sft_data.tokenize_chatml_messages(tok: hltok.BpeTokenizer, msgs_arr: Array[json.JsonValue], max_len: Usize) -> SftExample?
+fn hlqlora.sft_data.load_sft_jsonl(path: String, tok: hltok.BpeTokenizer, max_len: Usize, max_examples: Usize = 0) -> Result[Array[SftExample], String]
+fn hlqlora.sft_data.shuffle_sft(items: Array[SftExample], gen: Ptr[Rng]) -> Void
 const hlshaders.cloth.cloth_cols: Usize
 const hlshaders.cloth.cloth_rows: Usize
 const hlshaders.cloth.cloth_count: Usize
