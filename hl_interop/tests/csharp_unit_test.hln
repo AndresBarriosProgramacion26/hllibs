@@ -1,0 +1,52 @@
+import "std/test" as t
+import "csharp" as cs
+
+def test_utf8_utf16_roundtrip() -> Void
+  ascii_u = cs.utf8_to_utf16("Hello .NET!")
+  t.assert_eq_u64(ascii_u.len.to_u64, 12, "NUL-terminated ASCII UTF-16 length")
+  t.assert_eq_u64(ascii_u[11].to_u64, 0, "trailing NUL unit")
+  t.assert_eq_str(cs.utf16_cstr_to_utf8(&ascii_u[0]), "Hello .NET!", "ASCII roundtrip")
+
+  # BMP (e-acute: C3 A9) + astral surrogate pair (U+1F680: F0 9F 9A 80)
+  raw = Array[U8].new()
+  raw.push('c')
+  raw.push('a')
+  raw.push('f')
+  raw.push(0xC3)
+  raw.push(0xA9)
+  raw.push(' ')
+  raw.push(0xF0)
+  raw.push(0x9F)
+  raw.push(0x9A)
+  raw.push(0x80)
+  mixed = raw.as_slice.to_string
+  mixed_u = cs.utf8_to_utf16(mixed)
+  t.assert_eq_str(cs.utf16_cstr_to_utf8(&mixed_u[0]), mixed, "BMP + surrogate pair roundtrip")
+end
+
+def test_blittable_helpers() -> Void
+  nums = [10, 20, 30]
+  sp = cs.span_from_slice[I64](nums.as_slice)
+  t.assert(!sp.is_empty(), "CsSpan non-empty")
+  t.assert_eq_i64(sp.len.to_i64, 3, "CsSpan len == 3")
+  back = sp.as_slice()
+  t.assert(back != nil, "CsSpan as_slice")
+  if back != nil
+    t.assert_eq_i64(back[2], 30, "CsSpan[2] == 30")
+  end
+
+  h0 = CsHandle.new(0)
+  t.assert(!h0.is_valid(), "zero CsHandle invalid")
+  t.assert(h0.as_ptr() == nil, "zero CsHandle nil ptr")
+
+  h1 = CsHandle.new(0x1234)
+  t.assert(h1.is_valid(), "non-zero CsHandle valid")
+end
+
+def test_hostfxr_status_decoder() -> Void
+  t.assert(cs.status_is_ok(0), "0 is ok")
+  t.assert(cs.status_is_ok(1), "1 is ok")
+  t.assert(!cs.status_is_ok(-2147450749), "negative HRESULT is error")
+  t.assert_eq_str(cs.status_description(0), "Success", "Success description")
+  t.assert_eq_str(cs.status_description(bitcast[I32](0x80008096.to_u32)), "FrameworkMissingFailure (0x80008096)", "FrameworkMissingFailure description")
+end

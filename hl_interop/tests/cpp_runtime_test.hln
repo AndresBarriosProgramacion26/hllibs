@@ -1,0 +1,177 @@
+import "std/fs" as fs
+import "std/process" as process
+import "std/result" as result
+import "std/test" as t
+import "cpp_mangle" as m
+import "cpp" as cpp
+
+def find_cxx() -> String?
+  g = process.look_path("g++")
+  if g != nil
+    return g
+  end
+  process.look_path("clang++")
+end
+
+def build_cpp_fixture() -> String
+  s = "#include <cstdint>\n"
+  s = s + "#include <string>\n"
+  s = s + "#include <string_view>\n"
+  s = s + "#include <vector>\n\n"
+  s = s + "namespace math {\n"
+  s = s + "  int add(int a, int b) { return a + b; }\n"
+  s = s + "  double add(double a, double b) { return a + b; }\n"
+  s = s + "}\n\n"
+  s = s + "namespace geo {\n"
+  s = s + "  struct Counter {\n"
+  s = s + "    int value;\n"
+  s = s + "    Counter(int init);\n"
+  s = s + "    ~Counter();\n"
+  s = s + "    void bump(int delta);\n"
+  s = s + "    int get() const;\n"
+  s = s + "  };\n"
+  s = s + "  Counter::Counter(int init) : value(init) {}\n"
+  s = s + "  Counter::~Counter() { value = -999; }\n"
+  s = s + "  void Counter::bump(int delta) { value += delta; }\n"
+  s = s + "  int Counter::get() const { return value; }\n\n"
+  s = s + "  struct Shape {\n"
+  s = s + "    virtual ~Shape() = default;\n"
+  s = s + "    virtual int kind() const = 0;\n"
+  s = s + "    virtual double area() const = 0;\n"
+  s = s + "  };\n\n"
+  s = s + "  struct Rect : Shape {\n"
+  s = s + "    double w;\n"
+  s = s + "    double h;\n"
+  s = s + "    Rect(double w_, double h_) : w(w_), h(h_) {}\n"
+  s = s + "    int kind() const override { return 42; }\n"
+  s = s + "    double area() const override { return w * h; }\n"
+  s = s + "  };\n"
+  s = s + "}\n\n"
+  s = s + "static std::string g_str = \"hello from libstdcxx\";\n"
+  s = s + "static std::vector<int32_t> g_vec = { 10, 20, 30, 40 };\n\n"
+  s = s + "extern \"C\" {\n"
+  s = s + "  void* make_rect(double w, double h) { return new geo::Rect(w, h); }\n"
+  s = s + "  void destroy_shape(void* p) { delete static_cast<geo::Shape*>(p); }\n"
+  s = s + "  const void* get_std_string() { return &g_str; }\n"
+  s = s + "  const void* get_std_vector() { return &g_vec; }\n"
+  s = s + "  std::string_view get_string_view() { return std::string_view(g_str); }\n"
+  s = s + "}\n"
+  s
+end
+
+def test_cpp_runtime_live() -> Void
+  cxx_opt = find_cxx()
+  if cxx_opt == nil or Target.is_windows
+    return
+  end
+  cxx = cxx_opt
+
+  tmp_dir = "#{fs.temp_dir()}/hl_interop_cpp_test_#{process.pid()}"
+  _ = fs.mkdir_all(tmp_dir)
+  defer fs.remove_all(tmp_dir)
+
+  cpp_path = "#{tmp_dir}/fixture.cpp"
+  so_ext = "so"
+  if Target.os == "macos"
+    so_ext = "dylib"
+  end
+  so_path = "#{tmp_dir}/libfixture.#{so_ext}"
+
+  t.assert(fs.write_file(cpp_path, build_cpp_fixture()), "write C++ fixture")
+
+  args = ["-std=c++17", "-O2", "-shared", "-fPIC", cpp_path, "-o", so_path]
+  res = process.capture(cxx, args)
+  t.assert(res.is_ok(), "compile C++ fixture")
+  out = res.ok()
+  if out != nil
+    t.assert_eq_i64(out.status.to_i64, 0, "g++ exit code 0: #{out.stderr}")
+  end
+
+  lib_opt = cpp.open_lib(so_path)
+  t.assert(lib_opt != nil, "open compiled C++ shared library")
+  if lib_opt == nil
+    return
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  # 1. Namespaced overloaded free functions (direct Itanium mangling, zero extern "C")
+  add_i_opt = cpp.fn_ptr_free[@[nogc] Fn(I32, I32) -> I32](lib, "math::add", [m.ty_int(), m.ty_int()], m.ty_int())
+  t.assert(add_i_opt != nil, "resolve math::add(int, int)")
+  if add_i_opt != nil
+    t.assert_eq_i64(add_i_opt(19, 23).to_i64, 42, "math::add(19, 23) == 42")
+  end
+
+  add_d_opt = cpp.fn_ptr_free[@[nogc] Fn(F64, F64) -> F64](lib, "math::add", [m.ty_double(), m.ty_double()], m.ty_double())
+  t.assert(add_d_opt != nil, "resolve math::add(double, double)")
+  if add_d_opt != nil
+    t.assert(add_d_opt(1.5, 2.25) == 3.75, "math::add(1.5, 2.25) == 3.75")
+  end
+
+  # 2. Heap allocation + mangled ctor + methods + mangled dtor via CppBox
+  box_opt = cpp.box_alloc_from(lib, 4)
+  t.assert(box_opt != nil, "allocate CppBox via operator new")
+  if box_opt != nil
+    box = box_opt
+    ctor_opt = cpp.fn_ptr_ctor[@[nogc] Fn(Ptr[Void], I32) -> Void](lib, "geo::Counter", [m.ty_int()])
+    dtor_opt = cpp.fn_ptr_dtor[@[nogc] Fn(Ptr[Void]) -> Void](lib, "geo::Counter", false)
+    bump_opt = cpp.fn_ptr_method[@[nogc] Fn(Ptr[Void], I32) -> Void](lib, "geo::Counter", "bump", [m.ty_int()], false)
+    get_opt = cpp.fn_ptr_method[@[nogc] Fn(Ptr[Void]) -> I32](lib, "geo::Counter", "get", Array[CppType].new(), true, m.ty_int())
+
+    t.assert(ctor_opt != nil and dtor_opt != nil and bump_opt != nil and get_opt != nil, "resolve geo::Counter symbols")
+    p = box.ptr()
+    if p != nil and ctor_opt != nil and dtor_opt != nil and bump_opt != nil and get_opt != nil
+      ctor_opt(p, 10)
+      box.set_dtor(dtor_opt)
+      bump_opt(p, 32)
+      t.assert_eq_i64(get_opt(p).to_i64, 42, "Counter::get() == 42")
+    end
+    box.destroy()
+    t.assert(!box.is_valid(), "CppBox invalidated after destroy")
+  end
+
+  # 3. Direct C++ vtable virtual dispatch on polymorphic geo::Shape*
+  # Itanium vtable slots: 0=D1, 1=D0, 2=kind(), 3=area()
+  mk_rect_opt = cpp.fn_ptr_raw[@[nogc] Fn(F64, F64) -> Ptr[Void]?](lib, "make_rect")
+  del_shape_opt = cpp.fn_ptr_raw[@[nogc] Fn(Ptr[Void]) -> Void](lib, "destroy_shape")
+  t.assert(mk_rect_opt != nil and del_shape_opt != nil, "resolve make_rect/destroy_shape")
+  if mk_rect_opt != nil and del_shape_opt != nil
+    raw_rect = mk_rect_opt(6.0, 7.0)
+    t.assert(raw_rect != nil, "make_rect non-null")
+    if raw_rect != nil
+      obj = CppObject.new(raw_rect)
+      kind_fn = cpp.vslot_fn[@[nogc] Fn(Ptr[Void]) -> I32](obj, 2)
+      area_fn = cpp.vslot_fn[@[nogc] Fn(Ptr[Void]) -> F64](obj, 3)
+      t.assert_eq_i64(kind_fn(obj.raw).to_i64, 42, "virtual Shape::kind() == 42")
+      t.assert(area_fn(obj.raw) == 42.0, "virtual Shape::area() == 42.0")
+      del_shape_opt(raw_rect)
+    end
+  end
+
+  # 4. Zero-copy STL views: std::vector<int32_t>, std::string (libstdc++), std::string_view
+  get_vec_opt = cpp.fn_ptr_raw[@[nogc] Fn() -> Ptr[CppStdVector[I32]]](lib, "get_std_vector")
+  t.assert(get_vec_opt != nil, "resolve get_std_vector")
+  if get_vec_opt != nil
+    vp = get_vec_opt()
+    t.assert_eq_u64(vp.len().to_u64, 4, "std::vector len == 4")
+    sl = vp.as_slice()
+    t.assert(sl != nil, "std::vector as_slice non-nil")
+    if sl != nil
+      t.assert_eq_i64(sl[0].to_i64, 10, "vec[0] == 10")
+      t.assert_eq_i64(sl[3].to_i64, 40, "vec[3] == 40")
+    end
+  end
+
+  if Target.os == "linux"
+    get_str_opt = cpp.fn_ptr_raw[@[nogc] Fn() -> Ptr[CppStdStringLibstdcxx]](lib, "get_std_string")
+    if get_str_opt != nil
+      sp = get_str_opt()
+      t.assert_eq_str(sp.to_string(), "hello from libstdcxx", "libstdc++ std::string view")
+    end
+    get_sv_opt = cpp.fn_ptr_raw[@[nogc] Fn() -> CppStringViewLibstdcxx](lib, "get_string_view")
+    if get_sv_opt != nil
+      sv = get_sv_opt()
+      t.assert_eq_str(sv.to_string(), "hello from libstdcxx", "libstdc++ std::string_view")
+    end
+  end
+end

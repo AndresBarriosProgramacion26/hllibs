@@ -1,0 +1,704 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H C# / .NET runtime bridge:
+# - CoreCLR hosting via dynamically probed `libhostfxr` (`DotNetHost`):
+#   `hostfxr_initialize_for_runtime_config`, `hostfxr_get_runtime_delegate`,
+#   `load_assembly_and_get_function_pointer`, `get_function_pointer`,
+#   `load_assembly`, `load_assembly_bytes`, `[UnmanagedCallersOnly]` direct
+#   C-ABI calls, and `component_entry_point_fn` delegates.
+# - NativeAOT shared library loader (`NativeAotLib`) via `std/ffi`.
+# - Blittable types (`CsSpan[T]`, `CsHandle`), `HostfxrStatus` error decoder,
+#   and UTF-8 <-> UTF-16LE conversion helpers for .NET `char` / Windows paths.
+
+import "std/env" as env
+import "std/ffi" as ffi
+import "std/fs" as fs
+import "std/process" as process
+import "std/result" as result
+import "std/utf16" as utf16
+
+@[repr(C)]
+priv struct RawSliceCs[T]
+  ptr: Ptr[T]
+  len: Usize
+end
+
+@[nogc]
+priv def make_slice_cs[T](p: Ptr[T], n: Usize) -> Slice[T]
+  bitcast[Slice[T]](RawSliceCs[T].new(p, n))
+end
+
+# ============================================================================
+# hostfxr & coreclr_delegates ABI Constants
+# ============================================================================
+
+# enum hostfxr_delegate_type (from hostfxr.h)
+const hdt_com_activation: I32 = 0
+const hdt_load_in_memory_assembly: I32 = 1
+const hdt_winrt_activation: I32 = 2
+const hdt_com_register: I32 = 3
+const hdt_com_unregister: I32 = 4
+const hdt_load_assembly_and_get_function_pointer: I32 = 5
+const hdt_get_function_pointer: I32 = 6
+const hdt_load_assembly: I32 = 7
+const hdt_load_assembly_bytes: I32 = 8
+
+# Sentinel value for `[UnmanagedCallersOnly]` methods: ((const char_t*)-1)
+@[nogc]
+def unmanaged_callers_only_sentinel() -> Ptr[Void]
+  bitcast[Ptr[Void]]((-1).to_isize)
+end
+
+# Matches `struct hostfxr_initialize_parameters` from hostfxr.h
+@[repr(C)]
+struct HostfxrInitParams
+  size: Usize
+  host_path: Ptr[Void]?
+  dotnet_root: Ptr[Void]?
+end
+
+static_assert(sizeof[HostfxrInitParams]() == sizeof[Usize]() + sizeof[Ptr[Void]]() * 2, "HostfxrInitParams ABI size mismatch")
+
+# Standard .NET default component entry point:
+#   public static int Entry(IntPtr arg, int argSizeInBytes)
+type CsComponentEntryFn = @[nogc] Fn(Ptr[Void]?, I32) -> I32
+
+# Internal hostfxr & CoreCLR delegate function pointer types.
+# `char_t*` is UTF-8 (`Ptr[U8]`) on POSIX and UTF-16LE (`Ptr[U16]`) on Windows,
+# passed uniformly as `Ptr[Void]` with OS-appropriate encoding.
+priv type HostfxrInitConfigFn = @[nogc] Fn(Ptr[Void], Ptr[HostfxrInitParams]?, Ptr[Ptr[Void]?]) -> I32
+priv type HostfxrGetDelegateFn = @[nogc] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]) -> I32
+priv type HostfxrCloseFn = @[nogc] Fn(Ptr[Void]) -> I32
+
+priv type CoreClrLoadAndGetFn = @[nogc] Fn(Ptr[Void], Ptr[Void], Ptr[Void], Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+priv type CoreClrGetFn = @[nogc] Fn(Ptr[Void], Ptr[Void], Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+priv type CoreClrLoadAsmFn = @[nogc] Fn(Ptr[Void], Ptr[Void]?, Ptr[Void]?) -> I32
+priv type CoreClrLoadAsmBytesFn = @[nogc] Fn(Ptr[Void], Usize, Ptr[Void]?, Usize, Ptr[Void]?, Ptr[Void]?) -> I32
+
+# ============================================================================
+# Blittable Interop Structs & UTF-8 <-> UTF-16 Helpers
+# ============================================================================
+
+# Blittable span descriptor matching a C# `[StructLayout(LayoutKind.Sequential)]`
+# struct `{ public T* Ptr; public int Len; }` (safe across `[UnmanagedCallersOnly]`).
+@[repr(C)]
+struct CsSpan[T]
+  ptr: Ptr[T]?
+  len: I32
+
+  @[nogc]
+  def is_empty() -> Bool
+    @ptr == nil or @len <= 0
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[T]?
+    p = @ptr
+    if p == nil or @len < 0
+      return nil
+    end
+    make_slice_cs[T](p, @len.to_usize)
+  end
+end
+
+@[nogc]
+def span_from_slice[T](s: Slice[T]) -> CsSpan[T]
+  if s.len == 0
+    return CsSpan[T].new(nil, 0)
+  end
+  CsSpan[T].new(&s[0], s.len.to_i32)
+end
+
+# Opaque wrapper for .NET `GCHandle` (`GCHandle.ToIntPtr` / `GCHandle.FromIntPtr`).
+@[repr(C)]
+struct CsHandle
+  raw: Isize
+
+  @[nogc]
+  def is_valid() -> Bool
+    @raw != 0
+  end
+
+  @[nogc]
+  def as_ptr() -> Ptr[Void]?
+    if @raw == 0
+      return nil
+    end
+    bitcast[Ptr[Void]](@raw)
+  end
+end
+
+static_assert(sizeof[CsHandle]() == sizeof[Isize](), "CsHandle ABI size mismatch")
+
+# Encodes an H UTF-8 String to a NUL-terminated UTF-16LE code unit array (.NET `char`).
+def utf8_to_utf16(s: String) -> Array[U16]
+  utf16.encode_units(s, true)
+end
+
+# Decodes a counted UTF-16LE buffer (.NET `char*` + length) into an H UTF-8 String.
+def utf16_to_utf8(ptr: Ptr[U16], len: Usize) -> String
+  if len == 0
+    return ""
+  end
+  utf16.decode_units(make_slice_cs[U16](ptr, len), false)
+end
+
+# Decodes a NUL-terminated UTF-16LE string (`char*` / `wchar_t*` on Windows) to UTF-8.
+def utf16_cstr_to_utf8(ptr: Ptr[U16]) -> String
+  n: Usize = 0
+  while ptr[n] != 0
+    n += 1
+  end
+  utf16_to_utf8(ptr, n)
+end
+
+# ============================================================================
+# Hostfxr Status Code Decoder
+# ============================================================================
+
+def status_is_ok(rc: I32) -> Bool
+  rc >= 0
+end
+
+def status_description(rc: I32) -> String
+  u = bitcast[U32](rc)
+  if u == 0
+    "Success"
+  elsif u == 1
+    "Success_HostAlreadyInitialized"
+  elsif u == 2
+    "Success_DifferentRuntimeProperties"
+  elsif u == 0x80008081
+    "InvalidArgFailure (0x80008081)"
+  elsif u == 0x80008082
+    "CoreHostLibLoadFailure (0x80008082)"
+  elsif u == 0x80008083
+    "CoreHostLibMissingFailure (0x80008083)"
+  elsif u == 0x80008084
+    "CoreHostEntryPointFailure (0x80008084)"
+  elsif u == 0x80008088
+    "CoreClrResolveFailure (0x80008088)"
+  elsif u == 0x80008089
+    "CoreClrBindFailure (0x80008089)"
+  elsif u == 0x8000808A
+    "CoreClrInitFailure (0x8000808A)"
+  elsif u == 0x8000808B
+    "CoreClrExeFailure (0x8000808B)"
+  elsif u == 0x8000808C
+    "ResolverInitFailure (0x8000808C)"
+  elsif u == 0x8000808D
+    "ResolverResolveFailure (0x8000808D)"
+  elsif u == 0x80008092
+    "HostInvalidState (0x80008092)"
+  elsif u == 0x80008093
+    "HostPropertyNotFound (0x80008093)"
+  elsif u == 0x80008094
+    "HostIncompatibleConfig (0x80008094)"
+  elsif u == 0x80008096
+    "FrameworkMissingFailure (0x80008096)"
+  elsif u == 0x80070002
+    "FileNotFound (0x80070002)"
+  elsif u == 0x80131522
+    "TypeLoadException (0x80131522)"
+  elsif u == 0x80131513
+    "MissingMethodException (0x80131513)"
+  else
+    "HRESULT(#{rc})"
+  end
+end
+
+# ============================================================================
+# Automatic `libhostfxr` Discovery (Zero `libnethost` Dependency)
+# ============================================================================
+
+priv def hostfxr_lib_filename() -> String
+  if Target.is_windows
+    return "hostfxr.dll"
+  elsif Target.os == "macos"
+    return "libhostfxr.dylib"
+  end
+  "libhostfxr.so"
+end
+
+priv def path_dirname_cs(p: String) -> String
+  i = p.len
+  while i > 0
+    i -= 1
+    if p[i] == '/' or p[i] == '\\'
+      if i == 0
+        return "/"
+      end
+      return p.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+priv def path_join_cs(a: String, b: String) -> String
+  if a.len == 0
+    return b
+  end
+  last = a[a.len - 1]
+  if last == '/' or last == '\\'
+    return "#{a}#{b}"
+  end
+  if Target.is_windows
+    return "#{a}\\#{b}"
+  end
+  "#{a}/#{b}"
+end
+
+# Parses leading major.minor.patch tuple from a version directory name (e.g. "11.0.1-preview.1").
+priv def parse_semver_key(name: String) -> U64?
+  if name.len == 0 or name[0] < '0' or name[0] > '9'
+    return nil
+  end
+  parts = StaticArray[U64, 3].zero()
+  part_idx: Usize = 0
+  i: Usize = 0
+  while i < name.len and part_idx < 3
+    c = name[i]
+    if c >= '0' and c <= '9'
+      parts[part_idx] = parts[part_idx] * 10 + (c - '0').to_u64
+      i += 1
+    elsif c == '.'
+      part_idx += 1
+      i += 1
+    else
+      break
+    end
+  end
+  (parts[0] << 40) | (parts[1] << 20) | parts[2]
+end
+
+# Finds the highest-version `libhostfxr` inside `<dotnet_root>/host/fxr/`.
+def find_hostfxr_in_root(dotnet_root: String) -> String?
+  if dotnet_root.len == 0
+    return nil
+  end
+  fxr_dir = path_join_cs(path_join_cs(dotnet_root, "host"), "fxr")
+  if !fs.is_dir(fxr_dir)
+    return nil
+  end
+  names_res = fs.list_names(fxr_dir)
+  if names_res.is_err()
+    return nil
+  end
+  names = names_res.unwrap_or(Array[String].new())
+  lib_name = hostfxr_lib_filename()
+  best_key: U64 = 0
+  best_path: String? = nil
+  i: Usize = 0
+  while i < names.len
+    ver_name = names[i]
+    k_opt = parse_semver_key(ver_name)
+    if k_opt != nil
+      cand = path_join_cs(path_join_cs(fxr_dir, ver_name), lib_name)
+      if fs.is_file(cand)
+        if best_path == nil or k_opt > best_key
+          best_key = k_opt
+          best_path = cand
+        end
+      end
+    end
+    i += 1
+  end
+  best_path
+end
+
+# Probes environment variables, PATH `dotnet` binary realpath, and standard OS
+# install roots to locate `libhostfxr.{so,dylib,dll}` automatically.
+def find_hostfxr(explicit_path: String = "") -> String?
+  if explicit_path.len > 0
+    if fs.is_file(explicit_path)
+      return explicit_path
+    end
+    in_exp = find_hostfxr_in_root(explicit_path)
+    if in_exp != nil
+      return in_exp
+    end
+  end
+
+  roots = Array[String].new()
+  e1 = env.get("DOTNET_ROOT")
+  if e1 != nil and e1.len > 0
+    roots.push(e1)
+  end
+  e2 = env.get("DOTNET_ROOT_X64")
+  if e2 != nil and e2.len > 0
+    roots.push(e2)
+  end
+  e3 = env.get("DOTNET_ROOT_ARM64")
+  if e3 != nil and e3.len > 0
+    roots.push(e3)
+  end
+
+  # Follow `dotnet` on PATH (works for user-local & custom SDK installs)
+  dn_opt = process.look_path("dotnet")
+  if dn_opt != nil
+    roots.push(path_dirname_cs(dn_opt))
+    rp_res = fs.realpath(dn_opt)
+    if rp_res.is_ok()
+      rp = rp_res.unwrap_or("")
+      if rp.len > 0
+        roots.push(path_dirname_cs(rp))
+      end
+    end
+  end
+
+  if Target.is_windows
+    roots.push("C:\\Program Files\\dotnet")
+    roots.push("C:\\Program Files (x86)\\dotnet")
+  else
+    home_opt = env.home_dir()
+    if home_opt != nil and home_opt.len > 0
+      roots.push(path_join_cs(home_opt, ".dotnet"))
+      roots.push(path_join_cs(path_join_cs(home_opt, ".local"), "opt/dotnet"))
+    end
+    roots.push("/usr/share/dotnet")
+    roots.push("/usr/lib/dotnet")
+    roots.push("/usr/local/share/dotnet")
+    roots.push("/opt/homebrew/share/dotnet")
+  end
+
+  ri: Usize = 0
+  while ri < roots.len
+    hit = find_hostfxr_in_root(roots[ri])
+    if hit != nil
+      return hit
+    end
+    ri += 1
+  end
+  nil
+end
+
+# ============================================================================
+# OS-Aware `char_t*` Encoding Helper (UTF-8 on POSIX, UTF-16LE on Windows)
+# ============================================================================
+
+priv class NativeCharBuf
+  utf8_s: String
+  utf16_u: Array[U16]
+
+  def initialize(@utf8_s: String)
+    if Target.is_windows
+      @utf16_u = utf16.encode_units(@utf8_s, true)
+    else
+      @utf16_u = Array[U16].new()
+    end
+  end
+
+  def ptr() -> Ptr[Void]
+    if Target.is_windows
+      return bitcast[Ptr[Void]](&@utf16_u[0])
+    end
+    bitcast[Ptr[Void]](@utf8_s.cstr)
+  end
+end
+
+# ============================================================================
+# DotNetHost: CoreCLR In-Process Host (`libhostfxr`)
+# ============================================================================
+
+class DotNetHost
+  fxr_lib: DynLib
+  fxr_path: String
+  host_handle: Ptr[Void]?
+  close_fn: HostfxrCloseFn?
+  load_and_get_fn: CoreClrLoadAndGetFn?
+  get_fn_ptr_fn: CoreClrGetFn?
+  load_asm_fn: CoreClrLoadAsmFn?
+  load_asm_bytes_fn: CoreClrLoadAsmBytesFn?
+
+  def initialize(
+    @fxr_lib: DynLib,
+    @fxr_path: String,
+    @host_handle: Ptr[Void]?,
+    @close_fn: HostfxrCloseFn?,
+    @load_and_get_fn: CoreClrLoadAndGetFn?,
+    @get_fn_ptr_fn: CoreClrGetFn?,
+    @load_asm_fn: CoreClrLoadAsmFn?,
+    @load_asm_bytes_fn: CoreClrLoadAsmBytesFn?
+  )
+  end
+
+  def is_open() -> Bool
+    @host_handle != nil
+  end
+
+  def load_assembly(assembly_path: String) -> Result[Bool, String]
+    f = @load_asm_fn
+    if f == nil
+      return Result[Bool, String].err("hl_interop/csharp: load_assembly delegate unavailable")
+    end
+    p_buf = NativeCharBuf.new(assembly_path)
+    rc = f(p_buf.ptr(), nil, nil)
+    if !status_is_ok(rc)
+      return Result[Bool, String].err("hl_interop/csharp: load_assembly('#{assembly_path}') failed: #{status_description(rc)}")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def load_assembly_bytes(dll_bytes: Slice[U8], pdb_bytes: Slice[U8]? = nil) -> Result[Bool, String]
+    f = @load_asm_bytes_fn
+    if f == nil
+      return Result[Bool, String].err("hl_interop/csharp: load_assembly_bytes delegate unavailable (requires .NET 8+)")
+    end
+    if dll_bytes.len == 0
+      return Result[Bool, String].err("hl_interop/csharp: assembly byte slice is empty")
+    end
+    asm_ptr = bitcast[Ptr[Void]](&dll_bytes[0])
+    sym_ptr: Ptr[Void]? = nil
+    sym_len: Usize = 0
+    if pdb_bytes != nil and pdb_bytes.len > 0
+      sym_ptr = bitcast[Ptr[Void]](&pdb_bytes[0])
+      sym_len = pdb_bytes.len
+    end
+    rc = f(asm_ptr, dll_bytes.len, sym_ptr, sym_len, nil, nil)
+    if !status_is_ok(rc)
+      return Result[Bool, String].err("hl_interop/csharp: load_assembly_bytes failed: #{status_description(rc)}")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  # Resolves a C# `[UnmanagedCallersOnly]` static method into a raw function pointer.
+  def load_unmanaged_raw(assembly_path: String, type_name: String, method_name: String) -> Result[Ptr[Void], String]
+    f = @load_and_get_fn
+    if f == nil
+      return Result[Ptr[Void], String].err("hl_interop/csharp: load_assembly_and_get_function_pointer delegate unavailable")
+    end
+    asm_b = NativeCharBuf.new(assembly_path)
+    ty_b = NativeCharBuf.new(type_name)
+    meth_b = NativeCharBuf.new(method_name)
+    out_ptr: Ptr[Void]? = nil
+    rc = f(asm_b.ptr(), ty_b.ptr(), meth_b.ptr(), unmanaged_callers_only_sentinel(), nil, &out_ptr)
+    if !status_is_ok(rc)
+      return Result[Ptr[Void], String].err("hl_interop/csharp: failed to bind '#{type_name}::#{method_name}': #{status_description(rc)}")
+    end
+    if out_ptr == nil
+      return Result[Ptr[Void], String].err("hl_interop/csharp: null pointer binding '#{type_name}::#{method_name}'")
+    end
+    Result[Ptr[Void], String].ok(out_ptr)
+  end
+
+  # Resolves a C# `[UnmanagedCallersOnly]` static method from an already-loaded assembly.
+  def get_unmanaged_raw(type_name: String, method_name: String) -> Result[Ptr[Void], String]
+    f = @get_fn_ptr_fn
+    if f == nil
+      return Result[Ptr[Void], String].err("hl_interop/csharp: get_function_pointer delegate unavailable")
+    end
+    ty_b = NativeCharBuf.new(type_name)
+    meth_b = NativeCharBuf.new(method_name)
+    out_ptr: Ptr[Void]? = nil
+    rc = f(ty_b.ptr(), meth_b.ptr(), unmanaged_callers_only_sentinel(), nil, nil, &out_ptr)
+    if !status_is_ok(rc)
+      return Result[Ptr[Void], String].err("hl_interop/csharp: failed to resolve '#{type_name}::#{method_name}': #{status_description(rc)}")
+    end
+    if out_ptr == nil
+      return Result[Ptr[Void], String].err("hl_interop/csharp: null pointer resolving '#{type_name}::#{method_name}'")
+    end
+    Result[Ptr[Void], String].ok(out_ptr)
+  end
+
+  # Resolves a standard .NET component entry point: `public static int Method(IntPtr arg, int argSize)`.
+  def load_component_entry(assembly_path: String, type_name: String, method_name: String) -> Result[CsComponentEntryFn, String]
+    f = @load_and_get_fn
+    if f == nil
+      return Result[CsComponentEntryFn, String].err("hl_interop/csharp: load_assembly_and_get_function_pointer delegate unavailable")
+    end
+    asm_b = NativeCharBuf.new(assembly_path)
+    ty_b = NativeCharBuf.new(type_name)
+    meth_b = NativeCharBuf.new(method_name)
+    out_ptr: Ptr[Void]? = nil
+    rc = f(asm_b.ptr(), ty_b.ptr(), meth_b.ptr(), nil, nil, &out_ptr)
+    if !status_is_ok(rc)
+      return Result[CsComponentEntryFn, String].err("hl_interop/csharp: failed to bind component entry '#{type_name}::#{method_name}': #{status_description(rc)}")
+    end
+    if out_ptr == nil
+      return Result[CsComponentEntryFn, String].err("hl_interop/csharp: null pointer binding component entry '#{type_name}::#{method_name}'")
+    end
+    Result[CsComponentEntryFn, String].ok(out_ptr.as_fn[CsComponentEntryFn]())
+  end
+
+  def close() -> Void
+    h = @host_handle
+    if h != nil
+      @host_handle = nil
+      cf = @close_fn
+      if cf != nil
+        _ = cf(h)
+      end
+    end
+  end
+end
+
+# Typed generic helpers for binding `[UnmanagedCallersOnly]` C# methods to H `Fn(...)` values.
+def load_unmanaged_fn[F](
+  host: DotNetHost,
+  assembly_path: String,
+  type_name: String,
+  method_name: String
+) -> Result[F, String]
+  p_res = host.load_unmanaged_raw(assembly_path, type_name, method_name)
+  if p_res.is_err()
+    return Result[F, String].err(p_res.err_val() ?? "failed to bind C# method")
+  end
+  p = p_res.ok()
+  if p == nil
+    return Result[F, String].err("null function pointer returned from CoreCLR")
+  end
+  Result[F, String].ok(p.as_fn[F]())
+end
+
+def get_unmanaged_fn[F](
+  host: DotNetHost,
+  type_name: String,
+  method_name: String
+) -> Result[F, String]
+  p_res = host.get_unmanaged_raw(type_name, method_name)
+  if p_res.is_err()
+    return Result[F, String].err(p_res.err_val() ?? "failed to resolve C# method")
+  end
+  p = p_res.ok()
+  if p == nil
+    return Result[F, String].err("null function pointer returned from CoreCLR")
+  end
+  Result[F, String].ok(p.as_fn[F]())
+end
+
+# Initializes CoreCLR in-process from a `.runtimeconfig.json` file.
+def host_from_runtime_config(config_path: String, explicit_hostfxr: String = "") -> Result[DotNetHost, String]
+  fxr_path_opt = find_hostfxr(explicit_hostfxr)
+  if fxr_path_opt == nil
+    return Result[DotNetHost, String].err("hl_interop/csharp: could not locate #{hostfxr_lib_filename()}; set DOTNET_ROOT or pass explicit_hostfxr")
+  end
+  fxr_path = fxr_path_opt
+  dl_opt = ffi.open(fxr_path, ffi.rtld_now)
+  if dl_opt == nil
+    return Result[DotNetHost, String].err("hl_interop/csharp: failed to load '#{fxr_path}': #{ffi.last_error()}")
+  end
+  dl = dl_opt
+
+  init_p = dl.sym("hostfxr_initialize_for_runtime_config")
+  get_del_p = dl.sym("hostfxr_get_runtime_delegate")
+  close_p = dl.sym("hostfxr_close")
+  if init_p == nil or get_del_p == nil or close_p == nil
+    return Result[DotNetHost, String].err("hl_interop/csharp: '#{fxr_path}' is missing required hostfxr exports")
+  end
+
+  init_fn = init_p.as_fn[HostfxrInitConfigFn]()
+  get_del_fn = get_del_p.as_fn[HostfxrGetDelegateFn]()
+  close_fn = close_p.as_fn[HostfxrCloseFn]()
+
+  cfg_buf = NativeCharBuf.new(config_path)
+  handle_opt: Ptr[Void]? = nil
+  rc = init_fn(cfg_buf.ptr(), nil, &handle_opt)
+  if !status_is_ok(rc)
+    return Result[DotNetHost, String].err("hl_interop/csharp: hostfxr_initialize_for_runtime_config('#{config_path}') failed: #{status_description(rc)}")
+  end
+  if handle_opt == nil
+    return Result[DotNetHost, String].err("hl_interop/csharp: hostfxr returned null handle for '#{config_path}'")
+  end
+  handle: Ptr[Void] = handle_opt
+
+  d_load_get_opt: Ptr[Void]? = nil
+  rc1 = get_del_fn(handle, hdt_load_assembly_and_get_function_pointer, &d_load_get_opt)
+  if !status_is_ok(rc1)
+    _ = close_fn(handle)
+    return Result[DotNetHost, String].err("hl_interop/csharp: failed to acquire load_assembly_and_get_function_pointer: #{status_description(rc1)}")
+  end
+  if d_load_get_opt == nil
+    _ = close_fn(handle)
+    return Result[DotNetHost, String].err("hl_interop/csharp: null load_assembly_and_get_function_pointer delegate")
+  end
+  d_load_get: Ptr[Void] = d_load_get_opt
+
+  d_get_fp: Ptr[Void]? = nil
+  _ = get_del_fn(handle, hdt_get_function_pointer, &d_get_fp)
+  d_load_asm: Ptr[Void]? = nil
+  _ = get_del_fn(handle, hdt_load_assembly, &d_load_asm)
+  d_load_bytes: Ptr[Void]? = nil
+  _ = get_del_fn(handle, hdt_load_assembly_bytes, &d_load_bytes)
+
+  f_load_get: CoreClrLoadAndGetFn? = d_load_get.as_fn[CoreClrLoadAndGetFn]()
+  f_get_fp: CoreClrGetFn? = nil
+  if d_get_fp != nil
+    f_get_fp = d_get_fp.as_fn[CoreClrGetFn]()
+  end
+  f_load_asm: CoreClrLoadAsmFn? = nil
+  if d_load_asm != nil
+    f_load_asm = d_load_asm.as_fn[CoreClrLoadAsmFn]()
+  end
+  f_load_bytes: CoreClrLoadAsmBytesFn? = nil
+  if d_load_bytes != nil
+    f_load_bytes = d_load_bytes.as_fn[CoreClrLoadAsmBytesFn]()
+  end
+
+  Result[DotNetHost, String].ok(
+    DotNetHost.new(dl, fxr_path, handle, close_fn, f_load_get, f_get_fp, f_load_asm, f_load_bytes)
+  )
+end
+
+# ============================================================================
+# NativeAotLib: Zero-HostFXR Loader for .NET NativeAOT Shared Libraries
+# ============================================================================
+
+struct NativeAotLib
+  lib: DynLib
+
+  @[nogc]
+  def is_open() -> Bool
+    @lib.is_open()
+  end
+
+  @[nogc]
+  def sym(entry_point: String) -> Ptr[Void]?
+    @lib.sym(entry_point)
+  end
+
+  @[nogc]
+  def sym_cstr(entry_point: Ptr[U8]) -> Ptr[Void]?
+    @lib.sym_cstr(entry_point)
+  end
+
+  @[nogc]
+  mut def close() -> Bool
+    @lib.close()
+  end
+end
+
+def open_native_aot(path: String) -> NativeAotLib?
+  dl = ffi.open(path, ffi.rtld_now)
+  if dl == nil
+    return nil
+  end
+  NativeAotLib.new(dl)
+end
+
+@[nogc]
+def open_native_aot_cstr(path: Ptr[U8]) -> NativeAotLib?
+  dl = ffi.open_cstr(path, ffi.rtld_now)
+  if dl == nil
+    return nil
+  end
+  NativeAotLib.new(dl)
+end
+
+@[nogc]
+def open_native_aot_self() -> NativeAotLib?
+  dl = ffi.open_self()
+  if dl == nil
+    return nil
+  end
+  NativeAotLib.new(dl)
+end
+
+@[nogc]
+def aot_fn_ptr[F](lib: NativeAotLib, entry_point: String) -> F?
+  p = lib.sym(entry_point)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end

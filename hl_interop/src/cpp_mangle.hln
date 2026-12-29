@@ -1,0 +1,1177 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H C++ symbol mangler (Itanium C++ ABI & MSVC C++ ABI) and readable
+# Itanium demangler. Automatically selects the host/target ABI via Target.
+
+import "std/str" as str
+
+enum CppAbi
+  auto_target
+  itanium
+  msvc
+end
+
+@[nogc]
+def resolve_abi(abi: CppAbi) -> CppAbi
+  if abi == CppAbi.itanium
+    return CppAbi.itanium
+  elsif abi == CppAbi.msvc
+    return CppAbi.msvc
+  end
+  if Target.is_windows and Target.abi == "msvc"
+    return CppAbi.msvc
+  end
+  CppAbi.itanium
+end
+
+enum CppTypeKind
+  void_k
+  bool_k
+  char_k
+  schar_k
+  uchar_k
+  short_k
+  ushort_k
+  int_k
+  uint_k
+  long_k
+  ulong_k
+  llong_k
+  ullong_k
+  float_k
+  double_k
+  ldouble_k
+  wchar_k
+  char16_k
+  char32_k
+  nullptr_k
+  ptr_k
+  lref_k
+  rref_k
+  named_k
+end
+
+class CppType
+  kind: CppTypeKind
+  inner: CppType?
+  qual_name: String
+  is_const: Bool
+
+  def initialize(@kind: CppTypeKind, @inner: CppType?, @qual_name: String, @is_const: Bool)
+  end
+
+  def with_const() -> CppType
+    CppType.new(@kind, @inner, @qual_name, true)
+  end
+end
+
+# Primitive C++ type constructors
+def ty_void() -> CppType
+  CppType.new(CppTypeKind.void_k, nil, "", false)
+end
+
+def ty_bool() -> CppType
+  CppType.new(CppTypeKind.bool_k, nil, "", false)
+end
+
+def ty_char() -> CppType
+  CppType.new(CppTypeKind.char_k, nil, "", false)
+end
+
+def ty_schar() -> CppType
+  CppType.new(CppTypeKind.schar_k, nil, "", false)
+end
+
+def ty_uchar() -> CppType
+  CppType.new(CppTypeKind.uchar_k, nil, "", false)
+end
+
+def ty_short() -> CppType
+  CppType.new(CppTypeKind.short_k, nil, "", false)
+end
+
+def ty_ushort() -> CppType
+  CppType.new(CppTypeKind.ushort_k, nil, "", false)
+end
+
+def ty_int() -> CppType
+  CppType.new(CppTypeKind.int_k, nil, "", false)
+end
+
+def ty_uint() -> CppType
+  CppType.new(CppTypeKind.uint_k, nil, "", false)
+end
+
+def ty_long() -> CppType
+  CppType.new(CppTypeKind.long_k, nil, "", false)
+end
+
+def ty_ulong() -> CppType
+  CppType.new(CppTypeKind.ulong_k, nil, "", false)
+end
+
+def ty_llong() -> CppType
+  CppType.new(CppTypeKind.llong_k, nil, "", false)
+end
+
+def ty_ullong() -> CppType
+  CppType.new(CppTypeKind.ullong_k, nil, "", false)
+end
+
+def ty_float() -> CppType
+  CppType.new(CppTypeKind.float_k, nil, "", false)
+end
+
+def ty_double() -> CppType
+  CppType.new(CppTypeKind.double_k, nil, "", false)
+end
+
+def ty_ldouble() -> CppType
+  CppType.new(CppTypeKind.ldouble_k, nil, "", false)
+end
+
+def ty_wchar() -> CppType
+  CppType.new(CppTypeKind.wchar_k, nil, "", false)
+end
+
+def ty_char16() -> CppType
+  CppType.new(CppTypeKind.char16_k, nil, "", false)
+end
+
+def ty_char32() -> CppType
+  CppType.new(CppTypeKind.char32_k, nil, "", false)
+end
+
+def ty_nullptr() -> CppType
+  CppType.new(CppTypeKind.nullptr_k, nil, "", false)
+end
+
+def ty_ptr(inner: CppType, is_const: Bool = false) -> CppType
+  CppType.new(CppTypeKind.ptr_k, inner, "", is_const)
+end
+
+def ty_const_ptr(inner: CppType) -> CppType
+  CppType.new(CppTypeKind.ptr_k, inner.with_const(), "", false)
+end
+
+def ty_lref(inner: CppType) -> CppType
+  CppType.new(CppTypeKind.lref_k, inner, "", false)
+end
+
+def ty_const_lref(inner: CppType) -> CppType
+  CppType.new(CppTypeKind.lref_k, inner.with_const(), "", false)
+end
+
+def ty_rref(inner: CppType) -> CppType
+  CppType.new(CppTypeKind.rref_k, inner, "", false)
+end
+
+def ty_named(qual_name: String, is_const: Bool = false) -> CppType
+  CppType.new(CppTypeKind.named_k, nil, qual_name, is_const)
+end
+
+# Fixed-width integer aliases matching common LP64/LLP64 C++ ABIs.
+def ty_i8() -> CppType
+  ty_schar()
+end
+
+def ty_u8() -> CppType
+  ty_uchar()
+end
+
+def ty_i16() -> CppType
+  ty_short()
+end
+
+def ty_u16() -> CppType
+  ty_ushort()
+end
+
+def ty_i32() -> CppType
+  ty_int()
+end
+
+def ty_u32() -> CppType
+  ty_uint()
+end
+
+def ty_i64(abi: CppAbi = CppAbi.auto_target) -> CppType
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc or Target.is_windows or Target.ptr_bits == 32
+    return ty_llong()
+  end
+  ty_long()
+end
+
+def ty_u64(abi: CppAbi = CppAbi.auto_target) -> CppType
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc or Target.is_windows or Target.ptr_bits == 32
+    return ty_ullong()
+  end
+  ty_ulong()
+end
+
+def ty_usize(abi: CppAbi = CppAbi.auto_target) -> CppType
+  if Target.ptr_bits == 32
+    return ty_uint()
+  end
+  ty_u64(abi)
+end
+
+# ============================================================================
+# Shared string splitting helpers
+# ============================================================================
+
+priv def split_cpp_qual(qual: String) -> Array[String]
+  out = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < qual.len
+    if qual[i] == ':' and i + 1 < qual.len and qual[i + 1] == ':'
+      if i > start
+        out.push(qual.slice(start, i).to_string)
+      end
+      i += 2
+      start = i
+      next
+    end
+    i += 1
+  end
+  if start < qual.len
+    out.push(qual.slice(start, qual.len).to_string)
+  end
+  out
+end
+
+priv def base36_digit(n: Usize) -> String
+  if n < 10
+    return "#{n}"
+  end
+  b = (65 + (n - 10)).to_u8
+  String.from_bytes(&b, 1)
+end
+
+priv def encode_sub_seq_id(idx: Usize) -> String
+  if idx == 0
+    return "S_"
+  end
+  v = idx - 1
+  digits = Array[String].new()
+  if v == 0
+    digits.push("0")
+  else
+    while v > 0
+      digits.push(base36_digit(v % 36))
+      v /= 36
+    end
+  end
+  res = "S"
+  k = digits.len
+  while k > 0
+    k -= 1
+    res = "#{res}#{digits[k]}"
+  end
+  "#{res}_"
+end
+
+priv def itanium_source_name(seg: String) -> String
+  "#{seg.len}#{seg}"
+end
+
+# ============================================================================
+# Itanium C++ ABI Mangler
+# ============================================================================
+
+priv class ItaniumSubTable
+  entries: Array[String]
+
+  def initialize()
+    @entries = Array[String].new()
+  end
+
+  def find(key: String) -> I64
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i] == key
+        return i.to_i64
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def add(key: String) -> Void
+    if self.find(key) < 0
+      @entries.push(key)
+    end
+  end
+end
+
+priv def itanium_builtin_code(k: CppTypeKind) -> String
+  match k
+  when .void_k
+    "v"
+  when .bool_k
+    "b"
+  when .char_k
+    "c"
+  when .schar_k
+    "a"
+  when .uchar_k
+    "h"
+  when .short_k
+    "s"
+  when .ushort_k
+    "t"
+  when .int_k
+    "i"
+  when .uint_k
+    "j"
+  when .long_k
+    "l"
+  when .ulong_k
+    "m"
+  when .llong_k
+    "x"
+  when .ullong_k
+    "y"
+  when .float_k
+    "f"
+  when .double_k
+    "d"
+  when .ldouble_k
+    "e"
+  when .wchar_k
+    "w"
+  when .char16_k
+    "Ds"
+  when .char32_k
+    "Di"
+  when .nullptr_k
+    "Dn"
+  else
+    ""
+  end
+end
+
+priv def itanium_mangle_named_type(qual: String, subs: ItaniumSubTable) -> String
+  segs = split_cpp_qual(qual)
+  if segs.len == 0
+    return "0"
+  end
+  if segs.len == 1
+    key = "N:#{segs[0]}"
+    hit = subs.find(key)
+    if hit >= 0
+      return encode_sub_seq_id(hit.to_usize)
+    end
+    subs.add(key)
+    return itanium_source_name(segs[0])
+  end
+
+  # Check full substitution first
+  full_key = "N:#{qual}"
+  fhit = subs.find(full_key)
+  if fhit >= 0
+    return encode_sub_seq_id(fhit.to_usize)
+  end
+
+  # Find longest matching prefix in substitution table
+  out = "N"
+  start_idx: Usize = 0
+  if segs[0] == "std"
+    out = "#{out}St"
+    start_idx = 1
+  end
+
+  # Check deeper prefix substitutions
+  prefix = ""
+  best_idx: Usize = start_idx
+  best_sub = ""
+  pi: Usize = 0
+  while pi < segs.len
+    if pi == 0
+      prefix = segs[0]
+    else
+      prefix = "#{prefix}::#{segs[pi]}"
+    end
+    ph = subs.find("N:#{prefix}")
+    if ph >= 0 and pi + 1 > best_idx
+      best_idx = pi + 1
+      best_sub = encode_sub_seq_id(ph.to_usize)
+    end
+    pi += 1
+  end
+  if best_sub.len > 0
+    out = "N#{best_sub}"
+    start_idx = best_idx
+  end
+
+  # Emit remaining segments and record each prefix in substitution table
+  cur_prefix = ""
+  ci: Usize = 0
+  while ci < start_idx
+    if ci == 0
+      cur_prefix = segs[0]
+    else
+      cur_prefix = "#{cur_prefix}::#{segs[ci]}"
+    end
+    ci += 1
+  end
+  si = start_idx
+  while si < segs.len
+    if cur_prefix.len == 0
+      cur_prefix = segs[si]
+    else
+      cur_prefix = "#{cur_prefix}::#{segs[si]}"
+    end
+    out = "#{out}#{itanium_source_name(segs[si])}"
+    if !(si == 0 and segs[0] == "std")
+      subs.add("N:#{cur_prefix}")
+    end
+    si += 1
+  end
+  "#{out}E"
+end
+
+priv def itanium_type_key(ty: CppType) -> String
+  pfx = ""
+  if ty.is_const
+    pfx = "K:"
+  end
+  match ty.kind
+  when .ptr_k
+    inn = ty.inner
+    if inn != nil
+      return "#{pfx}P(#{itanium_type_key(inn)})"
+    end
+    "#{pfx}P(v)"
+  when .lref_k
+    inn = ty.inner
+    if inn != nil
+      return "#{pfx}R(#{itanium_type_key(inn)})"
+    end
+    "#{pfx}R(v)"
+  when .rref_k
+    inn = ty.inner
+    if inn != nil
+      return "#{pfx}O(#{itanium_type_key(inn)})"
+    end
+    "#{pfx}O(v)"
+  when .named_k
+    "#{pfx}N:#{ty.qual_name}"
+  else
+    "#{pfx}B:#{itanium_builtin_code(ty.kind)}"
+  end
+end
+
+priv def itanium_mangle_type(ty: CppType, subs: ItaniumSubTable) -> String
+  # Check full qualified type in substitution table (compound or const-qualified)
+  is_builtin = ty.kind != CppTypeKind.ptr_k and ty.kind != CppTypeKind.lref_k and ty.kind != CppTypeKind.rref_k and ty.kind != CppTypeKind.named_k
+  if is_builtin and !ty.is_const
+    return itanium_builtin_code(ty.kind)
+  end
+
+  full_key = itanium_type_key(ty)
+  hit = subs.find(full_key)
+  if hit >= 0
+    return encode_sub_seq_id(hit.to_usize)
+  end
+
+  if ty.is_const
+    unqual = CppType.new(ty.kind, ty.inner, ty.qual_name, false)
+    inner_s = itanium_mangle_type(unqual, subs)
+    res = "K#{inner_s}"
+    subs.add(full_key)
+    return res
+  end
+
+  match ty.kind
+  when .ptr_k
+    inn = ty.inner
+    inner_s = "v"
+    if inn != nil
+      inner_s = itanium_mangle_type(inn, subs)
+    end
+    res = "P#{inner_s}"
+    subs.add(full_key)
+    res
+  when .lref_k
+    inn = ty.inner
+    inner_s = "v"
+    if inn != nil
+      inner_s = itanium_mangle_type(inn, subs)
+    end
+    res = "R#{inner_s}"
+    subs.add(full_key)
+    res
+  when .rref_k
+    inn = ty.inner
+    inner_s = "v"
+    if inn != nil
+      inner_s = itanium_mangle_type(inn, subs)
+    end
+    res = "O#{inner_s}"
+    subs.add(full_key)
+    res
+  when .named_k
+    itanium_mangle_named_type(ty.qual_name, subs)
+  else
+    itanium_builtin_code(ty.kind)
+  end
+end
+
+priv def itanium_mangle_params(params: Array[CppType], subs: ItaniumSubTable) -> String
+  if params.len == 0
+    return "v"
+  end
+  out = ""
+  i: Usize = 0
+  while i < params.len
+    out = "#{out}#{itanium_mangle_type(params[i], subs)}"
+    i += 1
+  end
+  out
+end
+
+priv def itanium_mangle_nested_entity(
+  prefix_segs: Array[String],
+  final_encoded: String,
+  is_const: Bool,
+  params: Array[CppType]
+) -> String
+  subs = ItaniumSubTable.new()
+  out = "_ZN"
+  if is_const
+    out = "#{out}K"
+  end
+  cur_prefix = ""
+  i: Usize = 0
+  while i < prefix_segs.len
+    seg = prefix_segs[i]
+    if i == 0
+      cur_prefix = seg
+    else
+      cur_prefix = "#{cur_prefix}::#{seg}"
+    end
+    if i == 0 and seg == "std"
+      out = "#{out}St"
+    else
+      out = "#{out}#{itanium_source_name(seg)}"
+      subs.add("N:#{cur_prefix}")
+    end
+    i += 1
+  end
+  out = "#{out}#{final_encoded}E"
+  p_s = itanium_mangle_params(params, subs)
+  "#{out}#{p_s}"
+end
+
+priv def itanium_mangle_free_fn(qual_name: String, params: Array[CppType]) -> String
+  segs = split_cpp_qual(qual_name)
+  if segs.len == 0
+    return ""
+  end
+  if segs.len == 1
+    subs = ItaniumSubTable.new()
+    p_s = itanium_mangle_params(params, subs)
+    return "_Z#{itanium_source_name(segs[0])}#{p_s}"
+  end
+  prefix = Array[String].new()
+  i: Usize = 0
+  while i + 1 < segs.len
+    prefix.push(segs[i])
+    i += 1
+  end
+  last = segs[segs.len - 1]
+  itanium_mangle_nested_entity(prefix, itanium_source_name(last), false, params)
+end
+
+priv def itanium_mangle_method(class_qual: String, method: String, params: Array[CppType], is_const: Bool) -> String
+  segs = split_cpp_qual(class_qual)
+  if segs.len == 0
+    return ""
+  end
+  itanium_mangle_nested_entity(segs, itanium_source_name(method), is_const, params)
+end
+
+priv def itanium_mangle_ctor(class_qual: String, params: Array[CppType], base_ctor: Bool) -> String
+  segs = split_cpp_qual(class_qual)
+  if segs.len == 0
+    return ""
+  end
+  tag = "C1"
+  if base_ctor
+    tag = "C2"
+  end
+  itanium_mangle_nested_entity(segs, tag, false, params)
+end
+
+priv def itanium_mangle_dtor(class_qual: String, deleting: Bool) -> String
+  segs = split_cpp_qual(class_qual)
+  if segs.len == 0
+    return ""
+  end
+  tag = "D1"
+  if deleting
+    tag = "D0"
+  end
+  itanium_mangle_nested_entity(segs, tag, false, Array[CppType].new())
+end
+
+# ============================================================================
+# MSVC C++ ABI Mangler (x64 & x86)
+# ============================================================================
+
+priv def msvc_qual_rev(qual: String) -> String
+  segs = split_cpp_qual(qual)
+  out = ""
+  i = segs.len
+  while i > 0
+    i -= 1
+    out = "#{out}#{segs[i]}@"
+  end
+  out
+end
+
+priv def msvc_mangle_type(ty: CppType, is_64: Bool) -> String
+  p64 = ""
+  if is_64
+    p64 = "E"
+  end
+  match ty.kind
+  when .void_k
+    "X"
+  when .bool_k
+    "_N"
+  when .char_k
+    "D"
+  when .schar_k
+    "C"
+  when .uchar_k
+    "E"
+  when .short_k
+    "F"
+  when .ushort_k
+    "G"
+  when .int_k
+    "H"
+  when .uint_k
+    "I"
+  when .long_k
+    "J"
+  when .ulong_k
+    "K"
+  when .llong_k
+    "_J"
+  when .ullong_k
+    "_K"
+  when .float_k
+    "M"
+  when .double_k
+    "N"
+  when .ldouble_k
+    "O"
+  when .wchar_k
+    "_W"
+  when .char16_k
+    "_S"
+  when .char32_k
+    "_U"
+  when .nullptr_k
+    "$$T"
+  when .ptr_k
+    inn = ty.inner
+    if inn == nil
+      return "P#{p64}AX"
+    end
+    cv = "A"
+    if inn.is_const
+      cv = "B"
+    end
+    unqual = CppType.new(inn.kind, inn.inner, inn.qual_name, false)
+    "P#{p64}#{cv}#{msvc_mangle_type(unqual, is_64)}"
+  when .lref_k
+    inn = ty.inner
+    if inn == nil
+      return "A#{p64}AX"
+    end
+    cv = "A"
+    if inn.is_const
+      cv = "B"
+    end
+    unqual = CppType.new(inn.kind, inn.inner, inn.qual_name, false)
+    "A#{p64}#{cv}#{msvc_mangle_type(unqual, is_64)}"
+  when .rref_k
+    inn = ty.inner
+    if inn == nil
+      return "$$Q#{p64}AX"
+    end
+    cv = "A"
+    if inn.is_const
+      cv = "B"
+    end
+    unqual = CppType.new(inn.kind, inn.inner, inn.qual_name, false)
+    "$$Q#{p64}#{cv}#{msvc_mangle_type(unqual, is_64)}"
+  when .named_k
+    "V#{msvc_qual_rev(ty.qual_name)}@"
+  end
+end
+
+priv def msvc_mangle_params(params: Array[CppType], is_64: Bool) -> String
+  if params.len == 0
+    return "XZ"
+  end
+  out = ""
+  i: Usize = 0
+  while i < params.len
+    out = "#{out}#{msvc_mangle_type(params[i], is_64)}"
+    i += 1
+  end
+  "#{out}@Z"
+end
+
+priv def msvc_mangle_free_fn(qual_name: String, params: Array[CppType], ret: CppType, is_64: Bool) -> String
+  "?#{msvc_qual_rev(qual_name)}@YA#{msvc_mangle_type(ret, is_64)}#{msvc_mangle_params(params, is_64)}"
+end
+
+priv def msvc_mangle_method(class_qual: String, method: String, params: Array[CppType], is_const: Bool, ret: CppType, is_64: Bool) -> String
+  # Public non-static member function:
+  # x64: QEAA (non-const) / QEBA (const); x86 thiscall: QAE (non-const) / QBE (const)
+  acc = "QEAA"
+  if is_64
+    if is_const
+      acc = "QEBA"
+    end
+  else
+    acc = "QAE"
+    if is_const
+      acc = "QBE"
+    end
+  end
+  "?#{method}@#{msvc_qual_rev(class_qual)}@#{acc}#{msvc_mangle_type(ret, is_64)}#{msvc_mangle_params(params, is_64)}"
+end
+
+priv def msvc_mangle_ctor(class_qual: String, params: Array[CppType], is_64: Bool) -> String
+  acc = "QEAA"
+  if !is_64
+    acc = "QAE"
+  end
+  "??0#{msvc_qual_rev(class_qual)}@#{acc}@#{msvc_mangle_params(params, is_64)}"
+end
+
+priv def msvc_mangle_dtor(class_qual: String, is_64: Bool) -> String
+  acc = "QEAA"
+  if !is_64
+    acc = "QAE"
+  end
+  "??1#{msvc_qual_rev(class_qual)}@#{acc}@XZ"
+end
+
+# ============================================================================
+# Public Mangling Entry Points
+# ============================================================================
+
+def mangle_free_fn(
+  qual_name: String,
+  params: Array[CppType],
+  ret: CppType = ty_void(),
+  abi: CppAbi = CppAbi.auto_target
+) -> String
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc
+    return msvc_mangle_free_fn(qual_name, params, ret, Target.ptr_bits == 64)
+  end
+  itanium_mangle_free_fn(qual_name, params)
+end
+
+def mangle_method(
+  class_qual: String,
+  method: String,
+  params: Array[CppType],
+  is_const: Bool = false,
+  ret: CppType = ty_void(),
+  abi: CppAbi = CppAbi.auto_target
+) -> String
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc
+    return msvc_mangle_method(class_qual, method, params, is_const, ret, Target.ptr_bits == 64)
+  end
+  itanium_mangle_method(class_qual, method, params, is_const)
+end
+
+def mangle_ctor(
+  class_qual: String,
+  params: Array[CppType],
+  abi: CppAbi = CppAbi.auto_target
+) -> String
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc
+    return msvc_mangle_ctor(class_qual, params, Target.ptr_bits == 64)
+  end
+  itanium_mangle_ctor(class_qual, params, false)
+end
+
+def mangle_dtor(
+  class_qual: String,
+  deleting: Bool = false,
+  abi: CppAbi = CppAbi.auto_target
+) -> String
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc
+    return msvc_mangle_dtor(class_qual, Target.ptr_bits == 64)
+  end
+  itanium_mangle_dtor(class_qual, deleting)
+end
+
+def mangle_operator_new(abi: CppAbi = CppAbi.auto_target) -> String
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc
+    if Target.ptr_bits == 64
+      return "??2@YAPEAX_K@Z"
+    end
+    return "??2@YAPAXI@Z"
+  end
+  if Target.ptr_bits == 64
+    return "_Znwm"
+  end
+  "_Znwj"
+end
+
+def mangle_operator_delete(abi: CppAbi = CppAbi.auto_target) -> String
+  eff = resolve_abi(abi)
+  if eff == CppAbi.msvc
+    if Target.ptr_bits == 64
+      return "??3@YAXPEAX@Z"
+    end
+    return "??3@YAXPAX@Z"
+  end
+  "_ZdlPv"
+end
+
+# ============================================================================
+# Readable Itanium C++ Demangler (for diagnostics & inspection)
+# ============================================================================
+
+priv class ItaniumDemangler
+  s: String
+  pos: Usize
+  subs: Array[String]
+  ok: Bool
+
+  def initialize(@s: String)
+    @pos = 0
+    @subs = Array[String].new()
+    @ok = true
+  end
+
+  def eof() -> Bool
+    @pos >= @s.len
+  end
+
+  def peek() -> U8
+    if @pos >= @s.len
+      return 0
+    end
+    @s[@pos]
+  end
+
+  def read_uint() -> Usize?
+    if self.eof()
+      return nil
+    end
+    c0 = self.peek()
+    if c0 < '0' or c0 > '9'
+      return nil
+    end
+    val: Usize = 0
+    while !self.eof()
+      c = self.peek()
+      if c < '0' or c > '9'
+        break
+      end
+      val = val * 10 + (c - '0').to_usize
+      @pos += 1
+    end
+    val
+  end
+
+  def read_source_name() -> String?
+    len_opt = self.read_uint()
+    if len_opt == nil
+      return nil
+    end
+    n = len_opt
+    if @pos + n > @s.len
+      @ok = false
+      return nil
+    end
+    out = @s.slice(@pos, @pos + n).to_string
+    @pos += n
+    out
+  end
+
+  def read_sub() -> String?
+    if self.peek() != 'S'
+      return nil
+    end
+    @pos += 1
+    if !self.eof() and self.peek() == 't'
+      @pos += 1
+      return "std"
+    end
+    if !self.eof() and self.peek() == '_'
+      @pos += 1
+      if @subs.len > 0
+        return @subs[0]
+      end
+      return "S_"
+    end
+    idx: Usize = 0
+    while !self.eof() and self.peek() != '_'
+      c = self.peek()
+      if c >= '0' and c <= '9'
+        idx = idx * 36 + (c - '0').to_usize
+      elsif c >= 'A' and c <= 'Z'
+        idx = idx * 36 + (10 + (c - 'A').to_usize)
+      else
+        @ok = false
+        return nil
+      end
+      @pos += 1
+    end
+    if !self.eof() and self.peek() == '_'
+      @pos += 1
+    end
+    real_idx = idx + 1
+    if real_idx < @subs.len
+      return @subs[real_idx]
+    end
+    "S#{idx}_"
+  end
+
+  def read_nested_name(out_is_const: Ptr[Bool]) -> String
+    # Expects 'N' already consumed
+    if !self.eof() and self.peek() == 'K'
+      out_is_const.* = true
+      @pos += 1
+    end
+    parts = Array[String].new()
+    prefix = ""
+    while !self.eof() and self.peek() != 'E'
+      c = self.peek()
+      seg = ""
+      if c == 'S'
+        s_opt = self.read_sub()
+        if s_opt == nil
+          @ok = false
+          break
+        end
+        seg = s_opt
+      elsif c == 'C' and @pos + 1 < @s.len and (@s[@pos + 1] == '1' or @s[@pos + 1] == '2' or @s[@pos + 1] == '3')
+        @pos += 2
+        if parts.len > 0
+          seg = parts[parts.len - 1]
+        else
+          seg = "<ctor>"
+        end
+      elsif c == 'D' and @pos + 1 < @s.len and (@s[@pos + 1] == '0' or @s[@pos + 1] == '1' or @s[@pos + 1] == '2')
+        @pos += 2
+        if parts.len > 0
+          seg = "~#{parts[parts.len - 1]}"
+        else
+          seg = "~<dtor>"
+        end
+      else
+        sn_opt = self.read_source_name()
+        if sn_opt == nil
+          @ok = false
+          break
+        end
+        seg = sn_opt
+      end
+      parts.push(seg)
+      if prefix.len == 0
+        prefix = seg
+      else
+        prefix = "#{prefix}::#{seg}"
+      end
+      if !self.eof() and self.peek() != 'E' and prefix != "std"
+        @subs.push(prefix)
+      end
+    end
+    if !self.eof() and self.peek() == 'E'
+      @pos += 1
+    end
+    prefix
+  end
+
+  def read_type() -> String?
+    if self.eof()
+      return nil
+    end
+    c = self.peek()
+    if c == 'K'
+      @pos += 1
+      inn = self.read_type()
+      if inn == nil
+        return nil
+      end
+      res = "const #{inn}"
+      @subs.push(res)
+      return res
+    elsif c == 'P'
+      @pos += 1
+      inn = self.read_type()
+      if inn == nil
+        return nil
+      end
+      res = "#{inn}*"
+      @subs.push(res)
+      return res
+    elsif c == 'R'
+      @pos += 1
+      inn = self.read_type()
+      if inn == nil
+        return nil
+      end
+      res = "#{inn}&"
+      @subs.push(res)
+      return res
+    elsif c == 'O'
+      @pos += 1
+      inn = self.read_type()
+      if inn == nil
+        return nil
+      end
+      res = "#{inn}&&"
+      @subs.push(res)
+      return res
+    elsif c == 'N'
+      @pos += 1
+      dummy_const = false
+      res = self.read_nested_name(&dummy_const)
+      @subs.push(res)
+      return res
+    elsif c == 'S'
+      return self.read_sub()
+    elsif c >= '0' and c <= '9'
+      sn = self.read_source_name()
+      if sn != nil
+        @subs.push(sn)
+      end
+      return sn
+    elsif c == 'D' and @pos + 1 < @s.len
+      c2 = @s[@pos + 1]
+      @pos += 2
+      if c2 == 's'
+        return "char16_t"
+      elsif c2 == 'i'
+        return "char32_t"
+      elsif c2 == 'n'
+        return "std::nullptr_t"
+      end
+      return nil
+    end
+    @pos += 1
+    if c == 'v'
+      "void"
+    elsif c == 'b'
+      "bool"
+    elsif c == 'c'
+      "char"
+    elsif c == 'a'
+      "signed char"
+    elsif c == 'h'
+      "unsigned char"
+    elsif c == 's'
+      "short"
+    elsif c == 't'
+      "unsigned short"
+    elsif c == 'i'
+      "int"
+    elsif c == 'j'
+      "unsigned int"
+    elsif c == 'l'
+      "long"
+    elsif c == 'm'
+      "unsigned long"
+    elsif c == 'x'
+      "long long"
+    elsif c == 'y'
+      "unsigned long long"
+    elsif c == 'f'
+      "float"
+    elsif c == 'd'
+      "double"
+    elsif c == 'e'
+      "long double"
+    elsif c == 'w'
+      "wchar_t"
+    else
+      @ok = false
+      nil
+    end
+  end
+end
+
+def demangle_itanium(sym: String) -> String
+  if sym.len < 3 or sym[0] != '_' or sym[1] != 'Z'
+    return sym
+  end
+  if sym == "_Znwm"
+    return "operator new(unsigned long)"
+  elsif sym == "_Znwj"
+    return "operator new(unsigned int)"
+  elsif sym == "_ZdlPv"
+    return "operator delete(void*)"
+  elsif sym == "_ZdlPvm"
+    return "operator delete(void*, unsigned long)"
+  end
+  d = ItaniumDemangler.new(sym)
+  d.pos = 2
+  is_const = false
+  name = ""
+  if d.peek() == 'N'
+    d.pos += 1
+    name = d.read_nested_name(&is_const)
+  else
+    sn = d.read_source_name()
+    if sn == nil
+      return sym
+    end
+    name = sn
+  end
+  if !d.ok
+    return sym
+  end
+  params = Array[String].new()
+  while !d.eof() and d.ok
+    pt = d.read_type()
+    if pt == nil
+      break
+    end
+    params.push(pt)
+  end
+  if !d.ok
+    return sym
+  end
+  ps = ""
+  if params.len == 1 and params[0] == "void"
+    ps = ""
+  else
+    pi: Usize = 0
+    while pi < params.len
+      if pi > 0
+        ps = "#{ps}, "
+      end
+      ps = "#{ps}#{params[pi]}"
+      pi += 1
+    end
+  end
+  if is_const
+    return "#{name}(#{ps}) const"
+  end
+  "#{name}(#{ps})"
+end

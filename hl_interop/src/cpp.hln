@@ -1,0 +1,530 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Runtime C++ ABI bridge over `std/ffi`:
+# - CppLib: resolves raw, namespaced, overloaded, member, ctor/dtor, and
+#   operator new/delete symbols via Itanium or MSVC mangling.
+# - CppObject: direct single-inheritance/abstract C++ vtable slot dispatch.
+# - CppBox: operator new + ctor + dtor + operator delete lifecycle wrapper.
+# - Zero-copy read-only STL views: CppStringView, CppSpan[T], CppStdVector[T],
+#   CppStdStringLibstdcxx (GCC ABI11), CppStdStringLibcxx (Clang libc++),
+#   and CppStdStringMsvc (MSVC STL).
+
+import "std/ffi" as ffi
+import "cpp_mangle" as mangle
+
+@[repr(C)]
+priv struct RawSliceCpp[T]
+  ptr: Ptr[T]
+  len: Usize
+end
+
+@[nogc]
+priv def make_slice_cpp[T](p: Ptr[T], n: Usize) -> Slice[T]
+  bitcast[Slice[T]](RawSliceCpp[T].new(p, n))
+end
+
+# ============================================================================
+# CppLib: Dynamic / Self-Process C++ Symbol Resolver
+# ============================================================================
+
+struct CppLib
+  lib: DynLib
+  abi: CppAbi
+
+  @[nogc]
+  def is_open() -> Bool
+    @lib.is_open()
+  end
+
+  @[nogc]
+  def sym_raw_cstr(sym: Ptr[U8]) -> Ptr[Void]?
+    @lib.sym_cstr(sym)
+  end
+
+  @[nogc]
+  def sym_raw(sym: String) -> Ptr[Void]?
+    @lib.sym(sym)
+  end
+
+  def sym_free(
+    qual_name: String,
+    params: Array[CppType],
+    ret: CppType = mangle.ty_void()
+  ) -> Ptr[Void]?
+    s = mangle.mangle_free_fn(qual_name, params, ret, @abi)
+    @lib.sym(s)
+  end
+
+  def sym_method(
+    class_qual: String,
+    method: String,
+    params: Array[CppType],
+    is_const: Bool = false,
+    ret: CppType = mangle.ty_void()
+  ) -> Ptr[Void]?
+    s = mangle.mangle_method(class_qual, method, params, is_const, ret, @abi)
+    @lib.sym(s)
+  end
+
+  def sym_ctor(class_qual: String, params: Array[CppType]) -> Ptr[Void]?
+    s = mangle.mangle_ctor(class_qual, params, @abi)
+    @lib.sym(s)
+  end
+
+  def sym_dtor(class_qual: String, deleting: Bool = false) -> Ptr[Void]?
+    s = mangle.mangle_dtor(class_qual, deleting, @abi)
+    @lib.sym(s)
+  end
+
+  def sym_operator_new() -> Ptr[Void]?
+    @lib.sym(mangle.mangle_operator_new(@abi))
+  end
+
+  def sym_operator_delete() -> Ptr[Void]?
+    @lib.sym(mangle.mangle_operator_delete(@abi))
+  end
+
+  @[nogc]
+  mut def close() -> Bool
+    @lib.close()
+  end
+end
+
+@[nogc]
+def open_lib_cstr(path: Ptr[U8], abi: CppAbi = CppAbi.auto_target) -> CppLib?
+  dl = ffi.open_cstr(path, ffi.rtld_now)
+  if dl == nil
+    return nil
+  end
+  CppLib.new(dl, abi)
+end
+
+def open_lib(path: String, abi: CppAbi = CppAbi.auto_target) -> CppLib?
+  dl = ffi.open(path, ffi.rtld_now)
+  if dl == nil
+    return nil
+  end
+  CppLib.new(dl, abi)
+end
+
+@[nogc]
+def open_self(abi: CppAbi = CppAbi.auto_target) -> CppLib?
+  dl = ffi.open_self()
+  if dl == nil
+    return nil
+  end
+  CppLib.new(dl, abi)
+end
+
+# Generic function-pointer conversion helpers for resolved symbols.
+@[nogc]
+def fn_ptr_raw[F](lib: CppLib, sym: String) -> F?
+  p = lib.sym_raw(sym)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+def fn_ptr_free[F](
+  lib: CppLib,
+  qual_name: String,
+  params: Array[CppType],
+  ret: CppType = mangle.ty_void()
+) -> F?
+  p = lib.sym_free(qual_name, params, ret)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+def fn_ptr_method[F](
+  lib: CppLib,
+  class_qual: String,
+  method: String,
+  params: Array[CppType],
+  is_const: Bool = false,
+  ret: CppType = mangle.ty_void()
+) -> F?
+  p = lib.sym_method(class_qual, method, params, is_const, ret)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+def fn_ptr_ctor[F](lib: CppLib, class_qual: String, params: Array[CppType]) -> F?
+  p = lib.sym_ctor(class_qual, params)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+def fn_ptr_dtor[F](lib: CppLib, class_qual: String, deleting: Bool = false) -> F?
+  p = lib.sym_dtor(class_qual, deleting)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+# ============================================================================
+# CppObject: Direct Virtual Method (VTable) Dispatch
+# ============================================================================
+
+@[repr(C)]
+struct CppObject
+  raw: Ptr[Void]
+
+  @[nogc]
+  def vtable_ptr() -> Ptr[Ptr[Void]]
+    vp_slot = bitcast[Ptr[Ptr[Ptr[Void]]]](@raw)
+    vp_slot.*
+  end
+
+  @[nogc]
+  def vslot_raw(slot: Usize) -> Ptr[Void]
+    vt = self.vtable_ptr()
+    vt[slot]
+  end
+end
+
+@[nogc]
+def vslot_fn[F](obj: CppObject, slot: Usize) -> F
+  obj.vslot_raw(slot).as_fn[F]()
+end
+
+# ============================================================================
+# CppBox: RAII-style Lifecycle Helper for Heap-Allocated C++ Objects
+# ============================================================================
+
+struct CppBox
+  raw: Ptr[Void]?
+  dtor_fn: (@[nogc] Fn(Ptr[Void]) -> Void)?
+  delete_fn: (@[nogc] Fn(Ptr[Void]) -> Void)?
+
+  @[nogc]
+  def is_valid() -> Bool
+    @raw != nil
+  end
+
+  @[nogc]
+  def ptr() -> Ptr[Void]?
+    @raw
+  end
+
+  @[nogc]
+  def as_object() -> CppObject?
+    p = @raw
+    if p == nil
+      return nil
+    end
+    CppObject.new(p)
+  end
+
+  @[nogc]
+  mut def set_dtor(dtor: @[nogc] Fn(Ptr[Void]) -> Void) -> Void
+    @dtor_fn = dtor
+  end
+
+  @[nogc]
+  mut def destroy() -> Void
+    p = @raw
+    if p == nil
+      return
+    end
+    @raw = nil
+    d = @dtor_fn
+    if d != nil
+      d(p)
+    end
+    del = @delete_fn
+    if del != nil
+      del(p)
+    end
+  end
+end
+
+@[nogc]
+def box_alloc(
+  size: Usize,
+  op_new: @[nogc] Fn(Usize) -> Ptr[Void]?,
+  op_delete: @[nogc] Fn(Ptr[Void]) -> Void
+) -> CppBox?
+  p = op_new(size)
+  if p == nil
+    return nil
+  end
+  CppBox.new(p, nil, op_delete)
+end
+
+def box_alloc_from(lib: CppLib, size: Usize) -> CppBox?
+  new_p = lib.sym_operator_new()
+  del_p = lib.sym_operator_delete()
+  if new_p == nil or del_p == nil
+    return nil
+  end
+  op_new = new_p.as_fn[@[nogc] Fn(Usize) -> Ptr[Void]?]()
+  op_del = del_p.as_fn[@[nogc] Fn(Ptr[Void]) -> Void]()
+  box_alloc(size, op_new, op_del)
+end
+
+# ============================================================================
+# Zero-Copy Read-Only C++ STL Views
+# ============================================================================
+
+# Matches `std::string_view` on libstdc++, libc++, and MSVC STL (data, size).
+# Note: libstdc++ stores { size, ptr } whereas libc++ and MSVC store { ptr, size }.
+# Use CppStringViewLibstdcxx on GCC libstdc++ and CppStringView on libc++/MSVC.
+@[repr(C)]
+struct CppStringViewLibstdcxx
+  len: Usize
+  ptr: Ptr[U8]?
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0 or @ptr == nil
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[U8]
+    p = @ptr
+    if p == nil or @len == 0
+      return "".slice(0, 0)
+    end
+    make_slice_cpp[U8](p, @len)
+  end
+
+  def to_string() -> String
+    p = @ptr
+    if p == nil or @len == 0
+      return ""
+    end
+    String.from_bytes(p, @len)
+  end
+end
+
+@[repr(C)]
+struct CppStringView
+  ptr: Ptr[U8]?
+  len: Usize
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0 or @ptr == nil
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[U8]
+    p = @ptr
+    if p == nil or @len == 0
+      return "".slice(0, 0)
+    end
+    make_slice_cpp[U8](p, @len)
+  end
+
+  def to_string() -> String
+    p = @ptr
+    if p == nil or @len == 0
+      return ""
+    end
+    String.from_bytes(p, @len)
+  end
+end
+
+# Matches `std::span<T>` (dynamic extent: { ptr, len }) across libstdc++, libc++, MSVC.
+@[repr(C)]
+struct CppSpan[T]
+  ptr: Ptr[T]?
+  len: Usize
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0 or @ptr == nil
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[T]?
+    p = @ptr
+    if p == nil
+      return nil
+    end
+    make_slice_cpp[T](p, @len)
+  end
+end
+
+# Matches `std::vector<T>` ({ begin, end, cap_end }) across libstdc++, libc++, and MSVC STL.
+@[repr(C)]
+struct CppStdVector[T]
+  begin_ptr: Ptr[T]?
+  end_ptr: Ptr[T]?
+  cap_ptr: Ptr[T]?
+
+  @[nogc]
+  def len() -> Usize
+    b = @begin_ptr
+    e = @end_ptr
+    if b == nil or e == nil
+      return 0
+    end
+    ba = bitcast[Usize](b)
+    ea = bitcast[Usize](e)
+    if ea <= ba
+      return 0
+    end
+    (ea - ba) / sizeof[T]()
+  end
+
+  @[nogc]
+  def cap() -> Usize
+    b = @begin_ptr
+    c = @cap_ptr
+    if b == nil or c == nil
+      return 0
+    end
+    ba = bitcast[Usize](b)
+    ca = bitcast[Usize](c)
+    if ca <= ba
+      return 0
+    end
+    (ca - ba) / sizeof[T]()
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    self.len() == 0
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[T]?
+    b = @begin_ptr
+    if b == nil
+      return nil
+    end
+    make_slice_cpp[T](b, self.len())
+  end
+end
+
+# Matches GCC libstdc++ C++11 ABI `std::string` (32 bytes on 64-bit):
+#   struct _Alloc_hider { char* _M_p; };
+#   size_t _M_string_length;
+#   union { char _M_local_buf[16]; size_t _M_allocated_capacity; };
+@[repr(C)]
+struct CppStdStringLibstdcxx
+  ptr: Ptr[U8]?
+  len: Usize
+  local_buf: StaticArray[U8, 16]
+
+  @[nogc]
+  def is_empty() -> Bool
+    @len == 0 or @ptr == nil
+  end
+
+  @[nogc]
+  def as_slice() -> Slice[U8]
+    p = @ptr
+    if p == nil or @len == 0
+      return "".slice(0, 0)
+    end
+    make_slice_cpp[U8](p, @len)
+  end
+
+  def to_string() -> String
+    p = @ptr
+    if p == nil or @len == 0
+      return ""
+    end
+    String.from_bytes(p, @len)
+  end
+end
+
+# Matches Clang libc++ 64-bit little-endian `std::string` (24 bytes):
+#   Short mode (default ABI v1): (words[0] & 1) == 0 -> len = (byte0 >> 1), inline bytes at offset 1..22
+#   Long mode:                   (words[0] & 1) == 1 -> len = words[1], data ptr = words[2]
+@[repr(C)]
+struct CppStdStringLibcxx
+  words: StaticArray[U64, 3]
+
+  @[nogc]
+  def is_long() -> Bool
+    (@words[0] & 1) != 0
+  end
+
+  @[nogc]
+  def len() -> Usize
+    if self.is_long()
+      return @words[1].to_usize
+    end
+    ((@words[0] & 0xFF) >> 1).to_usize
+  end
+
+  @[nogc]
+  def data_ptr(self_ptr: Ptr[CppStdStringLibcxx]) -> Ptr[U8]?
+    if self.is_long()
+      raw = @words[2].to_usize
+      if raw == 0
+        return nil
+      end
+      return bitcast[Ptr[U8]](raw)
+    end
+    base = bitcast[Ptr[U8]](self_ptr)
+    &base[1]
+  end
+
+  def to_string(self_ptr: Ptr[CppStdStringLibcxx]) -> String
+    n = self.len()
+    if n == 0
+      return ""
+    end
+    p = self.data_ptr(self_ptr)
+    if p == nil
+      return ""
+    end
+    String.from_bytes(p, n)
+  end
+end
+
+# Matches MSVC STL 64-bit `std::string` (32 bytes):
+#   union { char _Buf[16]; char* _Ptr; };
+#   size_t _Mysize;
+#   size_t _Myres;  // < 16 => inline SSO in _Buf, >= 16 => heap pointer in _Ptr
+@[repr(C)]
+struct CppStdStringMsvc
+  buf_or_ptr: StaticArray[U8, 16]
+  len: Usize
+  res: Usize
+
+  @[nogc]
+  def is_sso() -> Bool
+    @res < 16
+  end
+
+  @[nogc]
+  def data_ptr(self_ptr: Ptr[CppStdStringMsvc]) -> Ptr[U8]?
+    if self.is_sso()
+      return bitcast[Ptr[U8]](self_ptr)
+    end
+    pp = bitcast[Ptr[Ptr[U8]?]](self_ptr)
+    pp.*
+  end
+
+  def to_string(self_ptr: Ptr[CppStdStringMsvc]) -> String
+    if @len == 0
+      return ""
+    end
+    p = self.data_ptr(self_ptr)
+    if p == nil
+      return ""
+    end
+    String.from_bytes(p, @len)
+  end
+end
+
+static_assert(sizeof[CppStringView]() == sizeof[Ptr[U8]]() + sizeof[Usize](), "CppStringView ABI size mismatch")
+static_assert(sizeof[CppStringViewLibstdcxx]() == sizeof[Ptr[U8]]() + sizeof[Usize](), "CppStringViewLibstdcxx ABI size mismatch")
+static_assert(sizeof[CppStdStringLibstdcxx]() == sizeof[Ptr[U8]]() + sizeof[Usize]() + 16, "CppStdStringLibstdcxx ABI size mismatch")
+static_assert(sizeof[CppStdStringLibcxx]() == 24, "CppStdStringLibcxx ABI size mismatch")
+static_assert(sizeof[CppStdStringMsvc]() == 16 + sizeof[Usize]() * 2, "CppStdStringMsvc ABI size mismatch")

@@ -1,0 +1,90 @@
+import "std/test" as t
+import "cpp_mangle" as m
+
+def test_itanium_free_functions() -> Void
+  p_empty = Array[CppType].new()
+  t.assert_eq_str(m.mangle_free_fn("ping", p_empty, m.ty_void(), CppAbi.itanium), "_Z4pingv", "itanium void free fn")
+
+  p_ii = [m.ty_int(), m.ty_int()]
+  t.assert_eq_str(m.mangle_free_fn("add", p_ii, m.ty_int(), CppAbi.itanium), "_Z3addii", "itanium add(int, int)")
+  t.assert_eq_str(m.mangle_free_fn("math::add", p_ii, m.ty_int(), CppAbi.itanium), "_ZN4math3addEii", "itanium math::add(int, int)")
+  t.assert_eq_str(m.mangle_free_fn("a::b::mul", [m.ty_double(), m.ty_double()], m.ty_double(), CppAbi.itanium), "_ZN1a1b3mulEdd", "itanium nested namespace")
+end
+
+def test_itanium_methods_ctors_dtors() -> Void
+  t.assert_eq_str(
+    m.mangle_method("geo::Vec2", "scale", [m.ty_double()], false, m.ty_void(), CppAbi.itanium),
+    "_ZN3geo4Vec25scaleEd",
+    "itanium non-const method"
+  )
+  t.assert_eq_str(
+    m.mangle_method("geo::Vec2", "length", Array[CppType].new(), true, m.ty_double(), CppAbi.itanium),
+    "_ZNK3geo4Vec26lengthEv",
+    "itanium const method"
+  )
+  t.assert_eq_str(
+    m.mangle_ctor("geo::Vec2", [m.ty_double(), m.ty_double()], CppAbi.itanium),
+    "_ZN3geo4Vec2C1Edd",
+    "itanium ctor C1"
+  )
+  t.assert_eq_str(
+    m.mangle_dtor("geo::Vec2", false, CppAbi.itanium),
+    "_ZN3geo4Vec2D1Ev",
+    "itanium dtor D1"
+  )
+  t.assert_eq_str(
+    m.mangle_dtor("geo::Vec2", true, CppAbi.itanium),
+    "_ZN3geo4Vec2D0Ev",
+    "itanium deleting dtor D0"
+  )
+end
+
+def test_itanium_substitutions_and_qualifiers() -> Void
+  vec_ty = m.ty_named("geo::Vec2")
+  # Two `const geo::Vec2&` parameters should compress the second via substitution
+  s = m.mangle_free_fn("dot", [m.ty_const_lref(vec_ty), m.ty_const_lref(vec_ty)], m.ty_double(), CppAbi.itanium)
+  t.assert_eq_str(s, "_Z3dotRKN3geo4Vec2ES2_", "itanium const-ref substitution compression")
+
+  # Member method taking `const geo::Vec2&` reuses the class prefix substitution `S0_`
+  s2 = m.mangle_method("geo::Vec2", "dot", [m.ty_const_lref(vec_ty)], true, m.ty_double(), CppAbi.itanium)
+  t.assert_eq_str(s2, "_ZNK3geo4Vec23dotERKS0_", "itanium class self-type substitution")
+
+  # Pointer to const char
+  s3 = m.mangle_free_fn("log_msg", [m.ty_const_ptr(m.ty_char())], m.ty_void(), CppAbi.itanium)
+  t.assert_eq_str(s3, "_Z7log_msgPKc", "itanium const char* param")
+end
+
+def test_msvc_mangling() -> Void
+  t.assert_eq_str(
+    m.mangle_free_fn("math::add", [m.ty_int(), m.ty_int()], m.ty_int(), CppAbi.msvc),
+    "?add@math@@YAHHH@Z",
+    "msvc free fn math::add"
+  )
+  t.assert_eq_str(
+    m.mangle_method("geo::Vec2", "length", Array[CppType].new(), true, m.ty_double(), CppAbi.msvc),
+    "?length@Vec2@geo@@QEBANXZ",
+    "msvc const method"
+  )
+  t.assert_eq_str(
+    m.mangle_ctor("geo::Vec2", [m.ty_double(), m.ty_double()], CppAbi.msvc),
+    "??0Vec2@geo@@QEAA@NN@Z",
+    "msvc ctor"
+  )
+  t.assert_eq_str(
+    m.mangle_dtor("geo::Vec2", false, CppAbi.msvc),
+    "??1Vec2@geo@@QEAA@XZ",
+    "msvc dtor"
+  )
+  t.assert_eq_str(m.mangle_operator_new(CppAbi.msvc), "??2@YAPEAX_K@Z", "msvc operator new")
+  t.assert_eq_str(m.mangle_operator_delete(CppAbi.msvc), "??3@YAXPEAX@Z", "msvc operator delete")
+end
+
+def test_itanium_demangler() -> Void
+  t.assert_eq_str(m.demangle_itanium("_ZN4math3addEii"), "math::add(int, int)", "demangle free fn")
+  t.assert_eq_str(m.demangle_itanium("_ZNK3geo4Vec26lengthEv"), "geo::Vec2::length() const", "demangle const method")
+  t.assert_eq_str(m.demangle_itanium("_ZN3geo4Vec2C1Edd"), "geo::Vec2::Vec2(double, double)", "demangle ctor")
+  t.assert_eq_str(m.demangle_itanium("_ZN3geo4Vec2D1Ev"), "geo::Vec2::~Vec2()", "demangle dtor")
+  t.assert_eq_str(m.demangle_itanium("_Z7log_msgPKc"), "log_msg(const char*)", "demangle const char*")
+  t.assert_eq_str(m.demangle_itanium("_Znwm"), "operator new(unsigned long)", "demangle operator new")
+  t.assert_eq_str(m.demangle_itanium("plain_c_sym"), "plain_c_sym", "non-mangled passthrough")
+end

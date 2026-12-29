@@ -2141,6 +2141,202 @@ fn hl_image.tga.encode(im: Image) -> Result[Array[U8], String]
 fn hl_image.tga.encode_rgb24(im: Image) -> Result[Array[U8], String]
 fn hl_image.tga.write_tga_pixel(dst: Slice[U8], idx: Usize, wu: Usize, hu: Usize, top_left: Bool, right_to_left: Bool, r: U8, g: U8, b: U8, a: U8) -> Void @[nogc]
 fn hl_image.tga.decode(data: Slice[U8]) -> Result[Image, String]
+struct hl_interop.cpp.CppLib
+method hl_interop.cpp.CppLib.is_open() -> Bool @[nogc]
+method hl_interop.cpp.CppLib.sym_raw_cstr(sym: Ptr[U8]) -> Ptr[Void]? @[nogc]
+method hl_interop.cpp.CppLib.sym_raw(sym: String) -> Ptr[Void]? @[nogc]
+method hl_interop.cpp.CppLib.sym_free(qual_name: String, params: Array[CppType], ret: CppType = mangle.ty_void()) -> Ptr[Void]?
+method hl_interop.cpp.CppLib.sym_method(class_qual: String, method: String, params: Array[CppType], is_const: Bool = false, ret: CppType = mangle.ty_void()) -> Ptr[Void]?
+method hl_interop.cpp.CppLib.sym_ctor(class_qual: String, params: Array[CppType]) -> Ptr[Void]?
+method hl_interop.cpp.CppLib.sym_dtor(class_qual: String, deleting: Bool = false) -> Ptr[Void]?
+method hl_interop.cpp.CppLib.sym_operator_new() -> Ptr[Void]?
+method hl_interop.cpp.CppLib.sym_operator_delete() -> Ptr[Void]?
+method hl_interop.cpp.CppLib.close() -> Bool mut @[nogc]
+fn hl_interop.cpp.open_lib_cstr(path: Ptr[U8], abi: CppAbi = CppAbi.auto_target) -> CppLib? @[nogc]
+fn hl_interop.cpp.open_lib(path: String, abi: CppAbi = CppAbi.auto_target) -> CppLib?
+fn hl_interop.cpp.open_self(abi: CppAbi = CppAbi.auto_target) -> CppLib? @[nogc]
+fn hl_interop.cpp.fn_ptr_raw[F](lib: CppLib, sym: String) -> F? @[nogc]
+fn hl_interop.cpp.fn_ptr_free[F](lib: CppLib, qual_name: String, params: Array[CppType], ret: CppType = mangle.ty_void()) -> F?
+fn hl_interop.cpp.fn_ptr_method[F](lib: CppLib, class_qual: String, method: String, params: Array[CppType], is_const: Bool = false, ret: CppType = mangle.ty_void()) -> F?
+fn hl_interop.cpp.fn_ptr_ctor[F](lib: CppLib, class_qual: String, params: Array[CppType]) -> F?
+fn hl_interop.cpp.fn_ptr_dtor[F](lib: CppLib, class_qual: String, deleting: Bool = false) -> F?
+struct hl_interop.cpp.CppObject
+method hl_interop.cpp.CppObject.vtable_ptr() -> Ptr[Ptr[Void]] @[nogc]
+method hl_interop.cpp.CppObject.vslot_raw(slot: Usize) -> Ptr[Void] @[nogc]
+fn hl_interop.cpp.vslot_fn[F](obj: CppObject, slot: Usize) -> F @[nogc]
+struct hl_interop.cpp.CppBox
+method hl_interop.cpp.CppBox.is_valid() -> Bool @[nogc]
+method hl_interop.cpp.CppBox.ptr() -> Ptr[Void]? @[nogc]
+method hl_interop.cpp.CppBox.as_object() -> CppObject? @[nogc]
+method hl_interop.cpp.CppBox.set_dtor(dtor: @[nogc] Fn(Ptr[Void]) -> Void) -> Void mut @[nogc]
+method hl_interop.cpp.CppBox.destroy() -> Void mut @[nogc]
+fn hl_interop.cpp.box_alloc(size: Usize, op_new: @[nogc] Fn(Usize) -> Ptr[Void]?, op_delete: @[nogc] Fn(Ptr[Void]) -> Void) -> CppBox? @[nogc]
+fn hl_interop.cpp.box_alloc_from(lib: CppLib, size: Usize) -> CppBox?
+struct hl_interop.cpp.CppStringViewLibstdcxx
+method hl_interop.cpp.CppStringViewLibstdcxx.is_empty() -> Bool @[nogc]
+method hl_interop.cpp.CppStringViewLibstdcxx.as_slice() -> Slice[U8] @[nogc]
+method hl_interop.cpp.CppStringViewLibstdcxx.to_string() -> String
+struct hl_interop.cpp.CppStringView
+method hl_interop.cpp.CppStringView.is_empty() -> Bool @[nogc]
+method hl_interop.cpp.CppStringView.as_slice() -> Slice[U8] @[nogc]
+method hl_interop.cpp.CppStringView.to_string() -> String
+struct hl_interop.cpp.CppSpan[T]
+method hl_interop.cpp.CppSpan.is_empty() -> Bool @[nogc]
+method hl_interop.cpp.CppSpan.as_slice() -> Slice[T]? @[nogc]
+struct hl_interop.cpp.CppStdVector[T]
+method hl_interop.cpp.CppStdVector.len() -> Usize @[nogc]
+method hl_interop.cpp.CppStdVector.cap() -> Usize @[nogc]
+method hl_interop.cpp.CppStdVector.is_empty() -> Bool @[nogc]
+method hl_interop.cpp.CppStdVector.as_slice() -> Slice[T]? @[nogc]
+struct hl_interop.cpp.CppStdStringLibstdcxx
+method hl_interop.cpp.CppStdStringLibstdcxx.is_empty() -> Bool @[nogc]
+method hl_interop.cpp.CppStdStringLibstdcxx.as_slice() -> Slice[U8] @[nogc]
+method hl_interop.cpp.CppStdStringLibstdcxx.to_string() -> String
+struct hl_interop.cpp.CppStdStringLibcxx
+method hl_interop.cpp.CppStdStringLibcxx.is_long() -> Bool @[nogc]
+method hl_interop.cpp.CppStdStringLibcxx.len() -> Usize @[nogc]
+method hl_interop.cpp.CppStdStringLibcxx.data_ptr(self_ptr: Ptr[CppStdStringLibcxx]) -> Ptr[U8]? @[nogc]
+method hl_interop.cpp.CppStdStringLibcxx.to_string(self_ptr: Ptr[CppStdStringLibcxx]) -> String
+struct hl_interop.cpp.CppStdStringMsvc
+method hl_interop.cpp.CppStdStringMsvc.is_sso() -> Bool @[nogc]
+method hl_interop.cpp.CppStdStringMsvc.data_ptr(self_ptr: Ptr[CppStdStringMsvc]) -> Ptr[U8]? @[nogc]
+method hl_interop.cpp.CppStdStringMsvc.to_string(self_ptr: Ptr[CppStdStringMsvc]) -> String
+enum hl_interop.cpp_mangle.CppAbi
+fn hl_interop.cpp_mangle.resolve_abi(abi: CppAbi) -> CppAbi @[nogc]
+enum hl_interop.cpp_mangle.CppTypeKind
+class hl_interop.cpp_mangle.CppType
+method hl_interop.cpp_mangle.CppType.initialize(@kind: CppTypeKind, @inner: CppType?, @qual_name: String, @is_const: Bool) -> Void
+method hl_interop.cpp_mangle.CppType.with_const() -> CppType
+fn hl_interop.cpp_mangle.ty_void() -> CppType
+fn hl_interop.cpp_mangle.ty_bool() -> CppType
+fn hl_interop.cpp_mangle.ty_char() -> CppType
+fn hl_interop.cpp_mangle.ty_schar() -> CppType
+fn hl_interop.cpp_mangle.ty_uchar() -> CppType
+fn hl_interop.cpp_mangle.ty_short() -> CppType
+fn hl_interop.cpp_mangle.ty_ushort() -> CppType
+fn hl_interop.cpp_mangle.ty_int() -> CppType
+fn hl_interop.cpp_mangle.ty_uint() -> CppType
+fn hl_interop.cpp_mangle.ty_long() -> CppType
+fn hl_interop.cpp_mangle.ty_ulong() -> CppType
+fn hl_interop.cpp_mangle.ty_llong() -> CppType
+fn hl_interop.cpp_mangle.ty_ullong() -> CppType
+fn hl_interop.cpp_mangle.ty_float() -> CppType
+fn hl_interop.cpp_mangle.ty_double() -> CppType
+fn hl_interop.cpp_mangle.ty_ldouble() -> CppType
+fn hl_interop.cpp_mangle.ty_wchar() -> CppType
+fn hl_interop.cpp_mangle.ty_char16() -> CppType
+fn hl_interop.cpp_mangle.ty_char32() -> CppType
+fn hl_interop.cpp_mangle.ty_nullptr() -> CppType
+fn hl_interop.cpp_mangle.ty_ptr(inner: CppType, is_const: Bool = false) -> CppType
+fn hl_interop.cpp_mangle.ty_const_ptr(inner: CppType) -> CppType
+fn hl_interop.cpp_mangle.ty_lref(inner: CppType) -> CppType
+fn hl_interop.cpp_mangle.ty_const_lref(inner: CppType) -> CppType
+fn hl_interop.cpp_mangle.ty_rref(inner: CppType) -> CppType
+fn hl_interop.cpp_mangle.ty_named(qual_name: String, is_const: Bool = false) -> CppType
+fn hl_interop.cpp_mangle.ty_i8() -> CppType
+fn hl_interop.cpp_mangle.ty_u8() -> CppType
+fn hl_interop.cpp_mangle.ty_i16() -> CppType
+fn hl_interop.cpp_mangle.ty_u16() -> CppType
+fn hl_interop.cpp_mangle.ty_i32() -> CppType
+fn hl_interop.cpp_mangle.ty_u32() -> CppType
+fn hl_interop.cpp_mangle.ty_i64(abi: CppAbi = CppAbi.auto_target) -> CppType
+fn hl_interop.cpp_mangle.ty_u64(abi: CppAbi = CppAbi.auto_target) -> CppType
+fn hl_interop.cpp_mangle.ty_usize(abi: CppAbi = CppAbi.auto_target) -> CppType
+fn hl_interop.cpp_mangle.mangle_free_fn(qual_name: String, params: Array[CppType], ret: CppType = ty_void(), abi: CppAbi = CppAbi.auto_target) -> String
+fn hl_interop.cpp_mangle.mangle_method(class_qual: String, method: String, params: Array[CppType], is_const: Bool = false, ret: CppType = ty_void(), abi: CppAbi = CppAbi.auto_target) -> String
+fn hl_interop.cpp_mangle.mangle_ctor(class_qual: String, params: Array[CppType], abi: CppAbi = CppAbi.auto_target) -> String
+fn hl_interop.cpp_mangle.mangle_dtor(class_qual: String, deleting: Bool = false, abi: CppAbi = CppAbi.auto_target) -> String
+fn hl_interop.cpp_mangle.mangle_operator_new(abi: CppAbi = CppAbi.auto_target) -> String
+fn hl_interop.cpp_mangle.mangle_operator_delete(abi: CppAbi = CppAbi.auto_target) -> String
+fn hl_interop.cpp_mangle.demangle_itanium(sym: String) -> String
+const hl_interop.csharp.hdt_com_activation: I32
+const hl_interop.csharp.hdt_load_in_memory_assembly: I32
+const hl_interop.csharp.hdt_winrt_activation: I32
+const hl_interop.csharp.hdt_com_register: I32
+const hl_interop.csharp.hdt_com_unregister: I32
+const hl_interop.csharp.hdt_load_assembly_and_get_function_pointer: I32
+const hl_interop.csharp.hdt_get_function_pointer: I32
+const hl_interop.csharp.hdt_load_assembly: I32
+const hl_interop.csharp.hdt_load_assembly_bytes: I32
+fn hl_interop.csharp.unmanaged_callers_only_sentinel() -> Ptr[Void] @[nogc]
+struct hl_interop.csharp.HostfxrInitParams
+type hl_interop.csharp.CsComponentEntryFn = @[nogc] Fn(Ptr[Void]?, I32) -> I32
+struct hl_interop.csharp.CsSpan[T]
+method hl_interop.csharp.CsSpan.is_empty() -> Bool @[nogc]
+method hl_interop.csharp.CsSpan.as_slice() -> Slice[T]? @[nogc]
+fn hl_interop.csharp.span_from_slice[T](s: Slice[T]) -> CsSpan[T] @[nogc]
+struct hl_interop.csharp.CsHandle
+method hl_interop.csharp.CsHandle.is_valid() -> Bool @[nogc]
+method hl_interop.csharp.CsHandle.as_ptr() -> Ptr[Void]? @[nogc]
+fn hl_interop.csharp.utf8_to_utf16(s: String) -> Array[U16]
+fn hl_interop.csharp.utf16_to_utf8(ptr: Ptr[U16], len: Usize) -> String
+fn hl_interop.csharp.utf16_cstr_to_utf8(ptr: Ptr[U16]) -> String
+fn hl_interop.csharp.status_is_ok(rc: I32) -> Bool
+fn hl_interop.csharp.status_description(rc: I32) -> String
+fn hl_interop.csharp.find_hostfxr_in_root(dotnet_root: String) -> String?
+fn hl_interop.csharp.find_hostfxr(explicit_path: String = "") -> String?
+class hl_interop.csharp.DotNetHost
+method hl_interop.csharp.DotNetHost.initialize(@fxr_lib: DynLib, @fxr_path: String, @host_handle: Ptr[Void]?, @close_fn: HostfxrCloseFn?, @load_and_get_fn: CoreClrLoadAndGetFn?, @get_fn_ptr_fn: CoreClrGetFn?, @load_asm_fn: CoreClrLoadAsmFn?, @load_asm_bytes_fn: CoreClrLoadAsmBytesFn?) -> Void
+method hl_interop.csharp.DotNetHost.is_open() -> Bool
+method hl_interop.csharp.DotNetHost.load_assembly(assembly_path: String) -> Result[Bool, String]
+method hl_interop.csharp.DotNetHost.load_assembly_bytes(dll_bytes: Slice[U8], pdb_bytes: Slice[U8]? = nil) -> Result[Bool, String]
+method hl_interop.csharp.DotNetHost.load_unmanaged_raw(assembly_path: String, type_name: String, method_name: String) -> Result[Ptr[Void], String]
+method hl_interop.csharp.DotNetHost.get_unmanaged_raw(type_name: String, method_name: String) -> Result[Ptr[Void], String]
+method hl_interop.csharp.DotNetHost.load_component_entry(assembly_path: String, type_name: String, method_name: String) -> Result[CsComponentEntryFn, String]
+method hl_interop.csharp.DotNetHost.close() -> Void
+fn hl_interop.csharp.load_unmanaged_fn[F](host: DotNetHost, assembly_path: String, type_name: String, method_name: String) -> Result[F, String]
+fn hl_interop.csharp.get_unmanaged_fn[F](host: DotNetHost, type_name: String, method_name: String) -> Result[F, String]
+fn hl_interop.csharp.host_from_runtime_config(config_path: String, explicit_hostfxr: String = "") -> Result[DotNetHost, String]
+struct hl_interop.csharp.NativeAotLib
+method hl_interop.csharp.NativeAotLib.is_open() -> Bool @[nogc]
+method hl_interop.csharp.NativeAotLib.sym(entry_point: String) -> Ptr[Void]? @[nogc]
+method hl_interop.csharp.NativeAotLib.sym_cstr(entry_point: Ptr[U8]) -> Ptr[Void]? @[nogc]
+method hl_interop.csharp.NativeAotLib.close() -> Bool mut @[nogc]
+fn hl_interop.csharp.open_native_aot(path: String) -> NativeAotLib?
+fn hl_interop.csharp.open_native_aot_cstr(path: Ptr[U8]) -> NativeAotLib? @[nogc]
+fn hl_interop.csharp.open_native_aot_self() -> NativeAotLib? @[nogc]
+fn hl_interop.csharp.aot_fn_ptr[F](lib: NativeAotLib, entry_point: String) -> F? @[nogc]
+fn hl_interop.v.mangle_fn(mod_name: String, fn_name: String) -> String
+fn hl_interop.v.mangle_method(mod_name: String, type_name: String, method_name: String) -> String
+struct hl_interop.v.VLib
+method hl_interop.v.VLib.is_open() -> Bool @[nogc]
+method hl_interop.v.VLib.init_gc() -> Bool @[nogc]
+method hl_interop.v.VLib.sym_raw(symbol: String) -> Ptr[Void]? @[nogc]
+method hl_interop.v.VLib.sym_raw_cstr(symbol: Ptr[U8]) -> Ptr[Void]? @[nogc]
+method hl_interop.v.VLib.sym_fn(mod_name: String, fn_name: String) -> Ptr[Void]?
+method hl_interop.v.VLib.sym_method(mod_name: String, type_name: String, method_name: String) -> Ptr[Void]?
+method hl_interop.v.VLib.close() -> Bool mut @[nogc]
+fn hl_interop.v.open_lib(path: String) -> VLib?
+fn hl_interop.v.open_lib_cstr(path: Ptr[U8]) -> VLib? @[nogc]
+fn hl_interop.v.open_self() -> VLib? @[nogc]
+fn hl_interop.v.fn_ptr_raw[F](lib: VLib, symbol: String) -> F? @[nogc]
+fn hl_interop.v.fn_ptr[F](lib: VLib, mod_name: String, fn_name: String) -> F?
+fn hl_interop.v.method_ptr[F](lib: VLib, mod_name: String, type_name: String, method_name: String) -> F?
+struct hl_interop.v.VInterface
+method hl_interop.v.VInterface.is_nil() -> Bool @[nogc]
+method hl_interop.v.VInterface.type_id() -> U32 @[nogc]
+method hl_interop.v.VInterface.is_boxed() -> Bool @[nogc]
+type hl_interop.v.VIError = VInterface
+struct hl_interop.v.VMessageError
+fn hl_interop.v.ierror_message(err: VIError, lib: VLib? = nil) -> String
+struct hl_interop.v.VOption[T]
+method hl_interop.v.VOption.is_some() -> Bool @[nogc]
+method hl_interop.v.VOption.is_none() -> Bool @[nogc]
+method hl_interop.v.VOption.to_opt() -> T? @[nogc]
+struct hl_interop.v.VOptionPtr[T]
+method hl_interop.v.VOptionPtr.is_some() -> Bool @[nogc]
+method hl_interop.v.VOptionPtr.is_none() -> Bool @[nogc]
+method hl_interop.v.VOptionPtr.to_opt() -> T? @[nogc]
+union hl_interop.v.VResultPayload[T]
+struct hl_interop.v.VResult[T]
+method hl_interop.v.VResult.is_ok() -> Bool @[nogc]
+method hl_interop.v.VResult.is_err() -> Bool @[nogc]
+method hl_interop.v.VResult.to_opt() -> T? @[nogc]
+method hl_interop.v.VResult.to_result(lib: VLib? = nil) -> Result[T, String]
+fn hl_interop.v.option_string_to_h(opt: VOptionPtr[VString]) -> String?
+fn hl_interop.v.result_string_to_h(res: VResult[VString], lib: VLib? = nil) -> Result[String, String]
+fn hl_interop.v.string_from_h(s: String) -> VString
+fn hl_interop.v.string_to_h(vs: VString) -> String
 struct hl_linalg.f64.Vec2d
 method hl_linalg.f64.Vec2d.+(o: Vec2d) -> Vec2d @[nogc]
 method hl_linalg.f64.Vec2d.-(o: Vec2d) -> Vec2d @[nogc]

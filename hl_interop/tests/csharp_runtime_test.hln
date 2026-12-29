@@ -1,0 +1,254 @@
+import "std/env" as env
+import "std/fs" as fs
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+import "std/test" as t
+import "csharp" as cs
+
+@[repr(C)]
+struct CsPoint
+  x: F64
+  y: F64
+end
+
+def detect_dotnet_tfm(dotnet_bin: String) -> String?
+  res = process.capture(dotnet_bin, ["--list-runtimes"])
+  if res.is_err()
+    return nil
+  end
+  out = res.ok()
+  if out == nil or out.status != 0
+    return nil
+  end
+  lines = str.split(out.stdout, '\n')
+  best_maj: I64 = 0
+  i: Usize = 0
+  while i < lines.len
+    ln = lines[i]
+    if str.starts_with(ln, "Microsoft.NETCore.App ")
+      rest = ln.slice(22, ln.len).to_string
+      dot_opt = str.index_of(rest, ".")
+      if dot_opt != nil
+        maj_s = rest.slice(0, dot_opt).to_string
+        maj_val: I64 = 0
+        k: Usize = 0
+        while k < maj_s.len and maj_s[k] >= '0' and maj_s[k] <= '9'
+          maj_val = maj_val * 10 + (maj_s[k] - '0').to_i64
+          k += 1
+        end
+        if maj_val > best_maj
+          best_maj = maj_val
+        end
+      end
+    end
+    i += 1
+  end
+  if best_maj < 8
+    return nil
+  end
+  "net#{best_maj}.0"
+end
+
+def build_csproj(tfm: String) -> String
+  s = "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
+  s = s + "  <PropertyGroup>\n"
+  s = s + "    <TargetFramework>#{tfm}</TargetFramework>\n"
+  s = s + "    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n"
+  s = s + "    <EnableDynamicLoading>true</EnableDynamicLoading>\n"
+  s = s + "    <ImplicitUsings>disable</ImplicitUsings>\n"
+  s = s + "    <Nullable>disable</Nullable>\n"
+  s = s + "  </PropertyGroup>\n"
+  s = s + "</Project>\n"
+  s
+end
+
+def build_cs_source() -> String
+  s = "using System;\n"
+  s = s + "using System.Runtime.InteropServices;\n\n"
+  s = s + "namespace CsFixture {\n"
+  s = s + "  [StructLayout(LayoutKind.Sequential)]\n"
+  s = s + "  public struct Point { public double X; public double Y; }\n\n"
+  s = s + "  [StructLayout(LayoutKind.Sequential)]\n"
+  s = s + "  public unsafe struct ByteSpan { public byte* Ptr; public int Len; }\n\n"
+  s = s + "  public static class Bridge {\n"
+  s = s + "    [UnmanagedCallersOnly]\n"
+  s = s + "    public static int Add(int a, int b) => a + b;\n\n"
+  s = s + "    [UnmanagedCallersOnly]\n"
+  s = s + "    public static double Dot(Point a, Point b) => a.X * b.X + a.Y * b.Y;\n\n"
+  s = s + "    [UnmanagedCallersOnly]\n"
+  s = s + "    public static unsafe int SumBytes(ByteSpan span) {\n"
+  s = s + "      int acc = 0;\n"
+  s = s + "      for (int i = 0; i < span.Len; i++) acc += span.Ptr[i];\n"
+  s = s + "      return acc;\n"
+  s = s + "    }\n\n"
+  s = s + "    [UnmanagedCallersOnly]\n"
+  s = s + "    public static IntPtr CreateBox(int initial) {\n"
+  s = s + "      var box = new int[] { initial };\n"
+  s = s + "      return GCHandle.ToIntPtr(GCHandle.Alloc(box));\n"
+  s = s + "    }\n\n"
+  s = s + "    [UnmanagedCallersOnly]\n"
+  s = s + "    public static int AddBox(IntPtr handle, int delta) {\n"
+  s = s + "      var h = GCHandle.FromIntPtr(handle);\n"
+  s = s + "      var box = (int[])h.Target;\n"
+  s = s + "      box[0] += delta;\n"
+  s = s + "      return box[0];\n"
+  s = s + "    }\n\n"
+  s = s + "    [UnmanagedCallersOnly]\n"
+  s = s + "    public static void FreeBox(IntPtr handle) {\n"
+  s = s + "      var h = GCHandle.FromIntPtr(handle);\n"
+  s = s + "      h.Free();\n"
+  s = s + "    }\n\n"
+  s = s + "    public static unsafe int ComponentEntry(IntPtr arg, int argSize) {\n"
+  s = s + "      if (arg == IntPtr.Zero || argSize < 4) return -1;\n"
+  s = s + "      int v = *(int*)arg;\n"
+  s = s + "      return v * 3;\n"
+  s = s + "    }\n"
+  s = s + "  }\n"
+  s = s + "}\n"
+  s
+end
+
+def test_csharp_hostfxr_live() -> Void
+  dotnet_opt = process.look_path("dotnet")
+  if dotnet_opt == nil
+    return
+  end
+  dotnet_bin = dotnet_opt
+
+  fxr_opt = cs.find_hostfxr()
+  t.assert(fxr_opt != nil, "find_hostfxr locates libhostfxr")
+  if fxr_opt == nil
+    return
+  end
+
+  tfm_opt = detect_dotnet_tfm(dotnet_bin)
+  if tfm_opt == nil
+    return
+  end
+  tfm = tfm_opt
+
+  tmp_dir = "#{fs.temp_dir()}/hl_interop_cs_test_#{process.pid()}"
+  home_dir = "#{tmp_dir}/home"
+  pkgs_dir = "#{tmp_dir}/pkgs"
+  _ = fs.mkdir_all("#{home_dir}/.nuget/NuGet")
+  _ = fs.mkdir_all(pkgs_dir)
+  defer fs.remove_all(tmp_dir)
+
+  csproj_path = "#{tmp_dir}/CsFixture.csproj"
+  cs_path = "#{tmp_dir}/Bridge.cs"
+
+  t.assert(fs.write_file("#{tmp_dir}/NuGet.Config", "<configuration/>\n"), "write NuGet.Config")
+  t.assert(fs.write_file(csproj_path, build_csproj(tfm)), "write CsFixture.csproj")
+  t.assert(fs.write_file(cs_path, build_cs_source()), "write Bridge.cs")
+
+  orig_home = env.get("HOME")
+  _ = env.set("HOME", home_dir)
+  _ = env.set("DOTNET_CLI_HOME", home_dir)
+  _ = env.set("NUGET_PACKAGES", pkgs_dir)
+  _ = env.set("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+  _ = env.set("DOTNET_NOLOGO", "1")
+  build_res = process.capture(dotnet_bin, ["build", csproj_path, "-c", "Release", "--nologo", "-v", "quiet"])
+  if orig_home != nil
+    _ = env.set("HOME", orig_home)
+  end
+  t.assert(build_res.is_ok(), "invoke dotnet build")
+  bout = build_res.ok()
+  if bout == nil or bout.status != 0
+    err_s = ""
+    if bout != nil
+      err_s = "#{bout.stdout} #{bout.stderr}"
+    end
+    t.fail("dotnet build failed: #{err_s}")
+    return
+  end
+
+  out_dir = "#{tmp_dir}/bin/Release/#{tfm}"
+  cfg_path = "#{out_dir}/CsFixture.runtimeconfig.json"
+  dll_path = "#{out_dir}/CsFixture.dll"
+  t.assert(fs.is_file(cfg_path), "runtimeconfig.json exists")
+  t.assert(fs.is_file(dll_path), "CsFixture.dll exists")
+
+  host_res = cs.host_from_runtime_config(cfg_path)
+  if host_res.is_err()
+    t.fail("host_from_runtime_config failed: #{host_res.err_val() ?? ""}")
+    return
+  end
+  host_opt = host_res.ok()
+  if host_opt == nil
+    t.fail("host_from_runtime_config returned nil")
+    return
+  end
+  host = host_opt
+  defer host.close()
+
+  type_name = "CsFixture.Bridge, CsFixture"
+
+  # 1. [UnmanagedCallersOnly] primitive call
+  add_res = cs.load_unmanaged_fn[@[nogc] Fn(I32, I32) -> I32](host, dll_path, type_name, "Add")
+  t.assert(add_res.is_ok(), "bind CsFixture.Bridge::Add")
+  add_fn = add_res.ok()
+  if add_fn != nil
+    t.assert_eq_i64(add_fn(18, 24).to_i64, 42, "C# Add(18, 24) == 42")
+  end
+
+  # 2. [UnmanagedCallersOnly] blittable struct call
+  dot_res = cs.load_unmanaged_fn[@[nogc] Fn(CsPoint, CsPoint) -> F64](host, dll_path, type_name, "Dot")
+  t.assert(dot_res.is_ok(), "bind CsFixture.Bridge::Dot")
+  dot_fn = dot_res.ok()
+  if dot_fn != nil
+    p1 = CsPoint.new(3.0, 4.0)
+    p2 = CsPoint.new(2.0, 5.0)
+    t.assert(dot_fn(p1, p2) == 26.0, "C# Dot == 26.0")
+  end
+
+  # 3. [UnmanagedCallersOnly] CsSpan[U8] slice call
+  sum_res = cs.load_unmanaged_fn[@[nogc] Fn(CsSpan[U8]) -> I32](host, dll_path, type_name, "SumBytes")
+  t.assert(sum_res.is_ok(), "bind CsFixture.Bridge::SumBytes")
+  sum_fn = sum_res.ok()
+  if sum_fn != nil
+    msg = "ABC"
+    sp = cs.span_from_slice[U8](msg.slice(0, msg.len))
+    t.assert_eq_i64(sum_fn(sp).to_i64, 198, "C# SumBytes('ABC') == 198")
+  end
+
+  # 4. Managed GCHandle round-trip via CsHandle
+  mk_res = cs.load_unmanaged_fn[@[nogc] Fn(I32) -> CsHandle](host, dll_path, type_name, "CreateBox")
+  inc_res = cs.load_unmanaged_fn[@[nogc] Fn(CsHandle, I32) -> I32](host, dll_path, type_name, "AddBox")
+  free_res = cs.load_unmanaged_fn[@[nogc] Fn(CsHandle) -> Void](host, dll_path, type_name, "FreeBox")
+  t.assert(mk_res.is_ok() and inc_res.is_ok() and free_res.is_ok(), "bind GCHandle helpers")
+  mk_fn = mk_res.ok()
+  inc_fn = inc_res.ok()
+  free_fn = free_res.ok()
+  if mk_fn != nil and inc_fn != nil and free_fn != nil
+    gh = mk_fn(10)
+    t.assert(gh.is_valid(), "GCHandle valid")
+    t.assert_eq_i64(inc_fn(gh, 32).to_i64, 42, "GCHandle state mutated to 42")
+    free_fn(gh)
+  end
+
+  # 5. Standard .NET component_entry_point_fn delegate call
+  ent_res = host.load_component_entry(dll_path, type_name, "ComponentEntry")
+  t.assert(ent_res.is_ok(), "bind ComponentEntry")
+  ent_fn = ent_res.ok()
+  if ent_fn != nil
+    arg_val: I32 = 14
+    rc_e = ent_fn(bitcast[Ptr[Void]](&arg_val), 4)
+    t.assert_eq_i64(rc_e.to_i64, 42, "ComponentEntry(14) == 42")
+  end
+
+  # 6. load_assembly_bytes into default ALC + get_unmanaged_fn resolution
+  dll_bytes_res = fs.read_bytes(dll_path)
+  t.assert(dll_bytes_res.is_ok(), "read CsFixture.dll bytes")
+  dll_bytes_opt = dll_bytes_res.ok()
+  if dll_bytes_opt != nil
+    lb_res = host.load_assembly_bytes(dll_bytes_opt.as_slice)
+    t.assert(lb_res.is_ok(), "load_assembly_bytes into default ALC: #{lb_res.err_val() ?? ""}")
+    add2_res = cs.get_unmanaged_fn[@[nogc] Fn(I32, I32) -> I32](host, type_name, "Add")
+    t.assert(add2_res.is_ok(), "get_unmanaged_fn resolves from loaded assembly: #{add2_res.err_val() ?? ""}")
+    add2_fn = add2_res.ok()
+    if add2_fn != nil
+      t.assert_eq_i64(add2_fn(100, 23).to_i64, 123, "get_unmanaged_fn Add(100, 23) == 123")
+    end
+  end
+end

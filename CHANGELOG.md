@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## 0.5.8
+
+### Added
+- `hl_interop` (`0.1.0`): Added pure-H runtime and ABI interoperability library covering **C++** (`src/cpp_mangle.hln`, `src/cpp.hln`: Itanium `_ZN...` and MSVC `?...` mangler/demangler, `CppLib` over `std/ffi`, `CppObject` direct single-inheritance/abstract vtable dispatch, `CppBox` `operator new`/`delete` + ctor/dtor lifecycle helper, and zero-copy read-only STL views `CppStringView`, `CppStringViewLibstdcxx`, `CppSpan[T]`, `CppStdVector[T]`, `CppStdStringLibstdcxx`, `CppStdStringLibcxx`, `CppStdStringMsvc`), **V 0.5+** (`src/v.hln`: `VLib` direct symbol lookup extending `std/interop/v`, `VInterface`/`VIError`, `VMessageError`, `VOption[T]`, `VOptionPtr[T]`, and `VResult[T]` converting cleanly to H `T?` and `Result[T, String]`), and **C# / .NET** (`src/csharp.hln`: `DotNetHost` CoreCLR in-process hosting via dynamically probed `libhostfxr`, `[UnmanagedCallersOnly]` direct function pointers, `component_entry_point_fn`, in-memory `load_assembly_bytes`, `NativeAotLib`, `CsSpan[T]`, `CsHandle`, `HostfxrStatus`, and UTF-8/UTF-16 helpers), with unit and live C++/V/.NET tests in `tests/`. Added `hl_interop` to `Makefile` `PACKAGES`.
+
+### Changed
+- Bumped `h.toml` version to `0.5.8` and regenerated `hllibs.sig` (`46 packages, 204 modules, 9,607 symbols`) via `make sig`.
+
 ### Fixed
 - `hlqlora`: Guarded `test_lora_2layer_parity_grad_overfit_and_io` and `test_lora_q4k_rep_256_grad_check` in `tests/lora_grad_test.hln` with `open_tensor_gpu(-1, false)` so headless CI environments without a hardware Vulkan GPU skip cleanly, matching `test_rope_bwd_roundtrip_live`.
 

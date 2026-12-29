@@ -1,0 +1,169 @@
+import "std/fs" as fs
+import "std/interop/v" as stdv
+import "std/process" as process
+import "std/result" as result
+import "std/test" as t
+import "v" as vi
+
+@[repr(C)]
+struct Vec2V
+  x: F64
+  y: F64
+end
+
+def build_v_fixture() -> String
+  s = "module vfix\n\n"
+  s = s + "pub struct Vec2 {\n"
+  s = s + "pub:\n"
+  s = s + "\tx f64\n"
+  s = s + "\ty f64\n"
+  s = s + "}\n\n"
+  s = s + "@[export: 'vfix__add_i64']\n"
+  s = s + "pub fn add_i64(a i64, b i64) i64 {\n"
+  s = s + "\treturn a + b\n"
+  s = s + "}\n\n"
+  s = s + "@[export: 'vfix__Vec2_dot']\n"
+  s = s + "pub fn (v Vec2) dot(other Vec2) f64 {\n"
+  s = s + "\treturn v.x * other.x + v.y * other.y\n"
+  s = s + "}\n\n"
+  s = s + "@[export: 'vfix__maybe_div']\n"
+  s = s + "pub fn maybe_div(a i64, b i64) ?i64 {\n"
+  s = s + "\tif b == 0 {\n"
+  s = s + "\t\treturn none\n"
+  s = s + "\t}\n"
+  s = s + "\treturn a / b\n"
+  s = s + "}\n\n"
+  s = s + "@[export: 'vfix__maybe_label']\n"
+  s = s + "pub fn maybe_label(flag bool) ?string {\n"
+  s = s + "\tif !flag {\n"
+  s = s + "\t\treturn none\n"
+  s = s + "\t}\n"
+  s = s + "\treturn 'from-v-opt'\n"
+  s = s + "}\n\n"
+  s = s + "@[export: 'vfix__checked_div']\n"
+  s = s + "pub fn checked_div(a i64, b i64) !i64 {\n"
+  s = s + "\tif b == 0 {\n"
+  s = s + "\t\treturn error('divide by zero')\n"
+  s = s + "\t}\n"
+  s = s + "\treturn a / b\n"
+  s = s + "}\n\n"
+  s = s + "@[export: 'vfix__checked_greet']\n"
+  s = s + "pub fn checked_greet(ok bool) !string {\n"
+  s = s + "\tif !ok {\n"
+  s = s + "\t\treturn error('greeting failed')\n"
+  s = s + "\t}\n"
+  s = s + "\treturn 'hello from v'\n"
+  s = s + "}\n"
+  s
+end
+
+def test_v_mangling_helpers() -> Void
+  t.assert_eq_str(vi.mangle_fn("calc", "add"), "calc__add", "v module fn mangle")
+  t.assert_eq_str(vi.mangle_fn("", "add"), "main__add", "v main fn mangle")
+  t.assert_eq_str(vi.mangle_method("calc", "Vec2", "dot"), "calc__Vec2_dot", "v method mangle")
+end
+
+def test_v_runtime_live() -> Void
+  v_bin_opt = process.look_path("v")
+  if v_bin_opt == nil or Target.is_windows
+    return
+  end
+  v_bin = v_bin_opt
+
+  tmp_dir = "#{fs.temp_dir()}/hl_interop_v_test_#{process.pid()}"
+  _ = fs.mkdir_all(tmp_dir)
+  defer fs.remove_all(tmp_dir)
+
+  v_path = "#{tmp_dir}/vfix.v"
+  so_base = "#{tmp_dir}/libvfix"
+  so_ext = "so"
+  if Target.os == "macos"
+    so_ext = "dylib"
+  end
+  so_path = "#{so_base}.#{so_ext}"
+
+  t.assert(fs.write_file(v_path, build_v_fixture()), "write V fixture")
+
+  res = process.capture(v_bin, ["-gc", "none", "-shared", "-o", so_base, v_path])
+  t.assert(res.is_ok(), "invoke v compiler")
+  out = res.ok()
+  if out != nil
+    t.assert_eq_i64(out.status.to_i64, 0, "v -shared exit code 0: #{out.stderr}")
+  end
+
+  lib_opt = vi.open_lib(so_path)
+  t.assert(lib_opt != nil, "open compiled V shared library")
+  if lib_opt == nil
+    return
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  # 1. Direct unexported `pub fn` call (`vfix__add_i64`)
+  add_fn = vi.fn_ptr[@[nogc] Fn(I64, I64) -> I64](lib, "vfix", "add_i64")
+  t.assert(add_fn != nil, "resolve vfix__add_i64")
+  if add_fn != nil
+    t.assert_eq_i64(add_fn(17, 25), 42, "vfix.add_i64(17, 25) == 42")
+  end
+
+  # 2. Direct unexported struct method call (`vfix__Vec2_dot`)
+  dot_fn = vi.method_ptr[@[nogc] Fn(Vec2V, Vec2V) -> F64](lib, "vfix", "Vec2", "dot")
+  t.assert(dot_fn != nil, "resolve vfix__Vec2_dot")
+  if dot_fn != nil
+    a = Vec2V.new(3.0, 4.0)
+    b = Vec2V.new(2.0, 5.0)
+    t.assert(dot_fn(a, b) == 26.0, "Vec2.dot == 26.0")
+  end
+
+  # 3. Direct V `?i64` (VOption[I64])
+  mdiv_fn = vi.fn_ptr[@[nogc] Fn(I64, I64) -> VOption[I64]](lib, "vfix", "maybe_div")
+  t.assert(mdiv_fn != nil, "resolve vfix__maybe_div")
+  if mdiv_fn != nil
+    r_some = mdiv_fn(84, 2).to_opt()
+    r_none = mdiv_fn(84, 0).to_opt()
+    t.assert(r_some != nil, "maybe_div(84, 2) is some")
+    if r_some != nil
+      t.assert_eq_i64(r_some, 42, "maybe_div(84, 2) == 42")
+    end
+    t.assert(r_none == nil, "maybe_div(84, 0) is none")
+  end
+
+  # 4. Direct V `?string` (VOptionPtr[VString])
+  mlbl_fn = vi.fn_ptr[@[nogc] Fn(Bool) -> VOptionPtr[VString]](lib, "vfix", "maybe_label")
+  t.assert(mlbl_fn != nil, "resolve vfix__maybe_label")
+  if mlbl_fn != nil
+    s_some = vi.option_string_to_h(mlbl_fn(true))
+    s_none = vi.option_string_to_h(mlbl_fn(false))
+    t.assert(s_some != nil, "maybe_label(true) is some")
+    if s_some != nil
+      t.assert_eq_str(s_some, "from-v-opt", "maybe_label(true) text")
+    end
+    t.assert(s_none == nil, "maybe_label(false) is none")
+  end
+
+  # 5. Direct V `!i64` (VResult[I64])
+  cdiv_fn = vi.fn_ptr[@[nogc] Fn(I64, I64) -> VResult[I64]](lib, "vfix", "checked_div")
+  t.assert(cdiv_fn != nil, "resolve vfix__checked_div")
+  if cdiv_fn != nil
+    ok_r = cdiv_fn(126, 3).to_result(lib)
+    t.assert(ok_r.is_ok(), "checked_div(126, 3) ok")
+    t.assert_eq_i64(ok_r.unwrap_or(0), 42, "checked_div(126, 3) == 42")
+
+    err_r = cdiv_fn(126, 0).to_result(lib)
+    t.assert(err_r.is_err(), "checked_div(126, 0) err")
+    t.assert_eq_str(err_r.err_val() ?? "", "divide by zero", "checked_div error message")
+  end
+
+  # 6. Direct V `!string` (VResult[VString])
+  cgreet_fn = vi.fn_ptr[@[nogc] Fn(Bool) -> VResult[VString]](lib, "vfix", "checked_greet")
+  t.assert(cgreet_fn != nil, "resolve vfix__checked_greet")
+  if cgreet_fn != nil
+    g_ok = vi.result_string_to_h(cgreet_fn(true), lib)
+    t.assert(g_ok.is_ok(), "checked_greet(true) ok")
+    t.assert_eq_str(g_ok.unwrap_or(""), "hello from v", "checked_greet ok text")
+
+    g_err = vi.result_string_to_h(cgreet_fn(false), lib)
+    t.assert(g_err.is_err(), "checked_greet(false) err")
+    t.assert_eq_str(g_err.err_val() ?? "", "greeting failed", "checked_greet err text")
+  end
+end

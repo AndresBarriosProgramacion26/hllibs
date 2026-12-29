@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Runtime V (0.5+) ABI bridge extending `std/interop/v`:
+# - VLib: loads V shared libraries or current-process V objects (`open_self`),
+#   resolves V C-emitted `mod__fn` and `mod__Type_method` symbols directly
+#   without requiring `@[export]` shims, and initializes V's GC if present.
+# - VInterface / VIError & VMessageError: matches V 0.5.3 interface layout.
+# - VOption[T], VOptionPtr[T], VResult[T]: matches V 0.5.3 FlatGen `__v_option_*`
+#   and `__v_result_*` C ABI layouts with `.to_opt()` and `.to_result()`.
+
+import "std/ffi" as ffi
+import "std/interop/v" as stdv
+import "std/result" as result
+
+# ============================================================================
+# V Symbol Mangling & Dynamic Library Loader
+# ============================================================================
+
+def mangle_fn(mod_name: String, fn_name: String) -> String
+  if mod_name.len == 0 or mod_name == "main"
+    return "main__#{fn_name}"
+  end
+  "#{mod_name}__#{fn_name}"
+end
+
+def mangle_method(mod_name: String, type_name: String, method_name: String) -> String
+  if mod_name.len == 0 or mod_name == "main"
+    return "main__#{type_name}_#{method_name}"
+  end
+  "#{mod_name}__#{type_name}_#{method_name}"
+end
+
+struct VLib
+  lib: DynLib
+
+  @[nogc]
+  def is_open() -> Bool
+    @lib.is_open()
+  end
+
+  @[nogc]
+  def init_gc() -> Bool
+    stdv.init_v_gc(@lib)
+  end
+
+  @[nogc]
+  def sym_raw(symbol: String) -> Ptr[Void]?
+    @lib.sym(symbol)
+  end
+
+  @[nogc]
+  def sym_raw_cstr(symbol: Ptr[U8]) -> Ptr[Void]?
+    @lib.sym_cstr(symbol)
+  end
+
+  def sym_fn(mod_name: String, fn_name: String) -> Ptr[Void]?
+    p = @lib.sym(mangle_fn(mod_name, fn_name))
+    if p != nil
+      return p
+    end
+    # Fallback to bare symbol (e.g. @[export: '...'] or main root symbols)
+    @lib.sym(fn_name)
+  end
+
+  def sym_method(mod_name: String, type_name: String, method_name: String) -> Ptr[Void]?
+    p = @lib.sym(mangle_method(mod_name, type_name, method_name))
+    if p != nil
+      return p
+    end
+    @lib.sym("#{type_name}_#{method_name}")
+  end
+
+  @[nogc]
+  mut def close() -> Bool
+    @lib.close()
+  end
+end
+
+def open_lib(path: String) -> VLib?
+  dl = stdv.open_lib(path)
+  if dl == nil
+    return nil
+  end
+  VLib.new(dl)
+end
+
+@[nogc]
+def open_lib_cstr(path: Ptr[U8]) -> VLib?
+  dl = stdv.open_lib_cstr(path)
+  if dl == nil
+    return nil
+  end
+  VLib.new(dl)
+end
+
+@[nogc]
+def open_self() -> VLib?
+  dl = ffi.open_self()
+  if dl == nil
+    return nil
+  end
+  VLib.new(dl)
+end
+
+@[nogc]
+def fn_ptr_raw[F](lib: VLib, symbol: String) -> F?
+  p = lib.sym_raw(symbol)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+def fn_ptr[F](lib: VLib, mod_name: String, fn_name: String) -> F?
+  p = lib.sym_fn(mod_name, fn_name)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+def method_ptr[F](lib: VLib, mod_name: String, type_name: String, method_name: String) -> F?
+  p = lib.sym_method(mod_name, type_name, method_name)
+  if p == nil
+    return nil
+  end
+  p.as_fn[F]()
+end
+
+# ============================================================================
+# V 0.5+ Interface / IError / MessageError ABI Layouts
+# ============================================================================
+
+# Matches V 0.5.3 interface struct layout (two pointer-sized words):
+#   struct IError {
+#     void* _object;
+#     union { void* _interface_meta; struct { u32 _typ : 31; u32 _object_is_boxed : 1; }; };
+#   };
+@[repr(C)]
+struct VInterface
+  object: Ptr[Void]?
+  meta_or_typ: Usize
+
+  @[nogc]
+  def is_nil() -> Bool
+    @object == nil
+  end
+
+  @[nogc]
+  def type_id() -> U32
+    (@meta_or_typ & 0x7FFFFFFF).to_u32
+  end
+
+  @[nogc]
+  def is_boxed() -> Bool
+    ((@meta_or_typ >> 31) & 1) != 0
+  end
+end
+
+type VIError = VInterface
+
+# Matches V's default `MessageError` returned by `error('...')` / `error_with_code(...)`:
+#   struct MessageError { string msg; int code; };
+@[repr(C)]
+struct VMessageError
+  msg: VString
+  code: I32
+end
+
+static_assert(sizeof[VInterface]() == sizeof[Ptr[Void]]() + sizeof[Usize](), "VInterface ABI size mismatch")
+static_assert(sizeof[VMessageError]() >= sizeof[VString]() + 4, "VMessageError ABI size mismatch")
+
+# Extracts a human-readable error message from a V `IError`.
+# When `lib` is provided and exports `IError_str` or `IError_msg`, calls V's
+# own formatter; otherwise falls back to inspecting `MessageError` directly.
+def ierror_message(err: VIError, lib: VLib? = nil) -> String
+  if err.is_nil()
+    return "v error"
+  end
+  if lib != nil
+    str_p = lib.sym_raw("IError_str")
+    if str_p != nil
+      f = str_p.as_fn[@[nogc] Fn(VIError) -> VString]()
+      vs = f(err)
+      s = stdv.string_to_h(vs)
+      if s.len > 0
+        return s
+      end
+    end
+    msg_p = lib.sym_raw("IError_msg")
+    if msg_p != nil
+      fm = msg_p.as_fn[@[nogc] Fn(VIError) -> VString]()
+      vsm = fm(err)
+      sm = stdv.string_to_h(vsm)
+      if sm.len > 0
+        return sm
+      end
+    end
+  end
+  # Direct fallback for standard `MessageError` returned by `error('...')`
+  obj = err.object
+  if obj != nil
+    me = bitcast[Ptr[VMessageError]](obj)
+    if me.msg.str != nil and me.msg.len >= 0 and me.msg.len < 65536
+      return stdv.string_to_h(me.msg)
+    end
+  end
+  "v error (type_id=#{err.type_id()})"
+end
+
+# ============================================================================
+# V 0.5.3 Option (`?T`) & Result (`!T`) ABI Layouts
+# ============================================================================
+
+# Matches V 0.5.3 `__v_option_T` for pointer-free scalar/POD payloads:
+#   typedef struct __v_option_T { bool ok; T value; } __v_option_T;
+@[repr(C)]
+struct VOption[T]
+  ok: Bool
+  value: T
+
+  @[nogc]
+  def is_some() -> Bool
+    @ok
+  end
+
+  @[nogc]
+  def is_none() -> Bool
+    !@ok
+  end
+
+  @[nogc]
+  def to_opt() -> T?
+    if @ok
+      return @value
+    end
+    nil
+  end
+end
+
+# Matches V 0.5.3 `__v_option_T` for pointer-holding payloads (`VString`, `VArray`,
+# `VMap`, `Ptr[...]`, nested options):
+#   typedef struct __v_option_T { intptr_t ok; T value; } __v_option_T;
+@[repr(C)]
+struct VOptionPtr[T]
+  ok: Isize
+  value: T
+
+  @[nogc]
+  def is_some() -> Bool
+    @ok != 0
+  end
+
+  @[nogc]
+  def is_none() -> Bool
+    @ok == 0
+  end
+
+  @[nogc]
+  def to_opt() -> T?
+    if @ok != 0
+      return @value
+    end
+    nil
+  end
+end
+
+# Matches V 0.5.3 `__v_result_T`:
+#   typedef struct __v_result_T { intptr_t ok; union { IError err; T value; }; } __v_result_T;
+union VResultPayload[T]
+  err: VIError
+  value: T
+end
+
+@[repr(C)]
+struct VResult[T]
+  ok: Isize
+  payload: VResultPayload[T]
+
+  @[nogc]
+  def is_ok() -> Bool
+    @ok != 0
+  end
+
+  @[nogc]
+  def is_err() -> Bool
+    @ok == 0
+  end
+
+  @[nogc]
+  def to_opt() -> T?
+    if @ok != 0
+      return @payload.value
+    end
+    nil
+  end
+
+  def to_result(lib: VLib? = nil) -> Result[T, String]
+    if @ok != 0
+      return Result[T, String].ok(@payload.value)
+    end
+    Result[T, String].err(ierror_message(@payload.err, lib))
+  end
+end
+
+# Convenience helpers bridging VString options/results straight to H String.
+def option_string_to_h(opt: VOptionPtr[VString]) -> String?
+  if !opt.is_some()
+    return nil
+  end
+  stdv.string_to_h(opt.value)
+end
+
+def result_string_to_h(res: VResult[VString], lib: VLib? = nil) -> Result[String, String]
+  if res.is_ok()
+    return Result[String, String].ok(stdv.string_to_h(res.payload.value))
+  end
+  Result[String, String].err(ierror_message(res.payload.err, lib))
+end
+
+# Convenience string & container re-exports from `std/interop/v`.
+def string_from_h(s: String) -> VString
+  stdv.string_from_h(s)
+end
+
+def string_to_h(vs: VString) -> String
+  stdv.string_to_h(vs)
+end
