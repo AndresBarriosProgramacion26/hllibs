@@ -27,9 +27,9 @@ def test_featured_languages() -> Void
   test.assert_eq_i64(langs.detect_lang_id("shaders/blur.metal").to_i64, 5, "Metal extension")
 
   test.assert_eq_str(cat[0].name, "H", "H name")
-  test.assert_eq_str(cat[0].color, "#ea4335", "H color")
+  test.assert_eq_str(cat[0].color, "#e62429", "H color")
   test.assert_eq_str(cat[1].name, "HV", "HV name")
-  test.assert_eq_str(cat[1].color, "#1a73e8", "HV color")
+  test.assert_eq_str(cat[1].color, "#00d4a1", "HV color")
   test.assert_eq_str(cat[2].name, "Blood", "Blood name")
   test.assert_eq_str(cat[2].color, "#dc1f3a", "Blood color")
   test.assert_eq_str(cat[3].name, "Fire", "Fire name")

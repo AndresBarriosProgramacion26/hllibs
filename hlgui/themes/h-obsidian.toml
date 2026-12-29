@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# H Obsidian — Google Material 3 Expressive obsidian dark and Coral-Rose-Amber theme for hlgui.
+# H Obsidian — Flat minimalist obsidian dark and Signal Red theme for hlgui.
 
 name = "H Obsidian"
 slug = "h-obsidian"
@@ -7,35 +7,35 @@ base = "h-obsidian"
 
 [style]
 is_dark = true
-corner_radius = 18
+corner_radius = 16
 border_width = 1
 panel_padding = 18
 item_gap = 10
-shadow_blur = 14
+shadow_blur = 6
 heading_font = "sans"
 body_font = "sans"
 show_accent_bar = true
 
 [colors]
-bg = "#0F1117"
-bg_bottom = "#131620"
-panel_bg = "#171A23"
-panel_header_bg = "#1F2330"
-panel_border = "#2B3142"
-panel_highlight = "#FFFFFF12"
-text = "#EDF0F7"
-text_muted = "#9BA3B4"
-accent = "#EA4335"
-accent_end = "#FB8C00"
-accent_hover = "#FF5A6E"
-accent_active = "#C83327"
+bg = "#0A0A0C"
+bg_bottom = "#0A0A0C"
+panel_bg = "#101116"
+panel_header_bg = "#161820"
+panel_border = "#252832"
+panel_highlight = "#FFFFFF1A"
+text = "#F4F4F6"
+text_muted = "#A3ABB9"
+accent = "#E62429"
+accent_end = "#FF4D52"
+accent_hover = "#FF4D52"
+accent_active = "#B91C20"
 accent_text = "#FFFFFF"
-surface = "#1F2330"
-surface_hover = "#2A3042"
-surface_active = "#151822"
-input_bg = "#12151E"
-input_focus_border = "#FF5A6E"
-success = "#34D399"
-warning = "#FB8C00"
-danger = "#FF5A6E"
-shadow = "#0000009B"
+surface = "#161820"
+surface_hover = "#1E212C"
+surface_active = "#12141B"
+input_bg = "#08080A"
+input_focus_border = "#E62429"
+success = "#00D4A1"
+warning = "#EAB308"
+danger = "#FF4D52"
+shadow = "#0000008C"

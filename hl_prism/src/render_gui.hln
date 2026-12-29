@@ -443,10 +443,10 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
   sub = "#{render_svg.fmt_num(report.total_files)} files · #{render_svg.fmt_num(report.total_code)} code LOC · #{report.lang_stats.len} languages"
   u.header_bar("prism — #{report.repo_name}", sub) do |bar|
     hv_lbl = "Direct"
-    hv_col = hcol.color_from_hex(0xFB8C00)
+    hv_col = hcol.color_from_hex(0x7A8290)
     if report.hv_active
       hv_lbl = "HV Sandbox"
-      hv_col = hcol.color_from_hex(0x1A73E8)
+      hv_col = hcol.color_from_hex(0x00D4A1)
     end
     lic_lbl = report.repo_license
     if lic_lbl.len > 18
@@ -462,7 +462,7 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
     end
     bar.push_right(w1 + w2 + w3 + 20)
     bar.badge(hv_lbl, hv_col)
-    bar.badge(lic_lbl, hcol.color_from_hex(0x38BDF8))
+    bar.badge(lic_lbl, hcol.color_from_hex(0x2AE8BA))
     if bar.compact_button(th_lbl)
       st.theme_idx = (st.theme_idx + 1) % st.themes.len.to_i32
     end
@@ -484,10 +484,10 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
       top_lang_sub = "#{lang_name_gui(report, t0.lang_id)} (#{render_svg.fmt_pct(t0.code_lines, report.total_code)})"
     end
     u.hstack(88, col_gap) do |row|
-      row.stat_card("Source Files", render_svg.fmt_num(report.total_files), "#{fmt_bytes_gui(report.total_bytes)} · #{report.skipped_binaries} bin skipped", hcol.color_from_hex(0xEA4335), card_w, 86)
-      row.stat_card("Lines of Code", render_svg.fmt_num(report.total_code), "#{render_svg.fmt_num(report.total_lines)} total · #{render_svg.fmt_num(report.total_comment)} comments", hcol.color_from_hex(0xFB8C00), card_w, 86)
-      row.stat_card("Languages", "#{report.lang_stats.len}", "Lead: #{top_lang_sub}", hcol.color_from_hex(0x1A73E8), card_w, 86)
-      row.stat_card("Dependency Edges", render_svg.fmt_num(report.edges.len.to_i64), "#{report.builds.len} build(s) · #{report.lang_flows.len} cross-lang", hcol.color_from_hex(0x6366F1), card_w, 86)
+      row.stat_card("Source Files", render_svg.fmt_num(report.total_files), "#{fmt_bytes_gui(report.total_bytes)} · #{report.skipped_binaries} bin skipped", hcol.color_from_hex(0xE62429), card_w, 86)
+      row.stat_card("Lines of Code", render_svg.fmt_num(report.total_code), "#{render_svg.fmt_num(report.total_lines)} total · #{render_svg.fmt_num(report.total_comment)} comments", hcol.color_from_hex(0xFF4D52), card_w, 86)
+      row.stat_card("Languages", "#{report.lang_stats.len}", "Lead: #{top_lang_sub}", hcol.color_from_hex(0x00D4A1), card_w, 86)
+      row.stat_card("Dependency Edges", render_svg.fmt_num(report.edges.len.to_i64), "#{report.builds.len} build(s) · #{report.lang_flows.len} cross-lang", hcol.color_from_hex(0xA3ABB9), card_w, 86)
     end
     u.space(6)
 

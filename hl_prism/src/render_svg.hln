@@ -118,45 +118,46 @@ def render_svg(report: graph.RepoReport) -> String
   end
   height = bot_y + bot_h + 52
 
-  out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 #{width} #{height}\" width=\"#{width}\" height=\"#{height}\" font-family=\"'Google Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif\">")
+  out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 #{width} #{height}\" width=\"#{width}\" height=\"#{height}\" font-family=\"'Inter Display','Inter',system-ui,-apple-system,'Segoe UI',sans-serif\">")
   out.push("<defs>")
-  out.push("  <linearGradient id=\"hGrad\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ea4335\"/><stop offset=\"52%\" stop-color=\"#ff4e78\"/><stop offset=\"100%\" stop-color=\"#fb8c00\"/></linearGradient>")
-  out.push("  <linearGradient id=\"hvGrad\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"><stop offset=\"0%\" stop-color=\"#1a73e8\"/><stop offset=\"55%\" stop-color=\"#6366f1\"/><stop offset=\"100%\" stop-color=\"#38bdf8\"/></linearGradient>")
+  out.push("  <linearGradient id=\"hGrad\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#e62429\"/><stop offset=\"100%\" stop-color=\"#ff4d52\"/></linearGradient>")
+  out.push("  <linearGradient id=\"hvGrad\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"><stop offset=\"0%\" stop-color=\"#00d4a1\"/><stop offset=\"100%\" stop-color=\"#2ae8ba\"/></linearGradient>")
   out.push("</defs>")
-  out.push("<rect width=\"#{width}\" height=\"#{height}\" rx=\"24\" fill=\"#0f1117\"/>")
-  out.push("<rect x=\"1\" y=\"1\" width=\"#{width - 2}\" height=\"#{height - 2}\" rx=\"23\" fill=\"none\" stroke=\"#2b3142\" stroke-width=\"1.5\"/>")
+  out.push("<rect width=\"#{width}\" height=\"#{height}\" rx=\"24\" fill=\"#0a0a0c\"/>")
+  out.push("<rect x=\"1\" y=\"1\" width=\"#{width - 2}\" height=\"#{height - 2}\" rx=\"23\" fill=\"none\" stroke=\"#252832\" stroke-width=\"1.5\"/>")
 
-  # Header with H gradient brand mark
+  # Header with H brand mark
   out.push("<rect x=\"36\" y=\"26\" width=\"38\" height=\"38\" rx=\"12\" fill=\"url(#hGrad)\"/>")
   out.push("<text x=\"55\" y=\"52\" text-anchor=\"middle\" font-size=\"20\" font-weight=\"800\" fill=\"#ffffff\">H</text>")
-  out.push("<text x=\"88\" y=\"48\" font-size=\"24\" font-weight=\"700\" fill=\"#edf0f7\">#{xml_esc(report.repo_name)}</text>")
-  out.push("<text x=\"88\" y=\"72\" font-size=\"13\" fill=\"#9ba3b4\">#{report.total_files} files · #{fmt_num(report.total_code)} code lines · #{report.lang_stats.len} languages · #{report.edges.len} module links</text>")
+  out.push("<text x=\"88\" y=\"48\" font-size=\"24\" font-weight=\"700\" fill=\"#f4f4f6\">#{xml_esc(report.repo_name)}</text>")
+  out.push("<text x=\"88\" y=\"72\" font-size=\"13\" fill=\"#a3abb9\">#{report.total_files} files · #{fmt_num(report.total_code)} code lines · #{report.lang_stats.len} languages · #{report.edges.len} module links</text>")
 
   # License + HV badges
-  lic_bg = "#1f2330"
+  lic_bg = "#161820"
   if report.repo_license_status == "open"
-    lic_bg = "#0f2e1f"
+    lic_bg = "#0d2620"
   elsif report.repo_license_status == "closed" or report.repo_license_status == "non_osi"
-    lic_bg = "#45141a"
+    lic_bg = "#2b1214"
   end
   lic_text = "License: " + report.repo_license
   if lic_text.len > 28
     lic_text = lic_text.slice(0, 28).to_string
   end
-  out.push("<rect x=\"700\" y=\"30\" width=\"210\" height=\"28\" rx=\"14\" fill=\"#{lic_bg}\" stroke=\"#2b3142\" stroke-width=\"1\"/>")
-  out.push("<text x=\"805\" y=\"49\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#edf0f7\">#{xml_esc(lic_text)}</text>")
+  out.push("<rect x=\"700\" y=\"30\" width=\"210\" height=\"28\" rx=\"14\" fill=\"#{lic_bg}\" stroke=\"#252832\" stroke-width=\"1\"/>")
+  out.push("<text x=\"805\" y=\"49\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#f4f4f6\">#{xml_esc(lic_text)}</text>")
 
-  hv_bg = pick(report.hv_active, "url(#hvGrad)", "#1f2330")
+  hv_bg = pick(report.hv_active, "url(#hvGrad)", "#161820")
+  hv_fg = pick(report.hv_active, "#0a0a0c", "#f4f4f6")
   hv_lbl = pick(report.hv_active, "HV Sandbox: Active", "Direct Mode")
-  out.push("<rect x=\"922\" y=\"30\" width=\"162\" height=\"28\" rx=\"14\" fill=\"#{hv_bg}\" stroke=\"#38bdf8\" stroke-opacity=\"0.35\" stroke-width=\"1\"/>")
-  out.push("<text x=\"1003\" y=\"49\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#ffffff\">#{hv_lbl}</text>")
+  out.push("<rect x=\"922\" y=\"30\" width=\"162\" height=\"28\" rx=\"14\" fill=\"#{hv_bg}\" stroke=\"#00d4a1\" stroke-opacity=\"0.35\" stroke-width=\"1\"/>")
+  out.push("<text x=\"1003\" y=\"49\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#{hv_fg}\">#{hv_lbl}</text>")
 
   # Stacked proportional language bar
   bar_x: F64 = 36.0
   bar_w: F64 = 1048.0
   bar_y = 100
   out.push("<clipPath id=\"stackClip\"><rect x=\"36\" y=\"#{bar_y}\" width=\"1048\" height=\"24\" rx=\"12\"/></clipPath>")
-  out.push("<rect x=\"36\" y=\"#{bar_y}\" width=\"1048\" height=\"24\" rx=\"12\" fill=\"#1e293b\"/>")
+  out.push("<rect x=\"36\" y=\"#{bar_y}\" width=\"1048\" height=\"24\" rx=\"12\" fill=\"#161820\"/>")
   out.push("<g clip-path=\"url(#stackClip)\">")
   cur_x = bar_x
   si: Usize = 0
@@ -176,8 +177,8 @@ def render_svg(report: graph.RepoReport) -> String
   out.push("</g>")
 
   # Donut Chart card
-  out.push("<rect x=\"36\" y=\"148\" width=\"380\" height=\"#{top_section_h - 148}\" rx=\"20\" fill=\"#171a23\" stroke=\"#2b3142\" stroke-width=\"1\"/>")
-  out.push("<text x=\"58\" y=\"178\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">Language Share</text>")
+  out.push("<rect x=\"36\" y=\"148\" width=\"380\" height=\"#{top_section_h - 148}\" rx=\"20\" fill=\"#101116\" stroke=\"#252832\" stroke-width=\"1\"/>")
+  out.push("<text x=\"58\" y=\"178\" font-size=\"15\" font-weight=\"700\" fill=\"#f4f4f6\">Language Share</text>")
   cx: F64 = 226.0
   cy: F64 = 312.0
   pi2 = 6.283185307179586
@@ -196,22 +197,22 @@ def render_svg(report: graph.RepoReport) -> String
       di += 1
     end
   else
-    out.push("<circle cx=\"226\" cy=\"312\" r=\"85\" fill=\"none\" stroke=\"#334155\" stroke-width=\"44\"/>")
+    out.push("<circle cx=\"226\" cy=\"312\" r=\"85\" fill=\"none\" stroke=\"#252832\" stroke-width=\"44\"/>")
   end
-  out.push("<text x=\"226\" y=\"306\" text-anchor=\"middle\" font-size=\"26\" font-weight=\"700\" fill=\"#f8fafc\">#{fmt_num(report.total_code)}</text>")
-  out.push("<text x=\"226\" y=\"329\" text-anchor=\"middle\" font-size=\"12\" fill=\"#94a3b8\">code lines</text>")
+  out.push("<text x=\"226\" y=\"306\" text-anchor=\"middle\" font-size=\"26\" font-weight=\"700\" fill=\"#f4f4f6\" font-family=\"'JetBrains Mono',ui-monospace,monospace\">#{fmt_num(report.total_code)}</text>")
+  out.push("<text x=\"226\" y=\"329\" text-anchor=\"middle\" font-size=\"12\" fill=\"#a3abb9\">code lines</text>")
 
   # Horizontal Language Bars card
-  out.push("<rect x=\"436\" y=\"148\" width=\"648\" height=\"#{top_section_h - 148}\" rx=\"20\" fill=\"#171a23\" stroke=\"#2b3142\" stroke-width=\"1\"/>")
-  out.push("<text x=\"458\" y=\"178\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">Languages &amp; Brand Colors</text>")
+  out.push("<rect x=\"436\" y=\"148\" width=\"648\" height=\"#{top_section_h - 148}\" rx=\"20\" fill=\"#101116\" stroke=\"#252832\" stroke-width=\"1\"/>")
+  out.push("<text x=\"458\" y=\"178\" font-size=\"15\" font-weight=\"700\" fill=\"#f4f4f6\">Languages &amp; Brand Colors</text>")
   bi: Usize = 0
   while bi < bar_count
     st = report.lang_stats[bi]
     ld = report.catalog[st.lang_id.to_usize]
     ry = 204 + bi.to_i64 * 28
     # Swatch + label
-    out.push("<rect x=\"458\" y=\"#{ry - 10}\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#{ld.color}\" stroke=\"#475569\" stroke-width=\"0.6\"/>")
-    out.push("<text x=\"478\" y=\"#{ry}\" font-size=\"13\" font-weight=\"600\" fill=\"#f1f5f9\">#{xml_esc(ld.name)}</text>")
+    out.push("<rect x=\"458\" y=\"#{ry - 10}\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#{ld.color}\" stroke=\"#252832\" stroke-width=\"0.6\"/>")
+    out.push("<text x=\"478\" y=\"#{ry}\" font-size=\"13\" font-weight=\"600\" fill=\"#f4f4f6\">#{xml_esc(ld.name)}</text>")
     # Bar track + fill
     max_code = report.lang_stats[0].code_lines
     if max_code <= 0
@@ -221,17 +222,17 @@ def render_svg(report: graph.RepoReport) -> String
     if bw < 3.0 and st.code_lines > 0
       bw = 3.0
     end
-    out.push("<rect x=\"608\" y=\"#{ry - 10}\" width=\"340\" height=\"12\" rx=\"6\" fill=\"#1e293b\"/>")
+    out.push("<rect x=\"608\" y=\"#{ry - 10}\" width=\"340\" height=\"12\" rx=\"6\" fill=\"#161820\"/>")
     out.push("<rect x=\"608\" y=\"#{ry - 10}\" width=\"#{fmt_f2(bw)}\" height=\"12\" rx=\"6\" fill=\"#{ld.color}\"/>")
-    out.push("<text x=\"960\" y=\"#{ry}\" font-size=\"12\" fill=\"#cbd5e1\">#{fmt_pct(st.code_lines, report.total_code)} · #{fmt_num(st.code_lines)} (#{st.files})</text>")
+    out.push("<text x=\"960\" y=\"#{ry}\" font-size=\"12\" fill=\"#a3abb9\" font-family=\"'JetBrains Mono',ui-monospace,monospace\">#{fmt_pct(st.code_lines, report.total_code)} · #{fmt_num(st.code_lines)} (#{st.files})</text>")
     bi += 1
   end
 
   # Bottom left: Cross-language communication flow
-  out.push("<rect x=\"36\" y=\"#{bot_y}\" width=\"560\" height=\"#{bot_h}\" rx=\"20\" fill=\"#171a23\" stroke=\"#2b3142\" stroke-width=\"1\"/>")
-  out.push("<text x=\"58\" y=\"#{bot_y + 30}\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">How Parts Talk to Each Other</text>")
+  out.push("<rect x=\"36\" y=\"#{bot_y}\" width=\"560\" height=\"#{bot_h}\" rx=\"20\" fill=\"#101116\" stroke=\"#252832\" stroke-width=\"1\"/>")
+  out.push("<text x=\"58\" y=\"#{bot_y + 30}\" font-size=\"15\" font-weight=\"700\" fill=\"#f4f4f6\">How Parts Talk to Each Other</text>")
   if flow_count == 0
-    out.push("<text x=\"58\" y=\"#{bot_y + 68}\" font-size=\"13\" fill=\"#64748b\">No cross-language or module links detected.</text>")
+    out.push("<text x=\"58\" y=\"#{bot_y + 68}\" font-size=\"13\" fill=\"#7a8290\">No cross-language or module links detected.</text>")
   else
     fi: Usize = 0
     while fi < flow_count
@@ -241,46 +242,46 @@ def render_svg(report: graph.RepoReport) -> String
       fy = bot_y + 58 + fi.to_i64 * 22
       out.push("<rect x=\"58\" y=\"#{fy - 11}\" width=\"110\" height=\"18\" rx=\"9\" fill=\"#{src.color}\"/>")
       out.push("<text x=\"113\" y=\"#{fy + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"700\" fill=\"#{src.text_color}\">#{xml_esc(src.name)}</text>")
-      out.push("<line x1=\"174\" y1=\"#{fy - 2}\" x2=\"282\" y2=\"#{fy - 2}\" stroke=\"#64748b\" stroke-width=\"1.5\"/>")
-      out.push("<polygon points=\"282,#{fy - 6} 290,#{fy - 2} 282,#{fy + 2}\" fill=\"#94a3b8\"/>")
-      out.push("<text x=\"230\" y=\"#{fy - 6}\" text-anchor=\"middle\" font-size=\"10\" fill=\"#94a3b8\">#{xml_esc(fl.kind)} (#{fl.count})</text>")
+      out.push("<line x1=\"174\" y1=\"#{fy - 2}\" x2=\"282\" y2=\"#{fy - 2}\" stroke=\"#7a8290\" stroke-width=\"1.5\"/>")
+      out.push("<polygon points=\"282,#{fy - 6} 290,#{fy - 2} 282,#{fy + 2}\" fill=\"#a3abb9\"/>")
+      out.push("<text x=\"230\" y=\"#{fy - 6}\" text-anchor=\"middle\" font-size=\"10\" fill=\"#a3abb9\">#{xml_esc(fl.kind)} (#{fl.count})</text>")
       out.push("<rect x=\"296\" y=\"#{fy - 11}\" width=\"110\" height=\"18\" rx=\"9\" fill=\"#{dst.color}\"/>")
       out.push("<text x=\"351\" y=\"#{fy + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"700\" fill=\"#{dst.text_color}\">#{xml_esc(dst.name)}</text>")
-      out.push("<text x=\"420\" y=\"#{fy + 2}\" font-size=\"11\" fill=\"#94a3b8\">#{fl.count} link#{pick(fl.count == 1, "", "s")}</text>")
+      out.push("<text x=\"420\" y=\"#{fy + 2}\" font-size=\"11\" fill=\"#a3abb9\">#{fl.count} link#{pick(fl.count == 1, "", "s")}</text>")
       fi += 1
     end
   end
 
   # Bottom right: Build pipeline + Guardrails summary
-  out.push("<rect x=\"616\" y=\"#{bot_y}\" width=\"468\" height=\"#{bot_h}\" rx=\"20\" fill=\"#171a23\" stroke=\"#2b3142\" stroke-width=\"1\"/>")
-  out.push("<text x=\"638\" y=\"#{bot_y + 30}\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">Build Graph &amp; Guardrails</text>")
+  out.push("<rect x=\"616\" y=\"#{bot_y}\" width=\"468\" height=\"#{bot_h}\" rx=\"20\" fill=\"#101116\" stroke=\"#252832\" stroke-width=\"1\"/>")
+  out.push("<text x=\"638\" y=\"#{bot_y + 30}\" font-size=\"15\" font-weight=\"700\" fill=\"#f4f4f6\">Build Graph &amp; Guardrails</text>")
   if build_count == 0
-    out.push("<text x=\"638\" y=\"#{bot_y + 64}\" font-size=\"13\" fill=\"#64748b\">No build manifests detected.</text>")
+    out.push("<text x=\"638\" y=\"#{bot_y + 64}\" font-size=\"13\" fill=\"#7a8290\">No build manifests detected.</text>")
   else
     bidx: Usize = 0
     while bidx < build_count
       bn = report.builds[bidx]
       by = bot_y + 60 + bidx.to_i64 * 28
-      out.push("<rect x=\"638\" y=\"#{by - 12}\" width=\"96\" height=\"20\" rx=\"5\" fill=\"#1e293b\" stroke=\"#38bdf8\" stroke-opacity=\"0.5\"/>")
-      out.push("<text x=\"686\" y=\"#{by + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"#7dd3fc\">#{xml_esc(bn.system_name)}</text>")
+      out.push("<rect x=\"638\" y=\"#{by - 12}\" width=\"96\" height=\"20\" rx=\"5\" fill=\"#161820\" stroke=\"#00d4a1\" stroke-opacity=\"0.5\"/>")
+      out.push("<text x=\"686\" y=\"#{by + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"#2ae8ba\">#{xml_esc(bn.system_name)}</text>")
       mp = bn.manifest_path
       if mp.len > 42
         mp = "..." + mp.slice(mp.len - 39, mp.len).to_string
       end
-      out.push("<text x=\"744\" y=\"#{by + 2}\" font-size=\"12\" fill=\"#cbd5e1\">#{xml_esc(mp)}</text>")
+      out.push("<text x=\"744\" y=\"#{by + 2}\" font-size=\"12\" fill=\"#a3abb9\" font-family=\"'JetBrains Mono',ui-monospace,monospace\">#{xml_esc(mp)}</text>")
       bidx += 1
     end
   end
   # Guardrail summary pill at bottom of right card
   gy = bot_y + bot_h - 42
-  out.push("<rect x=\"638\" y=\"#{gy}\" width=\"204\" height=\"26\" rx=\"6\" fill=\"#1e293b\"/>")
-  out.push("<text x=\"740\" y=\"#{gy + 17}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#fbbf24\">Skipped binaries: #{report.skipped_binaries}</text>")
-  rej_col = pick(report.rejected_licenses > 0, "#f87171", "#4ade80")
-  out.push("<rect x=\"854\" y=\"#{gy}\" width=\"208\" height=\"26\" rx=\"6\" fill=\"#1e293b\"/>")
+  out.push("<rect x=\"638\" y=\"#{gy}\" width=\"204\" height=\"26\" rx=\"6\" fill=\"#161820\"/>")
+  out.push("<text x=\"740\" y=\"#{gy + 17}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#eab308\">Skipped binaries: #{report.skipped_binaries}</text>")
+  rej_col = pick(report.rejected_licenses > 0, "#ff4d52", "#00d4a1")
+  out.push("<rect x=\"854\" y=\"#{gy}\" width=\"208\" height=\"26\" rx=\"6\" fill=\"#161820\"/>")
   out.push("<text x=\"958\" y=\"#{gy + 17}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#{rej_col}\">Rejected licenses: #{report.rejected_licenses}</text>")
 
   # Footer
-  out.push("<text x=\"36\" y=\"#{height - 18}\" font-size=\"11\" fill=\"#64748b\">Generated by prism (H + HV dual-plane analyzer) · Policy: #{xml_esc(report.license_policy)}</text>")
+  out.push("<text x=\"36\" y=\"#{height - 18}\" font-size=\"11\" fill=\"#7a8290\">Generated by prism (H + HV dual-plane analyzer) · Policy: #{xml_esc(report.license_policy)}</text>")
   out.push("</svg>")
   str.join(out, "\n")
 end

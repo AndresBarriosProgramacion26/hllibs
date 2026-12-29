@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# H Wave — Real-time @[nogc] Audio Studio Material 3 Expressive dark theme for hlgui.
+# H Wave — Real-time @[nogc] Audio Studio obsidian-slate and Signal Red theme for hlgui.
 
 name = "H Wave"
 slug = "h-wave"
@@ -11,31 +11,31 @@ corner_radius = 16
 border_width = 1
 panel_padding = 14
 item_gap = 8
-shadow_blur = 12
+shadow_blur = 6
 heading_font = "sans"
 body_font = "sans"
 show_accent_bar = true
 
 [colors]
-bg = "#101218"
-bg_bottom = "#141720"
-panel_bg = "#171B24"
-panel_header_bg = "#1E2330"
-panel_border = "#2D3345"
-panel_highlight = "#FF5A6E14"
-text = "#F0F2F8"
-text_muted = "#98A1B3"
-accent = "#EA4335"
-accent_end = "#FB8C00"
-accent_hover = "#FF4E78"
-accent_active = "#C73226"
+bg = "#0D0E13"
+bg_bottom = "#0B0C10"
+panel_bg = "#14161E"
+panel_header_bg = "#1B1E28"
+panel_border = "#282C38"
+panel_highlight = "#E6242924"
+text = "#F4F4F6"
+text_muted = "#A3ABB9"
+accent = "#E62429"
+accent_end = "#FF4D52"
+accent_hover = "#FF4D52"
+accent_active = "#B91C20"
 accent_text = "#FFFFFF"
-surface = "#202533"
-surface_hover = "#2B3244"
-surface_active = "#161A24"
-input_bg = "#0D1017"
-input_focus_border = "#FF4E78"
-success = "#2DD4BF"
-warning = "#F59E0B"
-danger = "#FF5A6E"
-shadow = "#000000A5"
+surface = "#1B1E28"
+surface_hover = "#242834"
+surface_active = "#12141B"
+input_bg = "#090A0E"
+input_focus_border = "#FF4D52"
+success = "#00D4A1"
+warning = "#EAB308"
+danger = "#FF4D52"
+shadow = "#00000091"
