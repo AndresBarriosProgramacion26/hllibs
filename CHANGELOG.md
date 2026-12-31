@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `hlgraphics`: Added `@[nogc]` zero-allocation `canvas_fill_arc` (anti-aliased radial ring/arc fill with modulo-360 wrap-around handling and clip/overflow bounds checks) and `canvas_fill_ring` helper in `src/canvas.hln`, with unit and pixel-readback tests in `tests/hlgraphics_test.hln`.
+- `hlgui`: Added `wrapped_label` (word-boundary wrapping to `available_width()` with UTF-8 splitting and `...` truncation), `kv_grid` (compact bordered multi-column metadata grid for inspector panels), and `selectable_card` (rounded list card with left accent stripe, hover/selected border, optional pill badge, muted subtitle, and overlay-aware click/Enter handling) on `Ui` in `src/ui.hln`, with headless pixel-readback and interaction tests in `tests/hlgui_test.hln`.
 - `hl_openssl` (`0.1.0`): Added dynamic OpenSSL 3+ `libcrypto` (`EVP_*`) binding over `std/ffi` (no `-lcrypto` link flag, zero vendored C code) with runtime version/PQC capability probes, `secure_zero`, `ct_equal` (`CRYPTO_memcmp`), `rand_bytes` (`RAND_bytes`), SHA-2/SHA-3 digests, HMAC, PBKDF2-HMAC, HKDF (`EVP_KDF`), AES-256-GCM AEAD, Ed25519, P-384 (SPKI/PKCS#8 DER, SHA-384), and optional OpenSSL 3.5+ `ML-DSA-87` and `ML-KEM-1024` wrappers. Added `hl_openssl` to `Makefile` `PACKAGES`.
 
 ## 0.5.9

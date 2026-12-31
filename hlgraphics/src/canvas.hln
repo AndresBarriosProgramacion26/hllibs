@@ -819,6 +819,260 @@ def canvas_fill_circle_parallel(
     end)
 end
 
+priv const arc_pi: F32 = 3.14159265
+priv const arc_half_pi: F32 = 1.57079632
+priv const arc_deg_to_rad: F32 = 0.0174532925
+priv const arc_rad_to_deg: F32 = 57.2957795
+
+@[nogc]
+priv def arc_is_finite_f32(v: F32) -> Bool
+  ((bitcast[U32](v) >> 23) & 0xFF) != 0xFF
+end
+
+@[nogc]
+priv def arc_abs_f32(v: F32) -> F32
+  if v < 0.0.to_f32
+    return 0.0.to_f32 - v
+  end
+  v
+end
+
+@[nogc]
+priv def arc_atan_unit(z: F32) -> F32
+  z2 = z * z
+  z * (0.9998660.to_f32 - z2 * (0.3302995.to_f32 - z2 * (0.1801410.to_f32 - z2 * (0.0851330.to_f32 - z2 * 0.0208351.to_f32))))
+end
+
+@[nogc]
+priv def arc_atan2_deg(y: F32, x: F32) -> F32
+  ax = arc_abs_f32(x)
+  ay = arc_abs_f32(y)
+  if ax == 0.0.to_f32 and ay == 0.0.to_f32
+    return 0.0.to_f32
+  end
+  a: F32 = 0.0.to_f32
+  if ax >= ay
+    a = arc_atan_unit(y / x)
+    if x < 0.0.to_f32
+      if y >= 0.0.to_f32
+        a = a + arc_pi
+      else
+        a = a - arc_pi
+      end
+    end
+  else
+    a = arc_atan_unit(x / y)
+    if y > 0.0.to_f32
+      a = arc_half_pi - a
+    else
+      a = (0.0.to_f32 - arc_half_pi) - a
+    end
+  end
+  deg = a * arc_rad_to_deg
+  if deg < 0.0.to_f32
+    deg = deg + 360.0.to_f32
+  end
+  if deg >= 360.0.to_f32
+    deg = deg - 360.0.to_f32
+  end
+  deg
+end
+
+@[nogc]
+priv def arc_mod_360(deg: F32) -> F32
+  d = deg.to_f64
+  if d > 36000000.0 or d < -36000000.0
+    return 0.0.to_f32
+  end
+  k = (d / 360.0).to_i64
+  m = d - k.to_f64 * 360.0
+  if m < 0.0
+    m = m + 360.0
+  end
+  if m >= 360.0
+    m = m - 360.0
+  end
+  m.to_f32
+end
+
+# Anti-aliased radial ring/arc fill with zero heap allocations.
+# Angles are in degrees, measured clockwise from +X (3 o'clock) in screen space.
+# sweep = end_deg - start_deg: <= 0 draws nothing, >= 360 fills a complete ring,
+# and angles outside [0, 360) wrap cleanly modulo 360.
+@[nogc]
+def canvas_fill_arc(
+    c: Ptr[Canvas],
+    cx: I32,
+    cy: I32,
+    r_inner: I32,
+    r_outer: I32,
+    start_deg: F32,
+    end_deg: F32,
+    col: Color
+  ) -> Void
+  if col.a == 0 or r_outer <= 0 or r_outer <= r_inner or c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
+    return
+  end
+  if !arc_is_finite_f32(start_deg) or !arc_is_finite_f32(end_deg)
+    return
+  end
+  sweep64 = end_deg.to_f64 - start_deg.to_f64
+  if !(sweep64 > 0.0)
+    return
+  end
+  full = sweep64 >= 360.0
+  sweep = sweep64.to_f32
+  if full
+    sweep = 360.0.to_f32
+  end
+  start_norm = arc_mod_360(start_deg)
+
+  ri = r_inner
+  if ri < 0
+    ri = 0
+  end
+  f_rin = ri.to_f32
+  f_rout = r_outer.to_f32
+  min_r_guard = f_rin - 1.0.to_f32
+  if min_r_guard < 0.0.to_f32
+    min_r_guard = 0.0.to_f32
+  end
+  max_r_guard = f_rout + 1.0.to_f32
+  min_r2 = min_r_guard * min_r_guard
+  max_r2 = max_r_guard * max_r_guard
+
+  clip = canvas_clip(c)
+  cx0 = clip.x.to_i64
+  cy0 = clip.y.to_i64
+  cx1 = cx0 + clip.w.to_i64
+  cy1 = cy0 + clip.h.to_i64
+  if cx0 < 0
+    cx0 = 0
+  end
+  if cy0 < 0
+    cy0 = 0
+  end
+  if cx1 > c.width.to_i64
+    cx1 = c.width.to_i64
+  end
+  if cy1 > c.height.to_i64
+    cy1 = c.height.to_i64
+  end
+  cx64 = cx.to_i64
+  cy64 = cy.to_i64
+  ro64 = r_outer.to_i64
+  bx0 = cx64 - ro64 - 1
+  by0 = cy64 - ro64 - 1
+  bx1 = cx64 + ro64 + 2
+  by1 = cy64 + ro64 + 2
+  vx0 = bx0
+  if cx0 > vx0
+    vx0 = cx0
+  end
+  vy0 = by0
+  if cy0 > vy0
+    vy0 = cy0
+  end
+  vx1 = bx1
+  if cx1 < vx1
+    vx1 = cx1
+  end
+  vy1 = by1
+  if cy1 < vy1
+    vy1 = cy1
+  end
+  if vx0 >= vx1 or vy0 >= vy1
+    return
+  end
+
+  y = vy0.to_i32
+  y_end = vy1.to_i32
+  x_start = vx0.to_i32
+  x_end = vx1.to_i32
+  while y < y_end
+    dy = (y.to_i64 - cy64).to_f32
+    dy2 = dy * dy
+    row_off = y * c.stride
+    x = x_start
+    while x < x_end
+      dx = (x.to_i64 - cx64).to_f32
+      dist2 = dx * dx + dy2
+      if dist2 >= min_r2 and dist2 <= max_r2
+        dist = fast_sqrt_f32(dist2)
+        d_rad = dist - f_rout
+        if ri > 0
+          d_in = f_rin - dist
+          if d_in > d_rad
+            d_rad = d_in
+          end
+        end
+        if d_rad < 0.75.to_f32
+          cov_rad = 0.75.to_f32 - d_rad
+          if cov_rad > 1.0.to_f32
+            cov_rad = 1.0.to_f32
+          elsif cov_rad < 0.0.to_f32
+            cov_rad = 0.0.to_f32
+          end
+          cov_ang: F32 = 1.0.to_f32
+          if !full
+            ang = arc_atan2_deg(dy, dx)
+            rel = ang - start_norm
+            if rel < 0.0.to_f32
+              rel = rel + 360.0.to_f32
+            end
+            if rel >= 360.0.to_f32
+              rel = rel - 360.0.to_f32
+            end
+            signed_deg: F32 = 0.0.to_f32
+            if rel <= sweep
+              d_lo = rel
+              d_hi = sweep - rel
+              signed_deg = d_lo
+              if d_hi < signed_deg
+                signed_deg = d_hi
+              end
+            else
+              out_hi = rel - sweep
+              out_lo = 360.0.to_f32 - rel
+              out_d = out_hi
+              if out_lo < out_d
+                out_d = out_lo
+              end
+              signed_deg = 0.0.to_f32 - out_d
+            end
+            edge_px = signed_deg * arc_deg_to_rad * dist
+            cov_ang = edge_px + 0.5.to_f32
+            if cov_ang > 1.0.to_f32
+              cov_ang = 1.0.to_f32
+            elsif cov_ang < 0.0.to_f32
+              cov_ang = 0.0.to_f32
+            end
+            span_px = sweep * arc_deg_to_rad * dist
+            if span_px < 1.0.to_f32
+              cov_ang = cov_ang * span_px
+            end
+          end
+          cov = cov_rad * cov_ang
+          if cov > 0.0.to_f32
+            a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+            if a_eff > 0
+              idx = (row_off + x).to_usize
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+            end
+          end
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_fill_ring(c: Ptr[Canvas], cx: I32, cy: I32, r_inner: I32, r_outer: I32, col: Color) -> Void
+  canvas_fill_arc(c, cx, cy, r_inner, r_outer, 0.0.to_f32, 360.0.to_f32, col)
+end
+
 # Anti-aliased line segment using distance-to-segment SDF.
 @[nogc]
 def canvas_draw_line_aa(c: Ptr[Canvas], x0: I32, y0: I32, x1: I32, y1: I32, thickness: F32, col: Color) -> Void

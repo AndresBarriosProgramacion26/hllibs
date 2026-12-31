@@ -3231,3 +3231,354 @@ def test_theme_io_fixes_and_chart_f64_normalization() -> Void
   u.end_frame()
   t.assert_eq(tm_hit, 0, "treemap tile 0 spans full left area with huge F64 values")
 end
+
+def test_wrapped_label_kv_grid_and_selectable_card() -> Void
+  w: I32 = 420
+  h: I32 = 480
+  total = (w * h).to_usize
+  raw_a = t_calloc(total, 4)
+  raw_b = t_calloc(total, 4)
+  raw_c = t_calloc(total, 4)
+  t.assert(raw_a != nil and raw_b != nil and raw_c != nil, "alloc primitive test fbs")
+  if raw_a == nil or raw_b == nil or raw_c == nil
+    return
+  end
+  defer t_free(raw_a)
+  defer t_free(raw_b)
+  defer t_free(raw_c)
+
+  fb_a = bitcast[Ptr[U32]](raw_a)
+  fb_b = bitcast[Ptr[U32]](raw_b)
+  fb_c = bitcast[Ptr[U32]](raw_c)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(fb_a, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # 1. wrapped_label: single line vs wrapped vs truncated max_lines + muted + edge cases
+  long_text = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma"
+  r_empty = Rect.new(0, 0, 0, 0)
+  r_short = Rect.new(0, 0, 0, 0)
+  r_one = Rect.new(0, 0, 0, 0)
+  r_three = Rect.new(0, 0, 0, 0)
+  r_muted = Rect.new(0, 0, 0, 0)
+  r_nl = Rect.new(0, 0, 0, 0)
+  r_word = Rect.new(0, 0, 0, 0)
+
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Wrap", 180, 420) do |p|
+    r_before = p.last_rect
+    p.wrapped_label("", 3, false)
+    p.wrapped_label(long_text, 0, false)
+    t.assert_eq(p.last_rect.h, r_before.h, "empty or max_lines=0 wrapped_label draws nothing")
+
+    p.wrapped_label("Short", 3, false)
+    r_short = p.last_rect
+    p.wrapped_label(long_text, 1, false)
+    r_one = p.last_rect
+    p.wrapped_label(long_text, 3, false)
+    r_three = p.last_rect
+    p.wrapped_label(long_text, 2, true)
+    r_muted = p.last_rect
+    p.wrapped_label("one\ntwo\nthree\nfour", 2, false)
+    r_nl = p.last_rect
+    p.wrapped_label("supercalifragilisticexpialidocioussupercalifragilistic", 2, false)
+    r_word = p.last_rect
+  end
+  u.end_frame()
+
+  t.assert(r_short.h > 0 and r_short.w <= 180, "short wrapped_label fits panel width")
+  t.assert_eq(r_one.h, r_short.h, "max_lines=1 matches single-line height")
+  t.assert_eq(r_three.h, r_short.h * 3, "long text wraps to max_lines=3 height")
+  t.assert_eq(r_nl.h, r_short.h * 2, "explicit newlines respect max_lines=2")
+  t.assert_eq(r_word.h, r_short.h * 2, "overlong single word splits and caps at max_lines=2")
+  t.assert(r_muted.h > 0 and r_muted.h <= r_short.h * 2, "muted wrapped_label fits 2 compact lines")
+  copy_fb(fb_b, fb_a, total)
+
+  # Truncation must actually render visible text pixels inside r_one and stay inside r_one width
+  t.assert(count_diff_pixels(fb_a, fb_b, w, r_one.x, r_one.y, r_one.w, r_one.h) == 0, "sanity copy")
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Wrap", 180, 420) do |p|
+    p.wrapped_label("Short", 3, false)
+    r_empty = p.last_rect
+  end
+  u.end_frame()
+  t.assert(count_diff_pixels(fb_a, fb_b, w, r_one.x, r_one.y, r_one.w, r_one.h) > 30, "wrapped_label draws visible pixels")
+  t.assert(count_diff_pixels(fb_a, fb_b, w, r_three.x, r_three.y, r_three.w, r_three.h) > 60, "multi-line wrapped_label draws visible pixels")
+  t.assert(count_diff_pixels(fb_a, fb_b, w, r_one.x + r_one.w + 2, r_one.y, 20, r_one.h) == 0, "wrapped_label does not overflow right edge")
+
+  # Verify short vs truncated max_lines=1 differs near the right half (ellipsis region)
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Wrap", 180, 420) do |p|
+    p.wrapped_label("Short", 3, false)
+    p.wrapped_label("Alpha", 1, false)
+  end
+  u.end_frame()
+  t.assert(count_diff_pixels(fb_a, fb_b, w, r_one.x + r_one.w / 2, r_one.y, r_one.w / 2, r_one.h) > 10, "truncated max_lines=1 renders right-side ellipsis/text")
+
+  # 2. kv_grid: default 2-column grid, 3-column grid, mismatched lengths, empty keys
+  keys = Array[String].new()
+  keys.push("Status")
+  keys.push("Frames")
+  keys.push("Memory")
+  keys.push("LongKeyNameThatTruncates")
+  vals = Array[String].new()
+  vals.push("Active")
+  vals.push("144 fps")
+  vals.push("18.4 MiB")
+  vals.push("VeryLongMetadataValueString")
+  vcols = Array[Color].new()
+  vcols.push(rgb(52, 211, 153))
+  vcols.push(rgb(56, 189, 248))
+  vcols.push(rgb(251, 191, 36))
+  vcols.push(rgb(248, 113, 113))
+
+  empty_k = Array[String].new()
+  short_v = Array[String].new()
+  short_v.push("OnlyOne")
+  short_c = Array[Color].new()
+
+  grid_r2 = Rect.new(0, 0, 0, 0)
+  grid_r3 = Rect.new(0, 0, 0, 0)
+  grid_r_short = Rect.new(0, 0, 0, 0)
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Inspector", 300, 400) do |p|
+    p.kv_grid(empty_k, vals, vcols)
+    p.kv_grid(keys, vals, vcols)
+    grid_r2 = p.last_rect
+    p.kv_grid(keys, vals, vcols, 3)
+    grid_r3 = p.last_rect
+    p.kv_grid(keys, short_v, short_c, 2)
+    grid_r_short = p.last_rect
+  end
+  u.end_frame()
+
+  t.assert(grid_r2.h >= 84 and grid_r2.h <= 96, "2-column kv_grid with 4 items uses 2 compact rows")
+  t.assert_eq(grid_r3.h, grid_r2.h, "3-column kv_grid with 4 items uses 2 compact rows")
+  t.assert_eq(grid_r_short.h, grid_r2.h, "mismatched vals/val_cols handled safely")
+  # Verify colored value pixels appear inside top-left cell (Status -> green)
+  green_hits: Usize = 0
+  gy = grid_r2.y + 18
+  while gy < grid_r2.y + 42
+    gx = grid_r2.x + 6
+    while gx < grid_r2.x + grid_r2.w / 2 - 4
+      pc = argb_to_color(canvas_get_pixel(&c, gx, gy))
+      if pc.g > 150 and pc.g > pc.r + 30
+        green_hits += 1
+      end
+      gx += 1
+    end
+    gy += 1
+  end
+  t.assert(green_hits > 5, "kv_grid renders colored value text in cell")
+
+  # Verify kv_grid changes pixels vs empty panel
+  copy_fb(fb_b, fb_a, total)
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Inspector", 300, 400) do |_p|
+  end
+  u.end_frame()
+  t.assert(count_diff_pixels(fb_a, fb_b, w, grid_r2.x, grid_r2.y, grid_r2.w, grid_r2.h) > 200, "kv_grid draws visible border, dividers, and text")
+
+  # 3. selectable_card: unselected vs selected vs hover, badges/subtitles, clicks, modal overlay block
+  stripe = rgb(56, 189, 248)
+  badge_c = rgb(52, 211, 153)
+  card_r = Rect.new(0, 0, 0, 0)
+  card2_r = Rect.new(0, 0, 0, 0)
+
+  # Unselected idle frame -> fb_a
+  inp.clear_frame_edges()
+  inp.mouse_x = -10
+  inp.mouse_y = -10
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    card_r = p.last_rect
+    _ = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+    card2_r = p.last_rect
+  end
+  u.end_frame()
+  # Check left accent stripe is present inside card_r
+  stripe_hits: Usize = 0
+  sy = card_r.y + 12
+  while sy < card_r.y + card_r.h - 12
+    sx = card_r.x + 4
+    while sx < card_r.x + 14
+      sc = argb_to_color(canvas_get_pixel(&c, sx, sy))
+      if sc.b > 150 and sc.g > 110 and sc.b > sc.r + 30
+        stripe_hits += 1
+      end
+      sx += 1
+    end
+    sy += 1
+  end
+  t.assert(stripe_hits > 20, "selectable_card draws left accent stripe")
+  t.assert_eq(card_r.h, 58, "selectable_card default height is 58")
+  # Verify optional badge pill renders tinted pixels on the right side of card_r
+  badge_hits: Usize = 0
+  by = card_r.y + 8
+  while by < card_r.y + 36
+    bx = card_r.x + card_r.w - 80
+    while bx < card_r.x + card_r.w - 10
+      bc = argb_to_color(canvas_get_pixel(&c, bx, by))
+      if bc.g > 80 and bc.g > bc.r + 20
+        badge_hits += 1
+      end
+      bx += 1
+    end
+    by += 1
+  end
+  t.assert(badge_hits > 10, "selectable_card renders optional pill badge")
+
+  # Selected frame -> fb_b
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, true)
+    _ = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+  copy_fb(fb_b, fb_a, total)
+
+  # Re-render unselected into fb_c for comparison
+  cc = canvas_init(fb_c, w, h)
+  canvas_set_font(&cc, &fe)
+  u.begin_frame(cc, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    _ = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+  t.assert(count_diff_pixels(fb_b, fb_c, w, card_r.x, card_r.y, card_r.w, card_r.h) > 500, "selected card visually differs from unselected card")
+
+  # Hover frame -> pointer cursor + visual hover highlight
+  inp.clear_frame_edges()
+  inp.mouse_x = card_r.x + 80
+  inp.mouse_y = card_r.y + 28
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    _ = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+  t.assert(u.cursor_hint == CursorShape.pointer, "hovering selectable_card sets pointer cursor")
+  t.assert(count_diff_pixels(fb_a, fb_c, w, card_r.x, card_r.y, card_r.w, card_r.h) > 200, "hovered card visually differs from idle card")
+
+  # Press on card A -> false; release on card A -> true
+  inp.clear_frame_edges()
+  inp.mouse_x = card_r.x + 80
+  inp.mouse_y = card_r.y + 28
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  clk_a_down = false
+  clk_b_down = false
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    clk_a_down = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    clk_b_down = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+  t.assert(!clk_a_down and !clk_b_down, "selectable_card does not fire on press alone")
+
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.mouse_released = true
+  clk_a_up = false
+  clk_b_up = false
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    clk_a_up = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    clk_b_up = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+  t.assert(clk_a_up and !clk_b_up, "selectable_card returns true on click release")
+
+  # Drag from card A to card B -> neither fires
+  inp.clear_frame_edges()
+  inp.mouse_x = card_r.x + 80
+  inp.mouse_y = card_r.y + 28
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    _ = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = card2_r.x + 80
+  inp.mouse_y = card2_r.y + 28
+  inp.mouse_down = false
+  inp.mouse_released = true
+  drag_a = false
+  drag_b = false
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    drag_a = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+    drag_b = p.selectable_card("item_b", "Plain Item", "", "", badge_c, rgb(251, 191, 36), false)
+  end
+  u.end_frame()
+  t.assert(!drag_a and !drag_b, "dragging across cards does not trigger click")
+
+  # Overlay/modal open blocks both click and Enter activation
+  inp.clear_frame_edges()
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+  end
+  _ = u.modal("blk_modal", "Dialog", true, fn() -> Void do
+  end)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = card_r.x + 80
+  inp.mouse_y = card_r.y + 28
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  inp.enter_pressed = true
+  blk_press = false
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    blk_press = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+  end
+  _ = u.modal("blk_modal", "Dialog", true, fn() -> Void do
+  end)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = card_r.x + 80
+  inp.mouse_y = card_r.y + 28
+  inp.mouse_down = false
+  inp.mouse_released = true
+  blk_release = false
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    blk_release = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+  end
+  _ = u.modal("blk_modal", "Dialog", true, fn() -> Void do
+  end)
+  u.end_frame()
+  t.assert(!blk_press and !blk_release, "selectable_card ignores clicks and Enter blocked by modal overlay")
+
+  # After modal closes, Enter activates the focused card
+  inp.clear_frame_edges()
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    _ = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+  end
+  u.end_frame()
+  inp.clear_frame_edges()
+  inp.enter_pressed = true
+  enter_clk = false
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Items", 340, 260) do |p|
+    enter_clk = p.selectable_card("item_a", "Renderer", "Software 2D backend", "ACTIVE", badge_c, stripe, false)
+  end
+  u.end_frame()
+  t.assert(enter_clk, "selectable_card activates on Enter when focused and unblocked")
+end

@@ -5740,6 +5740,467 @@ class Ui
     @last_rect = box
     out
   end
+
+  priv def truncate_styled_text_to_width(
+      text: String,
+      fpx: I32,
+      bold: Bool,
+      font_family: I32,
+      max_w: I32
+    ) -> String
+    if max_w <= 0 or text.len == 0
+      return ""
+    end
+    if canvas_measure_styled_text_px(&@canvas, text, fpx, bold, font_family) <= max_w
+      return text
+    end
+    ell = "..."
+    ell_w = canvas_measure_styled_text_px(&@canvas, ell, fpx, bold, font_family)
+    if ell_w > max_w
+      return ""
+    end
+    best: Usize = 0
+    pos: Usize = 0
+    while pos < text.len
+      nxt = ui_utf8_next_char(text, pos)
+      prefix = ui_str_slice_bytes(text, 0, nxt)
+      if canvas_measure_styled_text_px(&@canvas, prefix, fpx, bold, font_family) + ell_w <= max_w
+        best = nxt
+        pos = nxt
+      else
+        break
+      end
+    end
+    if best == 0
+      return ell
+    end
+    "#{ui_str_slice_bytes(text, 0, best)}..."
+  end
+
+  priv def truncate_with_ellipsis_styled(
+      text: String,
+      fpx: I32,
+      bold: Bool,
+      font_family: I32,
+      max_w: I32
+    ) -> String
+    self.truncate_styled_text_to_width("#{text}...", fpx, bold, font_family, max_w)
+  end
+
+  priv def wrap_has_more_content(text: String, pos: Usize) -> Bool
+    i = pos
+    while i < text.len
+      ch = text[i]
+      if ch != 32 and ch != 9 and ch != 10 and ch != 13
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  priv def wrap_text_lines(
+      text: String,
+      fpx: I32,
+      font_family: I32,
+      max_w: I32,
+      max_lines: I32
+    ) -> Array[String]
+    lines = Array[String].new()
+    if max_lines <= 0 or max_w <= 0 or text.len == 0
+      return lines
+    end
+    limit = max_lines.to_usize
+    cur = ""
+    pos: Usize = 0
+    while pos < text.len
+      b = text[pos]
+      if b == 13
+        pos += 1
+        next
+      end
+      if b == 10
+        pos += 1
+        has_more = self.wrap_has_more_content(text, pos)
+        if lines.len + 1 == limit
+          if has_more
+            lines.push(self.truncate_with_ellipsis_styled(cur, fpx, false, font_family, max_w))
+          else
+            lines.push(self.truncate_styled_text_to_width(cur, fpx, false, font_family, max_w))
+          end
+          return lines
+        end
+        lines.push(cur)
+        cur = ""
+        next
+      end
+      if b == 32 or b == 9
+        pos += 1
+        next
+      end
+      w_start = pos
+      while pos < text.len and text[pos] != 32 and text[pos] != 9 and text[pos] != 10 and text[pos] != 13
+        pos += 1
+      end
+      word = ui_str_slice_bytes(text, w_start, pos)
+      if cur.len == 0
+        if canvas_measure_styled_text_px(&@canvas, word, fpx, false, font_family) <= max_w
+          cur = word
+        else
+          rem_start = w_start
+          while rem_start < pos
+            if lines.len + 1 == limit
+              rem_word = ui_str_slice_bytes(text, rem_start, pos)
+              if self.wrap_has_more_content(text, pos)
+                lines.push(self.truncate_with_ellipsis_styled(rem_word, fpx, false, font_family, max_w))
+              else
+                lines.push(self.truncate_styled_text_to_width(rem_word, fpx, false, font_family, max_w))
+              end
+              return lines
+            end
+            chunk_end = ui_utf8_next_char(text, rem_start)
+            if chunk_end > pos
+              chunk_end = pos
+            end
+            scan = chunk_end
+            while scan < pos
+              nxt = ui_utf8_next_char(text, scan)
+              if nxt > pos
+                nxt = pos
+              end
+              cand = ui_str_slice_bytes(text, rem_start, nxt)
+              if canvas_measure_styled_text_px(&@canvas, cand, fpx, false, font_family) <= max_w
+                chunk_end = nxt
+                scan = nxt
+              else
+                break
+              end
+            end
+            chunk = ui_str_slice_bytes(text, rem_start, chunk_end)
+            if chunk_end < pos
+              lines.push(chunk)
+              rem_start = chunk_end
+            else
+              cur = chunk
+              rem_start = pos
+            end
+          end
+        end
+      else
+        cand = "#{cur} #{word}"
+        if canvas_measure_styled_text_px(&@canvas, cand, fpx, false, font_family) <= max_w
+          cur = cand
+        elsif lines.len + 1 == limit
+          lines.push(self.truncate_with_ellipsis_styled(cand, fpx, false, font_family, max_w))
+          return lines
+        else
+          lines.push(cur)
+          if canvas_measure_styled_text_px(&@canvas, word, fpx, false, font_family) <= max_w
+            cur = word
+          else
+            cur = ""
+            pos = w_start
+          end
+        end
+      end
+    end
+    if cur.len > 0
+      lines.push(self.truncate_styled_text_to_width(cur, fpx, false, font_family, max_w))
+    end
+    lines
+  end
+
+  # Word-wrapped label fitting available_width(), truncating the final line with "..." if needed.
+  def wrapped_label(text: String, max_lines: I32 = 3, muted: Bool = false) -> Void
+    max_w = self.available_width()
+    if max_lines <= 0 or max_w <= 0 or text.len == 0
+      return
+    end
+    fpx = self.scaled_i32(14)
+    col = @theme.text
+    min_lh = self.scaled_i32(18)
+    if muted
+      fpx = self.scaled_i32(12)
+      col = @theme.text_muted
+      min_lh = self.scaled_i32(16)
+    end
+    lines = self.wrap_text_lines(text, fpx, @style.body_font, max_w, max_lines)
+    if lines.len == 0
+      return
+    end
+    lh = canvas_text_height_px(&@canvas, fpx, false) + self.scaled_i32(3)
+    if lh < min_lh
+      lh = min_lh
+    end
+    total_h = lines.len.to_i32 * lh
+    r = self.allocate(max_w, total_h)
+    self.push_clip(r)
+    li: Usize = 0
+    while li < lines.len
+      if lines[li].len > 0
+        canvas_draw_styled_text_px(&@canvas, r.x, r.y + li.to_i32 * lh + 1, lines[li], fpx, false, @style.body_font, col)
+      end
+      li += 1
+    end
+    self.pop_clip()
+    @last_rect = r
+  end
+
+  # Compact bordered metadata grid (default 2 columns) for inspector panels.
+  def kv_grid(keys: Array[String], vals: Array[String], val_cols: Array[Color], cols: I32 = 2) -> Void
+    n = keys.len
+    total_w = self.available_width()
+    if n == 0 or total_w <= 0
+      return
+    end
+    num_cols = cols
+    if num_cols < 1
+      num_cols = 1
+    elsif num_cols > 6
+      num_cols = 6
+    end
+    nc_u = num_cols.to_usize
+    rows = (n + nc_u - 1) / nc_u
+    row_h = self.scaled_i32(44)
+    total_h = rows.to_i32 * row_h
+    r = self.allocate(total_w, total_h)
+    rad = self.expressive_radius(8, 12)
+    if rad > r.h / 2
+      rad = r.h / 2
+    end
+    bw = @style.border_width
+    if bw < 1
+      bw = 1
+    end
+    canvas_fill_rounded_rect(&@canvas, r, rad, @theme.surface, bw, @theme.panel_border)
+
+    div_col = color_with_alpha(@theme.panel_border, 180)
+    if r.w > 2 and r.h > 2
+      self.push_clip(Rect.new(r.x + 1, r.y + 1, r.w - 2, r.h - 2))
+      ci_d: I32 = 1
+      while ci_d < num_cols
+        vx = r.x + (r.w * ci_d) / num_cols
+        canvas_fill_rect(&@canvas, Rect.new(vx, r.y + 1, 1, r.h - 2), div_col)
+        ci_d += 1
+      end
+      ri_d: Usize = 1
+      while ri_d < rows
+        hy = r.y + ri_d.to_i32 * row_h
+        canvas_fill_rect(&@canvas, Rect.new(r.x + 1, hy, r.w - 2, 1), div_col)
+        ri_d += 1
+      end
+      self.pop_clip()
+    end
+
+    k_fpx = self.scaled_i32(11)
+    v_fpx = self.scaled_i32(13)
+    pad_x = self.scaled_i32(10)
+    i: Usize = 0
+    while i < n
+      ri = i / nc_u
+      ci = (i % nc_u).to_i32
+      cx0 = r.x + (r.w * ci) / num_cols
+      cx1 = r.x + (r.w * (ci + 1)) / num_cols
+      cy0 = r.y + ri.to_i32 * row_h
+      text_w = (cx1 - cx0) - pad_x * 2
+      if text_w > 4
+        val_str = ""
+        if i < vals.len
+          val_str = vals[i]
+        end
+        vcol = @theme.text
+        if i < val_cols.len
+          vcol = val_cols[i]
+        end
+        k_fit = self.truncate_styled_text_to_width(keys[i], k_fpx, false, @style.body_font, text_w)
+        v_fit = self.truncate_styled_text_to_width(val_str, v_fpx, true, @style.body_font, text_w)
+        self.push_clip(Rect.new(cx0 + pad_x, cy0 + 2, text_w, row_h - 4))
+        canvas_draw_styled_text_px(&@canvas, cx0 + pad_x, cy0 + self.scaled_i32(7), k_fit, k_fpx, false, @style.body_font, @theme.text_muted)
+        canvas_draw_styled_text_px(&@canvas, cx0 + pad_x, cy0 + self.scaled_i32(22), v_fit, v_fpx, true, @style.body_font, vcol)
+        self.pop_clip()
+      end
+      i += 1
+    end
+    @last_rect = r
+  end
+
+  # Reusable rounded list card with left accent stripe, hover/selected border,
+  # title, optional pill badge, and muted subtitle.
+  def selectable_card(
+      id: String,
+      title: String,
+      subtitle: String,
+      badge_text: String,
+      badge_col: Color,
+      accent_stripe: Color,
+      selected: Bool,
+      height: I32 = 58
+    ) -> Bool
+    avail_w = self.available_width()
+    if avail_w <= 0
+      return false
+    end
+    wid = self.stable_string_widget_id(id)
+    self.register_focusable(wid)
+    ch = self.scaled_i32(height)
+    min_ch = self.scaled_i32(36)
+    if ch < min_ch
+      ch = min_ch
+    end
+    r = self.allocate(avail_w, ch)
+    hovered = self.is_hovered(r)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    clicked = false
+    if hovered and @input.mouse_pressed
+      @active_id = wid
+      @focused_id = wid
+    end
+    if hovered and @input.mouse_released and @active_id == wid
+      clicked = true
+    end
+    if @focused_id == wid and !self.is_blocked_by_overlay() and (@input.enter_pressed or @input.key_enter)
+      clicked = true
+    end
+
+    rad = self.expressive_radius(10, 14)
+    if rad > r.h / 2
+      rad = r.h / 2
+    end
+    bg_col = @theme.panel_bg
+    bdr_col = @theme.panel_border
+    bdr_w: I32 = 1
+    if selected
+      sel_t: F32 = 0.11.to_f32
+      if @theme.is_dark
+        sel_t = 0.16.to_f32
+      end
+      bg_col = color_lerp(@theme.panel_bg, accent_stripe, sel_t)
+      bdr_col = accent_stripe
+      bdr_w = 2
+      if @style.border_width > bdr_w
+        bdr_w = @style.border_width
+      end
+    elsif hovered
+      bg_col = @theme.surface_hover
+      bdr_col = color_lerp(@theme.panel_border, accent_stripe, 0.55.to_f32)
+    elsif @focused_id == wid
+      bdr_col = @theme.input_focus_border
+    end
+    if @active_id == wid and @input.mouse_down and hovered
+      bg_col = @theme.surface_active
+    end
+
+    canvas_fill_rounded_rect(&@canvas, r, rad, bg_col, bdr_w, bdr_col)
+
+    clip_w = r.w - bdr_w * 2
+    clip_h = r.h - bdr_w * 2
+    if clip_w > 0 and clip_h > 0
+      self.push_clip(Rect.new(r.x + bdr_w, r.y + bdr_w, clip_w, clip_h))
+
+      stripe_w = self.scaled_i32(4)
+      stripe_pad_y = self.scaled_i32(8)
+      stripe_h = r.h - stripe_pad_y * 2
+      if stripe_h >= 4
+        stripe_col = accent_stripe
+        if !selected and !hovered
+          stripe_a = ((accent_stripe.a.to_u32 * 190) / 255).to_u8
+          stripe_col = color_with_alpha(accent_stripe, stripe_a)
+        end
+        stripe_rad = stripe_w / 2
+        stripe_r = Rect.new(r.x + bdr_w + self.scaled_i32(5), r.y + stripe_pad_y, stripe_w, stripe_h)
+        canvas_fill_rounded_rect(&@canvas, stripe_r, stripe_rad, stripe_col, 0, stripe_col)
+      end
+
+      pad_left = self.scaled_i32(18)
+      pad_right = self.scaled_i32(12)
+      inner_w = r.w - pad_left - pad_right
+      if inner_w > 8
+        pill_w: I32 = 0
+        pill_h = self.scaled_i32(20)
+        pill_reserve: I32 = 0
+        bfpx = self.scaled_i32(11)
+        badge_fit = ""
+        if badge_text.len > 0
+          bpad_x = self.scaled_i32(8)
+          max_pill_w = inner_w
+          if inner_w > 60
+            max_pill_w = inner_w / 2
+          end
+          badge_fit = self.truncate_styled_text_to_width(badge_text, bfpx, true, @style.body_font, max_pill_w - bpad_x * 2)
+          if badge_fit.len > 0
+            btw = canvas_measure_styled_text_px(&@canvas, badge_fit, bfpx, true, @style.body_font)
+            pill_w = btw + bpad_x * 2
+            pill_reserve = pill_w + self.scaled_i32(8)
+          end
+        end
+        title_avail_w = inner_w - pill_reserve
+        if title_avail_w < 0
+          title_avail_w = 0
+        end
+
+        tfpx = self.scaled_i32(14)
+        sfpx = self.scaled_i32(12)
+        t_h = canvas_text_height_px(&@canvas, tfpx, true)
+        tx = r.x + pad_left
+        ty = r.y + (r.h - t_h) / 2 + 1
+        badge_y = r.y + (r.h - pill_h) / 2
+        if subtitle.len > 0
+          s_h = canvas_text_height_px(&@canvas, sfpx, false)
+          gap_y = self.scaled_i32(3)
+          block_h = t_h + gap_y + s_h
+          ty = r.y + (r.h - block_h) / 2
+          sy = ty + t_h + gap_y
+          badge_y = ty + (t_h - pill_h) / 2
+          if badge_y < r.y + 4
+            badge_y = r.y + 4
+          end
+          sub_fit = self.truncate_styled_text_to_width(subtitle, sfpx, false, @style.body_font, inner_w)
+          if sub_fit.len > 0
+            canvas_draw_styled_text_px(&@canvas, tx, sy, sub_fit, sfpx, false, @style.body_font, @theme.text_muted)
+          end
+        end
+
+        if title_avail_w > 4 and title.len > 0
+          title_fit = self.truncate_styled_text_to_width(title, tfpx, true, @style.body_font, title_avail_w)
+          if title_fit.len > 0
+            canvas_draw_styled_text_px(&@canvas, tx, ty, title_fit, tfpx, true, @style.body_font, @theme.text)
+          end
+        end
+
+        if pill_w > 0
+          pill_x = r.x + r.w - pad_right - pill_w
+          pill_r = Rect.new(pill_x, badge_y, pill_w, pill_h)
+          pill_bg_a: U8 = 32
+          if @theme.is_dark
+            pill_bg_a = 44
+          end
+          pill_bg = color_with_alpha(badge_col, pill_bg_a)
+          pill_bdr = color_with_alpha(badge_col, 130)
+          pill_fg = color_lerp(@theme.text, badge_col, 0.35.to_f32)
+          canvas_fill_rounded_rect(&@canvas, pill_r, pill_r.h / 2, pill_bg, 1, pill_bdr)
+          bth = canvas_text_height_px(&@canvas, bfpx, true)
+          btw2 = canvas_measure_styled_text_px(&@canvas, badge_fit, bfpx, true, @style.body_font)
+          canvas_draw_styled_text_px(
+            &@canvas,
+            pill_r.x + (pill_r.w - btw2) / 2,
+            pill_r.y + (pill_r.h - bth) / 2 + 1,
+            badge_fit,
+            bfpx,
+            true,
+            @style.body_font,
+            pill_fg
+          )
+        end
+      end
+
+      self.pop_clip()
+    end
+
+    @last_rect = r
+    clicked
+  end
 end
 
 type UiCtx = Ui

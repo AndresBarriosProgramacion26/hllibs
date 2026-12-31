@@ -1257,3 +1257,163 @@ def test_vk_memory_type_strict_blit_guards_and_mesh_switch() -> Void
     t.assert_eq(vkc.uploaded_tri_count, mb.tri_count, "uploaded_tri_count switched to mesh B")
   end
 end
+
+@[nogc]
+def helper_draw_arc_nogc(c: Ptr[Canvas], cx: I32, cy: I32, ri: I32, ro: I32, s: F32, e: F32, col: Color) -> Void
+  canvas_fill_arc(c, cx, cy, ri, ro, s, e, col)
+end
+
+@[nogc]
+def helper_draw_ring_nogc(c: Ptr[Canvas], cx: I32, cy: I32, ri: I32, ro: I32, col: Color) -> Void
+  canvas_fill_ring(c, cx, cy, ri, ro, col)
+end
+
+def test_canvas_fill_arc_and_ring() -> Void
+  w: I32 = 120
+  h: I32 = 120
+  pad: Usize = 128
+  fb_len = (w * h).to_usize
+  raw = t_calloc(pad + fb_len + pad, 4)
+  raw_b = t_calloc(fb_len, 4)
+  t.assert(raw != nil and raw_b != nil, "alloc arc test fbs")
+  if raw == nil or raw_b == nil
+    return
+  end
+  defer t_free(raw)
+  defer t_free(raw_b)
+
+  buf = bitcast[Ptr[U32]](raw)
+  buf_b = bitcast[Ptr[U32]](raw_b)
+  canary: U32 = 0xDEADC0DE.to_u32
+  ci: Usize = 0
+  while ci < pad + fb_len + pad
+    buf[ci] = canary
+    ci += 1
+  end
+
+  c = canvas_init(&buf[pad], w, h)
+  cb = canvas_init(buf_b, w, h)
+  bg = rgb(10, 12, 16)
+  bg_px = color_to_argb(bg)
+  fg = rgb(40, 200, 240)
+  fg_px = color_to_argb(fg)
+  zero_f: F32 = 0.0.to_f32
+  nan_f: F32 = zero_f / zero_f
+  inf_f: F32 = 1.0.to_f32 / zero_f
+
+  # Empty / degenerate inputs write zero pixels
+  canvas_clear(&c, bg)
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, 45.0.to_f32, 45.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, 120.0.to_f32, 30.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, 30, 30, 0.0.to_f32, 180.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, 40, 20, 0.0.to_f32, 180.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, -10, 0, 0.0.to_f32, 180.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, 0.0.to_f32, 180.0.to_f32, rgba(255, 0, 0, 0))
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, nan_f, 90.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, 0.0.to_f32, inf_f, fg)
+  dirty: Usize = 0
+  i: Usize = 0
+  while i < fb_len
+    if buf[pad + i] != bg_px
+      dirty += 1
+    end
+    i += 1
+  end
+  t.assert_eq(dirty, 0.to_usize, "degenerate arcs modify zero pixels")
+
+  # Full ring leaves center hole empty and fills all 4 cardinal quadrants
+  helper_draw_ring_nogc(&c, 60, 60, 22, 38, fg)
+  t.assert_eq(canvas_get_pixel(&c, 60, 60), bg_px, "full ring leaves center untouched")
+  t.assert_eq(canvas_get_pixel(&c, 90, 60), fg_px, "full ring fills 0 deg (3 o'clock)")
+  t.assert_eq(canvas_get_pixel(&c, 60, 90), fg_px, "full ring fills 90 deg (6 o'clock)")
+  t.assert_eq(canvas_get_pixel(&c, 30, 60), fg_px, "full ring fills 180 deg (9 o'clock)")
+  t.assert_eq(canvas_get_pixel(&c, 60, 30), fg_px, "full ring fills 270 deg (12 o'clock)")
+  aa_pixels: Usize = 0
+  i = 0
+  while i < fb_len
+    px = buf[pad + i]
+    if px != bg_px and px != fg_px
+      aa_pixels += 1
+    end
+    i += 1
+  end
+  t.assert(aa_pixels > 40, "full ring emits anti-aliased edge pixels")
+
+  # Sweep > 360 matches canvas_fill_ring pixel-for-pixel
+  canvas_clear(&cb, bg)
+  helper_draw_arc_nogc(&cb, 60, 60, 22, 38, -90.0.to_f32, 630.0.to_f32, fg)
+  ring_diff: Usize = 0
+  i = 0
+  while i < fb_len
+    if buf[pad + i] != buf_b[i]
+      ring_diff += 1
+    end
+    i += 1
+  end
+  t.assert_eq(ring_diff, 0.to_usize, "sweep >= 360 matches canvas_fill_ring")
+
+  # Partial arc 0..90 fills bottom-right quadrant only
+  canvas_clear(&c, bg)
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, 0.0.to_f32, 90.0.to_f32, fg)
+  t.assert_eq(canvas_get_pixel(&c, 81, 81), fg_px, "partial arc 0..90 fills 45 deg")
+  t.assert_eq(canvas_get_pixel(&c, 39, 81), bg_px, "partial arc 0..90 skips 135 deg")
+  t.assert_eq(canvas_get_pixel(&c, 39, 39), bg_px, "partial arc 0..90 skips 225 deg")
+  t.assert_eq(canvas_get_pixel(&c, 81, 39), bg_px, "partial arc 0..90 skips 315 deg")
+
+  # Wrap-around arcs 300..420 and -60..60 match pixel-for-pixel and cross 0 deg
+  canvas_clear(&c, bg)
+  canvas_clear(&cb, bg)
+  helper_draw_arc_nogc(&c, 60, 60, 20, 40, 300.0.to_f32, 420.0.to_f32, fg)
+  helper_draw_arc_nogc(&cb, 60, 60, 20, 40, -60.0.to_f32, 60.0.to_f32, fg)
+  t.assert_eq(canvas_get_pixel(&c, 90, 60), fg_px, "wrap arc fills 0 deg")
+  t.assert_eq(canvas_get_pixel(&c, 81, 39), fg_px, "wrap arc fills 315 deg")
+  t.assert_eq(canvas_get_pixel(&c, 81, 81), fg_px, "wrap arc fills 45 deg")
+  t.assert_eq(canvas_get_pixel(&c, 30, 60), bg_px, "wrap arc skips 180 deg")
+  wrap_diff: Usize = 0
+  i = 0
+  while i < fb_len
+    if buf[pad + i] != buf_b[i]
+      wrap_diff += 1
+    end
+    i += 1
+  end
+  t.assert_eq(wrap_diff, 0.to_usize, "300..420 matches -60..60")
+
+  # Filled pie wedge (r_inner == 0) fills the center pixel
+  canvas_clear(&c, bg)
+  helper_draw_arc_nogc(&c, 60, 60, 0, 20, 0.0.to_f32, 360.0.to_f32, fg)
+  t.assert_eq(canvas_get_pixel(&c, 60, 60), fg_px, "r_inner == 0 fills center")
+
+  # Clip bounds and oversized offscreen arcs keep exterior pixels and canaries intact
+  canvas_clear(&c, bg)
+  canvas_push_clip(&c, Rect.new(60, 0, 60, 60))
+  helper_draw_ring_nogc(&c, 60, 60, 20, 40, fg)
+  canvas_pop_clip(&c)
+  t.assert_eq(canvas_get_pixel(&c, 81, 39), fg_px, "clipped ring paints inside clip")
+  outside_dirty: Usize = 0
+  y: I32 = 0
+  while y < h
+    x: I32 = 0
+    while x < w
+      if (x < 60 or y >= 60) and canvas_get_pixel(&c, x, y) != bg_px
+        outside_dirty += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert_eq(outside_dirty, 0.to_usize, "clipped ring leaves outside clip untouched")
+
+  # Oversized coordinates / radius must not overflow or touch canaries
+  helper_draw_arc_nogc(&c, 2000000000, -2000000000, 100, 500000000, 0.0.to_f32, 180.0.to_f32, fg)
+  helper_draw_arc_nogc(&c, 60, 60, 0, 1000000000, 0.0.to_f32, 90.0.to_f32, fg)
+  bad_canary: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_canary += 1
+    end
+    k += 1
+  end
+  t.assert_eq(bad_canary, 0.to_usize, "arc bounds checks preserve canary guards")
+end
