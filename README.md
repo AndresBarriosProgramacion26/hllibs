@@ -4,9 +4,6 @@
 
 Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language and its security-hardened userspace dialect, [HV ("H Vigil")](https://github.com/hlangdev/hv-lang). Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, repository analysis, and tensor inference.
 
-> [!NOTE]
-> AI was used throughout development of this project.
-
 ## Quick Start
 
 Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`).
