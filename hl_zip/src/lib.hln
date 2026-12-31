@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# hl_zip public library API (HLZ1, LZ4, and Zstandard RFC 8878 codecs).
+# hl_zip public library API (HLZ1, LZ4, Zstandard RFC 8878, and 7z v0.4 codecs).
 
 import "std/result" as result
 import codec
 import lz4
 import zstd
+import sevenz
 
 def default_config(level: I32 = 5, threads: I32 = 4) -> CompConfig
   codec.default_config(level, threads)
@@ -46,4 +47,32 @@ end
 
 def parse_zstd_header(src: Slice[U8]) -> Result[ZstdMeta, String]
   zstd.parse_header(src)
+end
+
+def is_7z_magic(src: Slice[U8]) -> Bool
+  sevenz.is_7z_magic(src)
+end
+
+def compress_7z_bytes(src: Slice[U8], entry_name: String = "data", level: I32 = 5) -> Result[DecodedBuffer, String]
+  sevenz.compress_7z_bytes(src, entry_name, level)
+end
+
+def decompress_7z_bytes(src: Slice[U8], max_unpack_bytes: Usize = 536870912) -> Result[DecodedBuffer, String]
+  sevenz.decompress_7z_bytes(src, max_unpack_bytes)
+end
+
+def create_7z_archive(archive_path: String, input_paths: Array[String], level: I32 = 5) -> Result[Usize, String]
+  sevenz.create_7z_archive(archive_path, input_paths, level)
+end
+
+def extract_7z_archive(archive_path: String, dest_dir: String, max_unpack_bytes: Usize = 536870912) -> Result[Array[SevenZEntry], String]
+  sevenz.extract_7z_archive(archive_path, dest_dir, max_unpack_bytes)
+end
+
+def list_7z_archive(src: Slice[U8]) -> Result[Array[SevenZEntry], String]
+  sevenz.list_7z_archive(src)
+end
+
+def verify_7z_archive(src: Slice[U8], max_unpack_bytes: Usize = 536870912) -> Result[Array[SevenZEntry], String]
+  sevenz.verify_7z_archive(src, max_unpack_bytes)
 end

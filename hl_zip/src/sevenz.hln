@@ -1,0 +1,3382 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H 7z v0.4 archive container with Copy (0x00), LZMA2 (0x21) encode/decode,
+# and LZMA1 (0x030101) decode (used by default 7z archives for kEncodedHeader).
+#
+# Out of scope: encryption/AES, BCJ/BCJ2/Delta/ARM/SPARC filters, PPMd, Deflate,
+# BZip2, Zstandard-in-7z, multi-volume archives, symlinks, anti-items, and writing
+# kEncodedHeader (written archives use uncompressed kHeader).
+
+import "std/result" as result
+import "std/hash/crc32" as crc32
+import "std/fs" as fs
+import "std/path" as path
+import codec
+
+const sz_sig_size: Usize = 32
+const sz_ver_major: U8 = 0
+const sz_ver_minor: U8 = 4
+
+# Property IDs (7z v0.4 container)
+const sz_id_end: U8 = 0x00
+const sz_id_header: U8 = 0x01
+const sz_id_archive_props: U8 = 0x02
+const sz_id_additional_streams: U8 = 0x03
+const sz_id_main_streams: U8 = 0x04
+const sz_id_files_info: U8 = 0x05
+const sz_id_pack_info: U8 = 0x06
+const sz_id_unpack_info: U8 = 0x07
+const sz_id_substreams_info: U8 = 0x08
+const sz_id_size: U8 = 0x09
+const sz_id_crc: U8 = 0x0A
+const sz_id_folder: U8 = 0x0B
+const sz_id_coders_unpack_size: U8 = 0x0C
+const sz_id_num_unpack_stream: U8 = 0x0D
+const sz_id_empty_stream: U8 = 0x0E
+const sz_id_empty_file: U8 = 0x0F
+const sz_id_anti: U8 = 0x10
+const sz_id_name: U8 = 0x11
+const sz_id_ctime: U8 = 0x12
+const sz_id_atime: U8 = 0x13
+const sz_id_mtime: U8 = 0x14
+const sz_id_win_attrib: U8 = 0x15
+const sz_id_comment: U8 = 0x16
+const sz_id_encoded_header: U8 = 0x17
+const sz_id_start_pos: U8 = 0x18
+const sz_id_dummy: U8 = 0x19
+
+# Method ID tags (internal)
+const sz_method_copy: U8 = 0
+const sz_method_lzma2: U8 = 1
+const sz_method_lzma1: U8 = 2
+
+# Safety bounds
+const sz_max_header_size: Usize = 67108864        # 64 MiB
+const sz_default_max_unpack: Usize = 536870912    # 512 MiB
+const sz_max_dict_alloc: Usize = 67108864         # 64 MiB
+const sz_max_entries: Usize = 100000
+const sz_max_folders: Usize = 100000
+const sz_max_pack_streams: Usize = 100000
+const sz_max_hdr_depth: I32 = 2
+const sz_max_path_len: Usize = 4096
+const sz_max_name_utf16_bytes: Usize = 16384
+
+# LZMA constants
+const lzma_top_value: U32 = 0x01000000
+const lzma_bit_model_total: U32 = 2048
+const lzma_prob_init: U16 = 1024
+const lzma_move_bits: U32 = 5
+const lzma_num_states: Usize = 12
+const lzma_num_pos_states_max: Usize = 16
+const lzma_num_len_to_pos_states: Usize = 4
+const lzma_num_pos_slots: Usize = 64
+const lzma_start_pos_model: Usize = 4
+const lzma_end_pos_model: Usize = 14
+const lzma_spec_pos_size: Usize = 115
+const lzma_align_size: Usize = 16
+const lzma_match_min_len: Usize = 2
+const lzma_max_match_len: Usize = 273
+const lzma_len_low_size: Usize = 128
+const lzma_len_mid_size: Usize = 128
+const lzma_len_high_size: Usize = 256
+const lzma_enc_chunk_max: Usize = 65536
+const lzma_enc_hash_bits: U32 = 15
+const lzma_enc_hash_size: Usize = 32768
+const lzma_enc_hash_mask: Usize = 32767
+const lzma_null_pos: U32 = 0xFFFFFFFF
+
+extern "C" def sz_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def sz_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+
+struct SevenZEntry
+  name: String
+  size: U64
+  crc: U32
+  has_crc: Bool
+  is_dir: Bool
+  method: String
+  mtime_win: U64
+  has_mtime: Bool
+end
+
+@[nogc]
+def is_7z_magic(src: Slice[U8]) -> Bool
+  if src.len < 6
+    return false
+  end
+  src[0] == 0x37 and src[1] == 0x7A and src[2] == 0xBC and src[3] == 0xAF and src[4] == 0x27 and src[5] == 0x1C
+end
+
+@[nogc]
+def sz_put_u16_be(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = ((v >> 8) & 0xFF).to_u8
+  p[off + 1] = (v & 0xFF).to_u8
+end
+
+@[nogc]
+def sz_get_u16_be(p: Ptr[U8], off: Usize) -> U16
+  ((p[off].to_u16 << 8) | p[off + 1].to_u16)
+end
+
+@[nogc]
+def sz_get_u32_be(p: Ptr[U8], off: Usize) -> U32
+  (p[off].to_u32 << 24) | (p[off + 1].to_u32 << 16) | (p[off + 2].to_u32 << 8) | p[off + 3].to_u32
+end
+
+@[nogc]
+def sz_get_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def sz_put_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def sz_state_lit(s: U32) -> U32
+  if s < 4
+    return 0
+  elsif s < 10
+    return s - 3
+  end
+  s - 6
+end
+
+@[nogc]
+def sz_state_match(s: U32) -> U32
+  if s < 7
+    return 7
+  end
+  10
+end
+
+@[nogc]
+def sz_state_rep(s: U32) -> U32
+  if s < 7
+    return 8
+  end
+  11
+end
+
+@[nogc]
+def sz_state_short_rep(s: U32) -> U32
+  if s < 7
+    return 9
+  end
+  11
+end
+
+@[nogc]
+def sz_len_to_pos_state(len: Usize) -> Usize
+  l = len - lzma_match_min_len
+  if l < lzma_num_len_to_pos_states
+    return l
+  end
+  lzma_num_len_to_pos_states - 1
+end
+
+@[nogc]
+def sz_msb_index(v: U32) -> U32
+  r: U32 = 0
+  x = v
+  if x >= 0x10000
+    x = x >> 16
+    r += 16
+  end
+  if x >= 0x100
+    x = x >> 8
+    r += 8
+  end
+  if x >= 0x10
+    x = x >> 4
+    r += 4
+  end
+  if x >= 4
+    x = x >> 2
+    r += 2
+  end
+  if x >= 2
+    r += 1
+  end
+  r
+end
+
+@[nogc]
+def sz_dist_to_pos_slot(dist: U32) -> U32
+  if dist < 4
+    return dist
+  end
+  msb = sz_msb_index(dist)
+  (msb << 1) | ((dist >> (msb - 1)) & 1)
+end
+
+# ---------------------------------------------------------------------------
+# LZMA2 property byte <-> dictionary size helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def lzma2_prop_to_dict_size(prop: U8) -> U32?
+  if prop > 40
+    return nil
+  end
+  if prop == 40
+    return 0xFFFFFFFF
+  end
+  p = prop.to_u32
+  ((2 | (p & 1)) << ((p >> 1) + 11))
+end
+
+@[nogc]
+def dict_size_to_lzma2_prop(dict_sz: U32) -> U8
+  p: U32 = 0
+  while p < 40
+    ds = ((2 | (p & 1)) << ((p >> 1) + 11))
+    if ds >= dict_sz
+      return p.to_u8
+    end
+    p += 1
+  end
+  40
+end
+
+# ---------------------------------------------------------------------------
+# LZMA probability tables & range decoder
+# ---------------------------------------------------------------------------
+
+struct LzmaLenProbs
+  choice: U16
+  choice2: U16
+  low: Slice[U16]
+  mid: Slice[U16]
+  high: Slice[U16]
+end
+
+struct LzmaDecoder
+  # Range coder state
+  src: Ptr[U8]
+  src_pos: Usize
+  src_end: Usize
+  range: U32
+  code: U32
+  corrupt: Bool
+
+  # LZMA parameters
+  lc: U32
+  lp: U32
+  pb: U32
+  lp_mask: U32
+  pb_mask: U32
+  dict_size: Usize
+  props_set: Bool
+  dict_reset: Bool
+
+  # LZMA dynamic state
+  state: U32
+  rep0: U32
+  rep1: U32
+  rep2: U32
+  rep3: U32
+
+  # Sliding output ring / direct output buffer
+  out: Ptr[U8]
+  out_pos: Usize
+  out_cap: Usize
+
+  # Probability arrays (heap-allocated once per decode)
+  is_match: Slice[U16]
+  is_rep: Slice[U16]
+  is_rep_g0: Slice[U16]
+  is_rep_g1: Slice[U16]
+  is_rep_g2: Slice[U16]
+  is_rep0_long: Slice[U16]
+  pos_slot: Slice[U16]
+  spec_pos: Slice[U16]
+  align: Slice[U16]
+  len_dec: LzmaLenProbs
+  rep_len_dec: LzmaLenProbs
+  literal: Slice[U16]
+end
+
+@[nogc]
+def sz_fill_probs(sl: Slice[U16]) -> Void
+  i: Usize = 0
+  while i < sl.len
+    sl[i] = lzma_prob_init
+    i += 1
+  end
+end
+
+@[nogc]
+def sz_len_probs_alloc() -> LzmaLenProbs
+  low = Heap.alloc_slice[U16](lzma_len_low_size)
+  mid = Heap.alloc_slice[U16](lzma_len_mid_size)
+  high = Heap.alloc_slice[U16](lzma_len_high_size)
+  sz_fill_probs(low)
+  sz_fill_probs(mid)
+  sz_fill_probs(high)
+  LzmaLenProbs.new(lzma_prob_init, lzma_prob_init, low, mid, high)
+end
+
+@[nogc]
+def sz_len_probs_reset(lp: Ptr[LzmaLenProbs]) -> Void
+  lp.*.choice = lzma_prob_init
+  lp.*.choice2 = lzma_prob_init
+  sz_fill_probs(lp.*.low)
+  sz_fill_probs(lp.*.mid)
+  sz_fill_probs(lp.*.high)
+end
+
+@[nogc]
+def sz_len_probs_free(lp: Ptr[LzmaLenProbs]) -> Void
+  if lp.*.low.len > 0
+    Heap.free_slice(lp.*.low)
+  end
+  if lp.*.mid.len > 0
+    Heap.free_slice(lp.*.mid)
+  end
+  if lp.*.high.len > 0
+    Heap.free_slice(lp.*.high)
+  end
+end
+
+@[nogc]
+def sz_dec_reset_state(d: Ptr[LzmaDecoder]) -> Void
+  d.*.state = 0
+  d.*.rep0 = 0
+  d.*.rep1 = 0
+  d.*.rep2 = 0
+  d.*.rep3 = 0
+  sz_fill_probs(d.*.is_match)
+  sz_fill_probs(d.*.is_rep)
+  sz_fill_probs(d.*.is_rep_g0)
+  sz_fill_probs(d.*.is_rep_g1)
+  sz_fill_probs(d.*.is_rep_g2)
+  sz_fill_probs(d.*.is_rep0_long)
+  sz_fill_probs(d.*.pos_slot)
+  sz_fill_probs(d.*.spec_pos)
+  sz_fill_probs(d.*.align)
+  sz_len_probs_reset(&d.*.len_dec)
+  sz_len_probs_reset(&d.*.rep_len_dec)
+  sz_fill_probs(d.*.literal)
+end
+
+@[nogc]
+def sz_dec_set_props(d: Ptr[LzmaDecoder], lc: U32, lp: U32, pb: U32, is_lzma2: Bool) -> Bool
+  if lc > 8 or lp > 4 or pb > 4
+    return false
+  end
+  if is_lzma2 and (lc + lp) > 4
+    return false
+  end
+  if (lc + lp) > 8
+    return false
+  end
+  need_lit: Usize = 768.to_usize << (lc + lp).to_usize
+  if need_lit != d.*.literal.len
+    if d.*.literal.len > 0
+      Heap.free_slice(d.*.literal)
+    end
+    d.*.literal = Heap.alloc_slice[U16](need_lit)
+  end
+  d.*.lc = lc
+  d.*.lp = lp
+  d.*.pb = pb
+  d.*.lp_mask = (1.to_u32 << lp) - 1
+  d.*.pb_mask = (1.to_u32 << pb) - 1
+  d.*.props_set = true
+  sz_fill_probs(d.*.literal)
+  true
+end
+
+@[nogc]
+def sz_dec_set_prop_byte(d: Ptr[LzmaDecoder], prop: U8, is_lzma2: Bool) -> Bool
+  if prop >= 225
+    return false
+  end
+  v = prop.to_u32
+  lc = v % 9
+  v = v / 9
+  lp = v % 5
+  pb = v / 5
+  sz_dec_set_props(d, lc, lp, pb, is_lzma2)
+end
+
+@[nogc]
+def sz_dec_init(out_ptr: Ptr[U8], out_cap: Usize, dict_size: Usize) -> LzmaDecoder
+  is_match = Heap.alloc_slice[U16](lzma_num_states * lzma_num_pos_states_max)
+  is_rep = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep_g0 = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep_g1 = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep_g2 = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep0_long = Heap.alloc_slice[U16](lzma_num_states * lzma_num_pos_states_max)
+  pos_slot = Heap.alloc_slice[U16](lzma_num_len_to_pos_states * lzma_num_pos_slots)
+  spec_pos = Heap.alloc_slice[U16](lzma_spec_pos_size)
+  align = Heap.alloc_slice[U16](lzma_align_size)
+  len_dec = sz_len_probs_alloc()
+  rep_len_dec = sz_len_probs_alloc()
+  lit = Heap.alloc_slice[U16](768)
+  d = LzmaDecoder.new(
+    out_ptr, 0, 0, 0xFFFFFFFF, 0, false,
+    0, 0, 0, 0, 0, dict_size, false, false,
+    0, 0, 0, 0, 0,
+    out_ptr, 0, out_cap,
+    is_match, is_rep, is_rep_g0, is_rep_g1, is_rep_g2, is_rep0_long,
+    pos_slot, spec_pos, align, len_dec, rep_len_dec, lit
+  )
+  sz_dec_reset_state(&d)
+  d
+end
+
+@[nogc]
+def sz_dec_free(d: Ptr[LzmaDecoder]) -> Void
+  Heap.free_slice(d.*.is_match)
+  Heap.free_slice(d.*.is_rep)
+  Heap.free_slice(d.*.is_rep_g0)
+  Heap.free_slice(d.*.is_rep_g1)
+  Heap.free_slice(d.*.is_rep_g2)
+  Heap.free_slice(d.*.is_rep0_long)
+  Heap.free_slice(d.*.pos_slot)
+  Heap.free_slice(d.*.spec_pos)
+  Heap.free_slice(d.*.align)
+  sz_len_probs_free(&d.*.len_dec)
+  sz_len_probs_free(&d.*.rep_len_dec)
+  if d.*.literal.len > 0
+    Heap.free_slice(d.*.literal)
+  end
+end
+
+@[nogc]
+def sz_rc_init(d: Ptr[LzmaDecoder], src: Ptr[U8], src_pos: Usize, src_end: Usize) -> Bool
+  if src_end - src_pos < 5
+    return false
+  end
+  if src[src_pos] != 0
+    return false
+  end
+  d.*.src = src
+  d.*.src_pos = src_pos + 5
+  d.*.src_end = src_end
+  d.*.range = 0xFFFFFFFF
+  d.*.code = sz_get_u32_be(src, src_pos + 1)
+  d.*.corrupt = false
+  if d.*.code >= d.*.range
+    return false
+  end
+  true
+end
+
+@[nogc]
+def sz_rc_norm(d: Ptr[LzmaDecoder]) -> Void
+  if d.*.range < lzma_top_value
+    if d.*.src_pos >= d.*.src_end
+      d.*.corrupt = true
+      return
+    end
+    d.*.range = d.*.range << 8
+    d.*.code = (d.*.code << 8) | d.*.src[d.*.src_pos].to_u32
+    d.*.src_pos += 1
+  end
+end
+
+@[nogc]
+def sz_rc_bit(d: Ptr[LzmaDecoder], prob_ptr: Ptr[U16]) -> U32
+  sz_rc_norm(d)
+  if d.*.corrupt
+    return 0
+  end
+  p = prob_ptr.*.to_u32
+  bound = (d.*.range >> 11) * p
+  if d.*.code < bound
+    d.*.range = bound
+    prob_ptr.* = (p + ((lzma_bit_model_total - p) >> lzma_move_bits)).to_u16
+    return 0
+  end
+  d.*.range = d.*.range - bound
+  d.*.code = d.*.code - bound
+  prob_ptr.* = (p - (p >> lzma_move_bits)).to_u16
+  1
+end
+
+@[nogc]
+def sz_rc_direct_bits(d: Ptr[LzmaDecoder], nbits: U32) -> U32
+  res: U32 = 0
+  i: U32 = 0
+  while i < nbits
+    sz_rc_norm(d)
+    if d.*.corrupt
+      return 0
+    end
+    d.*.range = d.*.range >> 1
+    res = res << 1
+    if d.*.code >= d.*.range
+      d.*.code = d.*.code - d.*.range
+      res = res | 1
+    end
+    i += 1
+  end
+  res
+end
+
+@[nogc]
+def sz_rc_bittree(d: Ptr[LzmaDecoder], probs: Ptr[U16], num_bits: U32) -> U32
+  m: U32 = 1
+  i: U32 = 0
+  while i < num_bits
+    b = sz_rc_bit(d, &probs[m.to_usize])
+    if d.*.corrupt
+      return 0
+    end
+    m = (m << 1) | b
+    i += 1
+  end
+  m - (1.to_u32 << num_bits)
+end
+
+@[nogc]
+def sz_rc_bittree_rev(d: Ptr[LzmaDecoder], probs: Ptr[U16], num_bits: U32) -> U32
+  m: U32 = 1
+  symbol: U32 = 0
+  i: U32 = 0
+  while i < num_bits
+    b = sz_rc_bit(d, &probs[m.to_usize])
+    if d.*.corrupt
+      return 0
+    end
+    m = (m << 1) | b
+    symbol = symbol | (b << i)
+    i += 1
+  end
+  symbol
+end
+
+@[nogc]
+def sz_rc_decode_len(d: Ptr[LzmaDecoder], ld: Ptr[LzmaLenProbs], pos_state: Usize) -> Usize
+  if sz_rc_bit(d, &ld.*.choice) == 0
+    return sz_rc_bittree(d, &ld.*.low.ptr[pos_state << 3], 3).to_usize
+  end
+  if sz_rc_bit(d, &ld.*.choice2) == 0
+    return 8 + sz_rc_bittree(d, &ld.*.mid.ptr[pos_state << 3], 3).to_usize
+  end
+  16 + sz_rc_bittree(d, ld.*.high.ptr, 8).to_usize
+end
+
+@[nogc]
+def sz_decode_literal(d: Ptr[LzmaDecoder]) -> U8
+  prev: U32 = 0
+  if d.*.out_pos > 0
+    prev = d.*.out[d.*.out_pos - 1].to_u32
+  end
+  hi_prev: U32 = 0
+  if d.*.lc > 0
+    hi_prev = prev >> (8 - d.*.lc)
+  end
+  lit_state = ((d.*.out_pos.to_u32 & d.*.lp_mask) << d.*.lc) | hi_prev
+  base = lit_state.to_usize * 768
+  probs = &d.*.literal.ptr[base]
+
+  sym: U32 = 1
+  if d.*.state >= 7
+    dist = d.*.rep0.to_usize + 1
+    if dist > d.*.out_pos
+      d.*.corrupt = true
+      return 0
+    end
+    match_byte = d.*.out[d.*.out_pos - dist].to_u32
+    offs: U32 = 0x100
+    while sym < 0x100
+      match_byte = match_byte << 1
+      match_bit = match_byte & offs
+      bit = sz_rc_bit(d, &probs[(offs + match_bit + sym).to_usize])
+      if d.*.corrupt
+        return 0
+      end
+      sym = (sym << 1) | bit
+      if (match_bit != 0) != (bit != 0)
+        offs = 0
+      end
+    end
+  else
+    while sym < 0x100
+      bit = sz_rc_bit(d, &probs[sym.to_usize])
+      if d.*.corrupt
+        return 0
+      end
+      sym = (sym << 1) | bit
+    end
+  end
+  (sym & 0xFF).to_u8
+end
+
+# Decode LZMA symbols until out_pos reaches target_end (or EOS in LZMA1).
+# Returns 0 on success, -1 on corrupt/truncated stream, -2 on invalid distance/size.
+@[nogc]
+def sz_lzma_decode_loop(d: Ptr[LzmaDecoder], target_end: Usize, is_lzma1: Bool) -> I32
+  if !d.*.props_set
+    return -1
+  end
+  while d.*.out_pos < target_end
+    pos_state = (d.*.out_pos.to_u32 & d.*.pb_mask).to_usize
+    st = d.*.state.to_usize
+    idx_pm = (st << 4) + pos_state
+    if sz_rc_bit(d, &d.*.is_match.ptr[idx_pm]) == 0
+      if d.*.corrupt
+        return -1
+      end
+      b = sz_decode_literal(d)
+      if d.*.corrupt
+        return -1
+      end
+      d.*.out[d.*.out_pos] = b
+      d.*.out_pos += 1
+      d.*.state = sz_state_lit(d.*.state)
+    else
+      if d.*.corrupt
+        return -1
+      end
+      len: Usize = 0
+      is_short_rep = false
+      if sz_rc_bit(d, &d.*.is_rep.ptr[st]) != 0
+        if d.*.corrupt
+          return -1
+        end
+        if sz_rc_bit(d, &d.*.is_rep_g0.ptr[st]) == 0
+          if sz_rc_bit(d, &d.*.is_rep0_long.ptr[idx_pm]) == 0
+            if d.*.corrupt
+              return -1
+            end
+            # Short rep (1 byte)
+            dist = d.*.rep0.to_usize + 1
+            if dist > d.*.out_pos or dist > d.*.dict_size
+              return -2
+            end
+            d.*.out[d.*.out_pos] = d.*.out[d.*.out_pos - dist]
+            d.*.out_pos += 1
+            d.*.state = sz_state_short_rep(d.*.state)
+            is_short_rep = true
+          end
+        else
+          dist_tmp: U32 = 0
+          if sz_rc_bit(d, &d.*.is_rep_g1.ptr[st]) == 0
+            dist_tmp = d.*.rep1
+          else
+            if sz_rc_bit(d, &d.*.is_rep_g2.ptr[st]) == 0
+              dist_tmp = d.*.rep2
+            else
+              dist_tmp = d.*.rep3
+              d.*.rep3 = d.*.rep2
+            end
+            d.*.rep2 = d.*.rep1
+          end
+          d.*.rep1 = d.*.rep0
+          d.*.rep0 = dist_tmp
+        end
+        if !is_short_rep
+          len = lzma_match_min_len + sz_rc_decode_len(d, &d.*.rep_len_dec, pos_state)
+          d.*.state = sz_state_rep(d.*.state)
+        end
+      else
+        if d.*.corrupt
+          return -1
+        end
+        d.*.rep3 = d.*.rep2
+        d.*.rep2 = d.*.rep1
+        d.*.rep1 = d.*.rep0
+        len = lzma_match_min_len + sz_rc_decode_len(d, &d.*.len_dec, pos_state)
+        if d.*.corrupt
+          return -1
+        end
+        d.*.state = sz_state_match(d.*.state)
+        ps_idx = sz_len_to_pos_state(len)
+        slot = sz_rc_bittree(d, &d.*.pos_slot.ptr[ps_idx << 6], 6)
+        if d.*.corrupt
+          return -1
+        end
+        if slot >= 4
+          footer = (slot >> 1) - 1
+          new_dist = (2 | (slot & 1)) << footer
+          if slot < 14
+            rev_base = (new_dist - slot).to_usize
+            new_dist = new_dist + sz_rc_bittree_rev(d, &d.*.spec_pos.ptr[rev_base], footer)
+          else
+            new_dist = new_dist + (sz_rc_direct_bits(d, footer - 4) << 4)
+            new_dist = new_dist + sz_rc_bittree_rev(d, d.*.align.ptr, 4)
+          end
+          if d.*.corrupt
+            return -1
+          end
+          if new_dist == 0xFFFFFFFF
+            if is_lzma1 and len == lzma_match_min_len
+              sz_rc_norm(d)
+              return 0
+            end
+            return -1
+          end
+          d.*.rep0 = new_dist
+        else
+          d.*.rep0 = slot
+        end
+      end
+
+      if !is_short_rep
+        if d.*.corrupt
+          return -1
+        end
+        if d.*.rep0 == 0xFFFFFFFF
+          return -2
+        end
+        dist = d.*.rep0.to_usize + 1
+        if dist > d.*.out_pos or dist > d.*.dict_size
+          return -2
+        end
+        if len > target_end - d.*.out_pos
+          return -2
+        end
+        k: Usize = 0
+        while k < len
+          d.*.out[d.*.out_pos] = d.*.out[d.*.out_pos - dist]
+          d.*.out_pos += 1
+          k += 1
+        end
+      end
+    end
+  end
+  sz_rc_norm(d)
+  if d.*.corrupt
+    return -1
+  end
+  0
+end
+
+def lzma1_decode_raw(src: Slice[U8], props: Slice[U8], dst: Slice[U8]) -> Result[Usize, String]
+  if props.len != 5
+    return Result[Usize, String].err("invalid LZMA1 property size #{props.len} (expected 5)")
+  end
+  dict_raw = codec.cd_get_u32_le(props.ptr, 1).to_usize
+  dict_sz = dict_raw
+  if dict_sz < 4096
+    dict_sz = 4096
+  end
+  if dict_sz > sz_max_dict_alloc
+    dict_sz = sz_max_dict_alloc
+  end
+  if dst.len == 0
+    return Result[Usize, String].ok(0)
+  end
+  d = sz_dec_init(dst.ptr, dst.len, dict_sz)
+  defer sz_dec_free(&d)
+  if !sz_dec_set_prop_byte(&d, props[0], false)
+    return Result[Usize, String].err("invalid LZMA1 properties byte")
+  end
+  if !sz_rc_init(&d, src.ptr, 0, src.len)
+    return Result[Usize, String].err("truncated or invalid LZMA1 range coder header")
+  end
+  rc = sz_lzma_decode_loop(&d, dst.len, true)
+  if rc != 0
+    return Result[Usize, String].err("corrupt LZMA1 stream")
+  end
+  if d.code != 0
+    return Result[Usize, String].err("invalid LZMA1 end state")
+  end
+  if d.out_pos != dst.len
+    return Result[Usize, String].err("LZMA1 decoded size mismatch (#{d.out_pos} != #{dst.len})")
+  end
+  Result[Usize, String].ok(d.out_pos)
+end
+
+def lzma2_decode_raw(src: Slice[U8], prop_byte: U8, dst: Slice[U8]) -> Result[Usize, String]
+  dict_opt = lzma2_prop_to_dict_size(prop_byte)
+  if dict_opt == nil
+    return Result[Usize, String].err("invalid LZMA2 dictionary property #{prop_byte}")
+  end
+  dict_raw = dict_opt.to_usize
+  dict_sz = dict_raw
+  if dict_sz < 4096
+    dict_sz = 4096
+  end
+  if dict_sz > sz_max_dict_alloc
+    dict_sz = sz_max_dict_alloc
+  end
+  d = sz_dec_init(dst.ptr, dst.len, dict_sz)
+  defer sz_dec_free(&d)
+
+  ip: Usize = 0
+  saw_end = false
+  while ip < src.len
+    ctrl = src[ip]
+    ip += 1
+    if ctrl == 0x00
+      saw_end = true
+      break
+    elsif ctrl == 0x01 or ctrl == 0x02
+      if ip + 2 > src.len
+        return Result[Usize, String].err("truncated LZMA2 uncompressed chunk header")
+      end
+      unp_sz = sz_get_u16_be(src.ptr, ip).to_usize + 1
+      ip += 2
+      if ctrl == 0x01
+        d.dict_reset = true
+        sz_dec_reset_state(&d)
+      elsif !d.dict_reset
+        return Result[Usize, String].err("LZMA2 uncompressed chunk before dictionary reset")
+      end
+      if unp_sz > src.len - ip
+        return Result[Usize, String].err("truncated LZMA2 uncompressed chunk payload")
+      end
+      if unp_sz > d.out_cap - d.out_pos
+        return Result[Usize, String].err("LZMA2 uncompressed chunk exceeds declared unpack size")
+      end
+      _ = sz_memcpy(d.out.offset(d.out_pos.to_isize), src.ptr.offset(ip.to_isize), unp_sz)
+      d.out_pos += unp_sz
+      ip += unp_sz
+    elsif ctrl >= 0x80
+      if ip + 4 > src.len
+        return Result[Usize, String].err("truncated LZMA2 compressed chunk header")
+      end
+      unp_hi = (ctrl & 0x1F).to_usize << 16
+      unp_lo = sz_get_u16_be(src.ptr, ip).to_usize
+      unp_sz = unp_hi + unp_lo + 1
+      ip += 2
+      pack_sz = sz_get_u16_be(src.ptr, ip).to_usize + 1
+      ip += 2
+      reset_mode = (ctrl >> 5) & 3
+      if reset_mode >= 3
+        d.dict_reset = true
+        sz_dec_reset_state(&d)
+      elsif !d.dict_reset
+        return Result[Usize, String].err("LZMA2 compressed chunk before dictionary reset")
+      end
+      if reset_mode >= 2
+        if ip >= src.len
+          return Result[Usize, String].err("truncated LZMA2 property byte")
+        end
+        pbyte = src[ip]
+        ip += 1
+        if !sz_dec_set_prop_byte(&d, pbyte, true)
+          return Result[Usize, String].err("invalid LZMA2 chunk properties byte")
+        end
+        sz_dec_reset_state(&d)
+      elsif reset_mode == 1
+        if !d.props_set
+          return Result[Usize, String].err("LZMA2 state reset before properties set")
+        end
+        sz_dec_reset_state(&d)
+      elsif !d.props_set
+        return Result[Usize, String].err("LZMA2 chunk before properties set")
+      end
+      if pack_sz > src.len - ip
+        return Result[Usize, String].err("truncated LZMA2 compressed chunk payload")
+      end
+      if unp_sz > d.out_cap - d.out_pos
+        return Result[Usize, String].err("LZMA2 compressed chunk exceeds declared unpack size")
+      end
+      chunk_end_in = ip + pack_sz
+      chunk_end_out = d.out_pos + unp_sz
+      if !sz_rc_init(&d, src.ptr, ip, chunk_end_in)
+        return Result[Usize, String].err("invalid LZMA2 range coder header")
+      end
+      rc = sz_lzma_decode_loop(&d, chunk_end_out, false)
+      if rc != 0
+        return Result[Usize, String].err("corrupt LZMA2 compressed chunk")
+      end
+      if d.code != 0
+        return Result[Usize, String].err("invalid LZMA2 chunk range coder end state")
+      end
+      if d.out_pos != chunk_end_out
+        return Result[Usize, String].err("LZMA2 chunk output length mismatch")
+      end
+      if d.src_pos != chunk_end_in
+        return Result[Usize, String].err("LZMA2 chunk trailing bytes")
+      end
+      ip = chunk_end_in
+    else
+      return Result[Usize, String].err("invalid LZMA2 control byte #{ctrl}")
+    end
+  end
+
+  if !saw_end
+    return Result[Usize, String].err("missing LZMA2 end-of-stream marker")
+  end
+  if ip != src.len
+    return Result[Usize, String].err("trailing bytes after LZMA2 stream")
+  end
+  if d.out_pos != dst.len
+    return Result[Usize, String].err("LZMA2 decoded size mismatch (#{d.out_pos} != #{dst.len})")
+  end
+  Result[Usize, String].ok(d.out_pos)
+end
+
+# ---------------------------------------------------------------------------
+# LZMA2 encoder (lc=3, lp=0, pb=2 -> props byte 0x5D)
+# ---------------------------------------------------------------------------
+
+struct LzmaEncoder
+  # Range encoder state
+  out: Ptr[U8]
+  out_pos: Usize
+  out_cap: Usize
+  low: U64
+  range: U32
+  cache: U8
+  cache_size: U64
+  overflow: Bool
+
+  # LZMA state
+  state: U32
+  rep0: U32
+  rep1: U32
+  rep2: U32
+  rep3: U32
+
+  # Probability arrays (lc=3, lp=0, pb=2)
+  is_match: Slice[U16]
+  is_rep: Slice[U16]
+  is_rep_g0: Slice[U16]
+  is_rep_g1: Slice[U16]
+  is_rep_g2: Slice[U16]
+  is_rep0_long: Slice[U16]
+  pos_slot: Slice[U16]
+  spec_pos: Slice[U16]
+  align: Slice[U16]
+  len_enc: LzmaLenProbs
+  rep_len_enc: LzmaLenProbs
+  literal: Slice[U16]
+end
+
+@[nogc]
+def sz_enc_reset_state(e: Ptr[LzmaEncoder]) -> Void
+  e.*.state = 0
+  e.*.rep0 = 0
+  e.*.rep1 = 0
+  e.*.rep2 = 0
+  e.*.rep3 = 0
+  sz_fill_probs(e.*.is_match)
+  sz_fill_probs(e.*.is_rep)
+  sz_fill_probs(e.*.is_rep_g0)
+  sz_fill_probs(e.*.is_rep_g1)
+  sz_fill_probs(e.*.is_rep_g2)
+  sz_fill_probs(e.*.is_rep0_long)
+  sz_fill_probs(e.*.pos_slot)
+  sz_fill_probs(e.*.spec_pos)
+  sz_fill_probs(e.*.align)
+  sz_len_probs_reset(&e.*.len_enc)
+  sz_len_probs_reset(&e.*.rep_len_enc)
+  sz_fill_probs(e.*.literal)
+end
+
+@[nogc]
+def sz_enc_init(out_ptr: Ptr[U8], out_cap: Usize) -> LzmaEncoder
+  is_match = Heap.alloc_slice[U16](lzma_num_states * lzma_num_pos_states_max)
+  is_rep = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep_g0 = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep_g1 = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep_g2 = Heap.alloc_slice[U16](lzma_num_states)
+  is_rep0_long = Heap.alloc_slice[U16](lzma_num_states * lzma_num_pos_states_max)
+  pos_slot = Heap.alloc_slice[U16](lzma_num_len_to_pos_states * lzma_num_pos_slots)
+  spec_pos = Heap.alloc_slice[U16](lzma_spec_pos_size)
+  align = Heap.alloc_slice[U16](lzma_align_size)
+  len_enc = sz_len_probs_alloc()
+  rep_len_enc = sz_len_probs_alloc()
+  lit = Heap.alloc_slice[U16](768 << 3)
+  e = LzmaEncoder.new(
+    out_ptr, 0, out_cap, 0, 0xFFFFFFFF, 0, 1, false,
+    0, 0, 0, 0, 0,
+    is_match, is_rep, is_rep_g0, is_rep_g1, is_rep_g2, is_rep0_long,
+    pos_slot, spec_pos, align, len_enc, rep_len_enc, lit
+  )
+  sz_enc_reset_state(&e)
+  e
+end
+
+@[nogc]
+def sz_enc_free(e: Ptr[LzmaEncoder]) -> Void
+  Heap.free_slice(e.*.is_match)
+  Heap.free_slice(e.*.is_rep)
+  Heap.free_slice(e.*.is_rep_g0)
+  Heap.free_slice(e.*.is_rep_g1)
+  Heap.free_slice(e.*.is_rep_g2)
+  Heap.free_slice(e.*.is_rep0_long)
+  Heap.free_slice(e.*.pos_slot)
+  Heap.free_slice(e.*.spec_pos)
+  Heap.free_slice(e.*.align)
+  sz_len_probs_free(&e.*.len_enc)
+  sz_len_probs_free(&e.*.rep_len_enc)
+  Heap.free_slice(e.*.literal)
+end
+
+@[nogc]
+def sz_re_emit(e: Ptr[LzmaEncoder], b: U8) -> Void
+  if e.*.out_pos >= e.*.out_cap
+    e.*.overflow = true
+    return
+  end
+  e.*.out[e.*.out_pos] = b
+  e.*.out_pos += 1
+end
+
+@[nogc]
+def sz_re_shift_low(e: Ptr[LzmaEncoder]) -> Void
+  low_lo = (e.*.low & 0xFFFFFFFF.to_u64).to_u32
+  low_hi = (e.*.low >> 32).to_u32
+  if low_lo < 0xFF000000 or low_hi != 0
+    temp = e.*.cache.to_u32
+    carry = low_hi
+    while e.*.cache_size > 0
+      sz_re_emit(e, ((temp + carry) & 0xFF).to_u8)
+      if e.*.overflow
+        return
+      end
+      temp = 0xFF
+      e.*.cache_size -= 1
+    end
+    e.*.cache = ((low_lo >> 24) & 0xFF).to_u8
+  end
+  e.*.cache_size += 1
+  e.*.low = (low_lo & 0x00FFFFFF).to_u64 << 8
+end
+
+@[nogc]
+def sz_re_reset(e: Ptr[LzmaEncoder], out_ptr: Ptr[U8], out_cap: Usize) -> Void
+  e.*.out = out_ptr
+  e.*.out_pos = 0
+  e.*.out_cap = out_cap
+  e.*.low = 0
+  e.*.range = 0xFFFFFFFF
+  e.*.cache = 0
+  e.*.cache_size = 1
+  e.*.overflow = false
+end
+
+@[nogc]
+def sz_re_flush(e: Ptr[LzmaEncoder]) -> Void
+  i: I32 = 0
+  while i < 5 and !e.*.overflow
+    sz_re_shift_low(e)
+    i += 1
+  end
+end
+
+@[nogc]
+def sz_re_bit(e: Ptr[LzmaEncoder], prob_ptr: Ptr[U16], bit: U32) -> Void
+  if e.*.overflow
+    return
+  end
+  p = prob_ptr.*.to_u32
+  bound = (e.*.range >> 11) * p
+  if bit == 0
+    e.*.range = bound
+    prob_ptr.* = (p + ((lzma_bit_model_total - p) >> lzma_move_bits)).to_u16
+  else
+    e.*.low = e.*.low + bound.to_u64
+    e.*.range = e.*.range - bound
+    prob_ptr.* = (p - (p >> lzma_move_bits)).to_u16
+  end
+  while e.*.range < lzma_top_value and !e.*.overflow
+    e.*.range = e.*.range << 8
+    sz_re_shift_low(e)
+  end
+end
+
+@[nogc]
+def sz_re_direct_bits(e: Ptr[LzmaEncoder], value: U32, nbits: U32) -> Void
+  i = nbits
+  while i > 0 and !e.*.overflow
+    i -= 1
+    e.*.range = e.*.range >> 1
+    if ((value >> i) & 1) != 0
+      e.*.low = e.*.low + e.*.range.to_u64
+    end
+    while e.*.range < lzma_top_value and !e.*.overflow
+      e.*.range = e.*.range << 8
+      sz_re_shift_low(e)
+    end
+  end
+end
+
+@[nogc]
+def sz_re_bittree(e: Ptr[LzmaEncoder], probs: Ptr[U16], num_bits: U32, sym: U32) -> Void
+  m: U32 = 1
+  i = num_bits
+  while i > 0 and !e.*.overflow
+    i -= 1
+    b = (sym >> i) & 1
+    sz_re_bit(e, &probs[m.to_usize], b)
+    m = (m << 1) | b
+  end
+end
+
+@[nogc]
+def sz_re_bittree_rev(e: Ptr[LzmaEncoder], probs: Ptr[U16], num_bits: U32, sym: U32) -> Void
+  m: U32 = 1
+  v = sym
+  i: U32 = 0
+  while i < num_bits and !e.*.overflow
+    b = v & 1
+    sz_re_bit(e, &probs[m.to_usize], b)
+    m = (m << 1) | b
+    v = v >> 1
+    i += 1
+  end
+end
+
+@[nogc]
+def sz_re_encode_len(e: Ptr[LzmaEncoder], le: Ptr[LzmaLenProbs], pos_state: Usize, len_zero: U32) -> Void
+  if len_zero < 8
+    sz_re_bit(e, &le.*.choice, 0)
+    sz_re_bittree(e, &le.*.low.ptr[pos_state << 3], 3, len_zero)
+  elsif len_zero < 16
+    sz_re_bit(e, &le.*.choice, 1)
+    sz_re_bit(e, &le.*.choice2, 0)
+    sz_re_bittree(e, &le.*.mid.ptr[pos_state << 3], 3, len_zero - 8)
+  else
+    sz_re_bit(e, &le.*.choice, 1)
+    sz_re_bit(e, &le.*.choice2, 1)
+    sz_re_bittree(e, le.*.high.ptr, 8, len_zero - 16)
+  end
+end
+
+@[nogc]
+def sz_encode_literal(e: Ptr[LzmaEncoder], src: Ptr[U8], pos: Usize, byte_val: U8) -> Void
+  prev: U32 = 0
+  if pos > 0
+    prev = src[pos - 1].to_u32
+  end
+  lit_state = prev >> 5   # lc=3, lp=0
+  probs = &e.*.literal.ptr[lit_state.to_usize * 768]
+  sym = byte_val.to_u32
+  ctx: U32 = 1
+  if e.*.state >= 7
+    dist = e.*.rep0.to_usize + 1
+    match_byte = src[pos - dist].to_u32
+    offs: U32 = 0x100
+    i: I32 = 0
+    while i < 8 and !e.*.overflow
+      match_byte = match_byte << 1
+      match_bit = match_byte & offs
+      bit = (sym >> (7 - i.to_u32)) & 1
+      sz_re_bit(e, &probs[(offs + match_bit + ctx).to_usize], bit)
+      ctx = (ctx << 1) | bit
+      if (match_bit != 0) != (bit != 0)
+        offs = 0
+      end
+      i += 1
+    end
+  else
+    i: I32 = 0
+    while i < 8 and !e.*.overflow
+      bit = (sym >> (7 - i.to_u32)) & 1
+      sz_re_bit(e, &probs[ctx.to_usize], bit)
+      ctx = (ctx << 1) | bit
+      i += 1
+    end
+  end
+end
+
+@[nogc]
+def sz_enc_hash3(src: Ptr[U8], pos: Usize) -> Usize
+  v = src[pos].to_u32 | (src[pos + 1].to_u32 << 8) | (src[pos + 2].to_u32 << 16)
+  ((v * 0x9E3779B1) >> (32 - lzma_enc_hash_bits)).to_usize & lzma_enc_hash_mask
+end
+
+@[nogc]
+def sz_match_len_at(src: Ptr[U8], a: Usize, b: Usize, max_len: Usize) -> Usize
+  l: Usize = 0
+  while l < max_len and src[a + l] == src[b + l]
+    l += 1
+  end
+  l
+end
+
+# Encode src[0..src.len] as an LZMA2 stream (lc=3, lp=0, pb=2).
+# Returns (encoded_buffer, prop_byte).
+def lzma2_encode_raw(src: Slice[U8], level: I32) -> Result[DecodedBuffer, String]
+  if src.len == 0
+    z = Heap.alloc_slice[U8](1)
+    z[0] = 0x00
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new(z, 1, true))
+  end
+
+  lv = level
+  if lv < 1
+    lv = 1
+  elsif lv > 9
+    lv = 9
+  end
+
+  dict_sz: Usize = 65536
+  max_probes: I32 = 2
+  if lv >= 4 and lv <= 6
+    dict_sz = 262144
+    max_probes = 6
+  elsif lv >= 7
+    dict_sz = 1048576
+    max_probes = 16
+  end
+  # Shrink dict size for small files (floor 4096).
+  if dict_sz > src.len
+    if src.len <= 4096
+      dict_sz = 4096
+    else
+      p: Usize = 4096
+      while p < src.len and p < dict_sz
+        p = p << 1
+      end
+      if p < dict_sz
+        dict_sz = p
+      end
+    end
+  end
+
+  # Worst-case output: uncompressed chunks (3 bytes hdr per 64 KiB) + end byte + slack.
+  num_chunks_est = (src.len + lzma_enc_chunk_max - 1) / lzma_enc_chunk_max
+  out_cap = src.len + num_chunks_est * 16 + 64
+  out_sl = Heap.alloc_slice[U8](out_cap)
+  tmp_sl = Heap.alloc_slice[U8](lzma_enc_chunk_max)
+  defer Heap.free_slice(tmp_sl)
+
+  ht = Heap.alloc_slice[U32](lzma_enc_hash_size)
+  prev_tab = Heap.alloc_slice[U32](dict_sz)
+  defer Heap.free_slice(ht)
+  defer Heap.free_slice(prev_tab)
+  _ = sz_memset(bitcast[Ptr[U8]](ht.ptr), 0xFF, lzma_enc_hash_size * 4)
+  _ = sz_memset(bitcast[Ptr[U8]](prev_tab.ptr), 0xFF, dict_sz * 4)
+
+  enc = sz_enc_init(tmp_sl.ptr, lzma_enc_chunk_max)
+  defer sz_enc_free(&enc)
+
+  dict_mask = dict_sz - 1
+  sp = src.ptr
+  out_pos: Usize = 0
+  cur_off: Usize = 0
+  need_dict_reset = true
+  need_props = true
+
+  while cur_off < src.len
+    chunk_len = src.len - cur_off
+    if chunk_len > lzma_enc_chunk_max
+      chunk_len = lzma_enc_chunk_max
+    end
+    chunk_end = cur_off + chunk_len
+
+    # Save hash-free state? We emit mode 2 (reset state + props) or mode 1 (reset state)
+    # on every chunk so rollback to an uncompressed chunk preserves dictionary continuity.
+    sz_enc_reset_state(&enc)
+    pack_cap = chunk_len
+    if pack_cap > 65536
+      pack_cap = 65536
+    end
+    # Reserve space so compressed chunk must strictly beat uncompressed chunk header.
+    if pack_cap > 3
+      pack_cap = pack_cap - 3
+    else
+      pack_cap = 0
+    end
+    sz_re_reset(&enc, tmp_sl.ptr, pack_cap)
+
+    pos = cur_off
+    if pack_cap > 0
+      while pos < chunk_end and !enc.overflow
+        pos_state = pos & 3   # pb=2
+        st = enc.state.to_usize
+        idx_pm = (st << 4) + pos_state
+        rem = chunk_end - pos
+
+        best_len: Usize = 0
+        best_rep: I32 = -1
+        best_dist: U32 = 0
+
+        # Check rep0..rep3 candidates when dictionary has history.
+        if pos > 0
+          ri: I32 = 0
+          while ri < 4
+            rdist: U32 = enc.rep0
+            if ri == 1
+              rdist = enc.rep1
+            elsif ri == 2
+              rdist = enc.rep2
+            elsif ri == 3
+              rdist = enc.rep3
+            end
+            d1 = rdist.to_usize + 1
+            if d1 <= pos and d1 <= dict_sz
+              if sp[pos - d1] == sp[pos]
+                ml_cap = rem
+                if ml_cap > lzma_max_match_len
+                  ml_cap = lzma_max_match_len
+                end
+                if ri == 0 and best_len == 0
+                  best_len = 1
+                  best_rep = 0
+                end
+                if ml_cap >= 2 and sp[pos - d1 + 1] == sp[pos + 1]
+                  ml = 2 + sz_match_len_at(sp, pos - d1 + 2, pos + 2, ml_cap - 2)
+                  if ml > best_len
+                    best_len = ml
+                    best_rep = ri
+                  end
+                end
+              end
+            end
+            ri += 1
+          end
+        end
+
+        # Search hash chain for new distance match if we haven't found a great rep match.
+        if best_len < 32 and rem >= 3
+          h = sz_enc_hash3(sp, pos)
+          cand = ht[h]
+          probes: I32 = 0
+          ml_cap = rem
+          if ml_cap > lzma_max_match_len
+            ml_cap = lzma_max_match_len
+          end
+          while cand != lzma_null_pos and probes < max_probes
+            c_u = cand.to_usize
+            if c_u >= pos
+              break
+            end
+            d1 = pos - c_u
+            if d1 > dict_sz
+              break
+            end
+            if sp[c_u] == sp[pos] and sp[c_u + 1] == sp[pos + 1] and sp[c_u + 2] == sp[pos + 2]
+              ml = 3 + sz_match_len_at(sp, c_u + 3, pos + 3, ml_cap - 3)
+              min_req: Usize = 3
+              if d1 >= 32768
+                min_req = 4
+              end
+              if ml >= min_req and ml > best_len
+                best_len = ml
+                best_rep = -1
+                best_dist = (d1 - 1).to_u32
+                if ml >= 64
+                  break
+                end
+              end
+            end
+            cand = prev_tab[c_u & dict_mask]
+            probes += 1
+          end
+        end
+
+        # Record current position in hash table (for future positions inside this or next chunks).
+        if pos + 3 <= src.len
+          h_cur = sz_enc_hash3(sp, pos)
+          prev_tab[pos & dict_mask] = ht[h_cur]
+          ht[h_cur] = pos.to_u32
+        end
+
+        if best_rep >= 0 and best_len == 1
+          # Emit short-rep (rep0, length 1).
+          sz_re_bit(&enc, &enc.is_match.ptr[idx_pm], 1)
+          sz_re_bit(&enc, &enc.is_rep.ptr[st], 1)
+          sz_re_bit(&enc, &enc.is_rep_g0.ptr[st], 0)
+          sz_re_bit(&enc, &enc.is_rep0_long.ptr[idx_pm], 0)
+          enc.state = sz_state_short_rep(enc.state)
+          pos += 1
+        elsif best_rep >= 0 and best_len >= 2
+          # Emit full rep match.
+          sz_re_bit(&enc, &enc.is_match.ptr[idx_pm], 1)
+          sz_re_bit(&enc, &enc.is_rep.ptr[st], 1)
+          if best_rep == 0
+            sz_re_bit(&enc, &enc.is_rep_g0.ptr[st], 0)
+            sz_re_bit(&enc, &enc.is_rep0_long.ptr[idx_pm], 1)
+          else
+            sz_re_bit(&enc, &enc.is_rep_g0.ptr[st], 1)
+            if best_rep == 1
+              sz_re_bit(&enc, &enc.is_rep_g1.ptr[st], 0)
+              tmp_r = enc.rep1
+              enc.rep1 = enc.rep0
+              enc.rep0 = tmp_r
+            elsif best_rep == 2
+              sz_re_bit(&enc, &enc.is_rep_g1.ptr[st], 1)
+              sz_re_bit(&enc, &enc.is_rep_g2.ptr[st], 0)
+              tmp_r = enc.rep2
+              enc.rep2 = enc.rep1
+              enc.rep1 = enc.rep0
+              enc.rep0 = tmp_r
+            else
+              sz_re_bit(&enc, &enc.is_rep_g1.ptr[st], 1)
+              sz_re_bit(&enc, &enc.is_rep_g2.ptr[st], 1)
+              tmp_r = enc.rep3
+              enc.rep3 = enc.rep2
+              enc.rep2 = enc.rep1
+              enc.rep1 = enc.rep0
+              enc.rep0 = tmp_r
+            end
+          end
+          sz_re_encode_len(&enc, &enc.rep_len_enc, pos_state, (best_len - lzma_match_min_len).to_u32)
+          enc.state = sz_state_rep(enc.state)
+          # Advance and index skipped positions sparsely (first few bytes for better ratio).
+          skip_lim = best_len
+          if skip_lim > 8
+            skip_lim = 8
+          end
+          si: Usize = 1
+          while si < skip_lim and pos + si + 3 <= src.len
+            hs = sz_enc_hash3(sp, pos + si)
+            prev_tab[(pos + si) & dict_mask] = ht[hs]
+            ht[hs] = (pos + si).to_u32
+            si += 1
+          end
+          pos += best_len
+        elsif best_len >= 3
+          # Emit normal match.
+          sz_re_bit(&enc, &enc.is_match.ptr[idx_pm], 1)
+          sz_re_bit(&enc, &enc.is_rep.ptr[st], 0)
+          enc.rep3 = enc.rep2
+          enc.rep2 = enc.rep1
+          enc.rep1 = enc.rep0
+          enc.rep0 = best_dist
+          sz_re_encode_len(&enc, &enc.len_enc, pos_state, (best_len - lzma_match_min_len).to_u32)
+          ps_idx = sz_len_to_pos_state(best_len)
+          slot = sz_dist_to_pos_slot(best_dist)
+          sz_re_bittree(&enc, &enc.pos_slot.ptr[ps_idx << 6], 6, slot)
+          if slot >= 4
+            footer = (slot >> 1) - 1
+            base_val = (2 | (slot & 1)) << footer
+            pos_red = best_dist - base_val
+            if slot < 14
+              rev_base = (base_val - slot).to_usize
+              sz_re_bittree_rev(&enc, &enc.spec_pos.ptr[rev_base], footer, pos_red)
+            else
+              sz_re_direct_bits(&enc, pos_red >> 4, footer - 4)
+              sz_re_bittree_rev(&enc, enc.align.ptr, 4, pos_red & 0xF)
+            end
+          end
+          enc.state = sz_state_match(enc.state)
+          skip_lim = best_len
+          if skip_lim > 8
+            skip_lim = 8
+          end
+          si: Usize = 1
+          while si < skip_lim and pos + si + 3 <= src.len
+            hs = sz_enc_hash3(sp, pos + si)
+            prev_tab[(pos + si) & dict_mask] = ht[hs]
+            ht[hs] = (pos + si).to_u32
+            si += 1
+          end
+          pos += best_len
+        else
+          # Emit literal.
+          sz_re_bit(&enc, &enc.is_match.ptr[idx_pm], 0)
+          sz_encode_literal(&enc, sp, pos, sp[pos])
+          enc.state = sz_state_lit(enc.state)
+          pos += 1
+        end
+      end
+      sz_re_flush(&enc)
+    else
+      enc.overflow = true
+    end
+
+    emitted_comp = false
+    if !enc.overflow and enc.out_pos > 0 and enc.out_pos <= 65536
+      hdr_len: Usize = 5
+      mode_bits: U8 = 0xA0 # state reset
+      if need_dict_reset
+        mode_bits = 0xE0   # dict reset + state reset + props
+        hdr_len = 6
+      elsif need_props
+        mode_bits = 0xC0   # state reset + props
+        hdr_len = 6
+      end
+      if hdr_len + enc.out_pos < 3 + chunk_len
+        um1 = (chunk_len - 1).to_u32
+        pm1 = (enc.out_pos - 1).to_u16
+        out_sl[out_pos] = mode_bits | ((um1 >> 16) & 0x1F).to_u8
+        sz_put_u16_be(out_sl.ptr, out_pos + 1, (um1 & 0xFFFF).to_u16)
+        sz_put_u16_be(out_sl.ptr, out_pos + 3, pm1)
+        out_pos += 5
+        if need_dict_reset or need_props
+          out_sl[out_pos] = 0x5D   # lc=3, lp=0, pb=2
+          out_pos += 1
+        end
+        _ = sz_memcpy(out_sl.ptr.offset(out_pos.to_isize), tmp_sl.ptr, enc.out_pos)
+        out_pos += enc.out_pos
+        need_dict_reset = false
+        need_props = false
+        cur_off = chunk_end
+        emitted_comp = true
+      end
+    end
+
+    if !emitted_comp
+      # Fallback: emit uncompressed LZMA2 chunk (preserving dict when not first chunk).
+      ctrl_u: U8 = 0x02
+      if need_dict_reset
+        ctrl_u = 0x01
+        need_dict_reset = false
+        need_props = true
+      end
+      out_sl[out_pos] = ctrl_u
+      sz_put_u16_be(out_sl.ptr, out_pos + 1, (chunk_len - 1).to_u16)
+      out_pos += 3
+      _ = sz_memcpy(out_sl.ptr.offset(out_pos.to_isize), sp.offset(cur_off.to_isize), chunk_len)
+      out_pos += chunk_len
+      # Ensure hash table covers uncompressed chunk positions for subsequent chunks.
+      hp = cur_off
+      while hp < chunk_end and hp + 3 <= src.len
+        hh = sz_enc_hash3(sp, hp)
+        prev_tab[hp & dict_mask] = ht[hh]
+        ht[hh] = hp.to_u32
+        hp += 1
+      end
+      cur_off = chunk_end
+    end
+  end
+
+  out_sl[out_pos] = 0x00
+  out_pos += 1
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, out_pos, true))
+end
+
+def lzma2_pick_prop(raw_len: Usize, level: I32) -> U8
+  dict_sz: Usize = 65536
+  if level >= 4 and level <= 6
+    dict_sz = 262144
+  elsif level >= 7
+    dict_sz = 1048576
+  end
+  if raw_len <= 4096
+    dict_sz = 4096
+  elsif raw_len < dict_sz
+    p: Usize = 4096
+    while p < raw_len and p < dict_sz
+      p = p << 1
+    end
+    dict_sz = p
+  end
+  dict_size_to_lzma2_prop(dict_sz.to_u32)
+end
+
+# ---------------------------------------------------------------------------
+# 7z container reader/writer helpers (NUMBER, bitmaps, UTF-16LE, safe paths)
+# ---------------------------------------------------------------------------
+
+struct SzReader
+  data: Ptr[U8]
+  pos: Usize
+  end_pos: Usize
+end
+
+@[nogc]
+def sz_rd_rem(r: Ptr[SzReader]) -> Usize
+  if r.*.pos >= r.*.end_pos
+    return 0
+  end
+  r.*.end_pos - r.*.pos
+end
+
+@[nogc]
+def sz_rd_u8(r: Ptr[SzReader]) -> U8?
+  if r.*.pos >= r.*.end_pos
+    return nil
+  end
+  b = r.*.data[r.*.pos]
+  r.*.pos += 1
+  b
+end
+
+@[nogc]
+def sz_rd_u32_le(r: Ptr[SzReader]) -> U32?
+  if sz_rd_rem(r) < 4
+    return nil
+  end
+  v = codec.cd_get_u32_le(r.*.data, r.*.pos)
+  r.*.pos += 4
+  v
+end
+
+@[nogc]
+def sz_rd_u64_le(r: Ptr[SzReader]) -> U64?
+  if sz_rd_rem(r) < 8
+    return nil
+  end
+  v = codec.cd_get_u64_le(r.*.data, r.*.pos)
+  r.*.pos += 8
+  v
+end
+
+@[nogc]
+def sz_rd_num(r: Ptr[SzReader]) -> U64?
+  first_opt = sz_rd_u8(r)
+  if first_opt == nil
+    return nil
+  end
+  first = first_opt.to_u64
+  mask: U64 = 0x80
+  val: U64 = 0
+  i: U64 = 0
+  while i < 8
+    if (first & mask) == 0
+      high_part = first & (mask - 1)
+      val = val | (high_part << (i * 8))
+      return val
+    end
+    b_opt = sz_rd_u8(r)
+    if b_opt == nil
+      return nil
+    end
+    val = val | (b_opt.to_u64 << (i * 8))
+    mask = mask >> 1
+    i += 1
+  end
+  val
+end
+
+def sz_rd_num_usize(r: Ptr[SzReader], max_val: Usize, label: String) -> Result[Usize, String]
+  v_opt = sz_rd_num(r)
+  if v_opt == nil
+    return Result[Usize, String].err("truncated 7z integer for #{label}")
+  end
+  v = v_opt
+  if v > max_val.to_u64
+    return Result[Usize, String].err("7z value for #{label} exceeds limit (#{v} > #{max_val})")
+  end
+  Result[Usize, String].ok(v.to_usize)
+end
+
+class SzBuf
+  data: Array[U8]
+
+  def initialize()
+    @data = Array[U8].new()
+  end
+
+  def push_u8(b: U8) -> Void
+    @data.push(b)
+  end
+
+  def push_u32_le(v: U32) -> Void
+    @data.push((v & 0xFF).to_u8)
+    @data.push(((v >> 8) & 0xFF).to_u8)
+    @data.push(((v >> 16) & 0xFF).to_u8)
+    @data.push(((v >> 24) & 0xFF).to_u8)
+  end
+
+  def push_u64_7z(v: U64) -> Void
+    if v < 0x80.to_u64
+      @data.push(v.to_u8)
+      return
+    end
+    i: U64 = 1
+    while i < 8
+      shift_bits = 7 * (i + 1)
+      lim = 1.to_u64 << shift_bits
+      if v < lim
+        prefix = ((0xFF << (8 - i.to_u32)) & 0xFF).to_u64
+        top = v >> (i * 8)
+        @data.push((prefix | top).to_u8)
+        j: U64 = 0
+        while j < i
+          @data.push(((v >> (j * 8)) & 0xFF).to_u8)
+          j += 1
+        end
+        return
+      end
+      i += 1
+    end
+    @data.push(0xFF)
+    k: U64 = 0
+    while k < 8
+      @data.push(((v >> (k * 8)) & 0xFF).to_u8)
+      k += 1
+    end
+  end
+
+  def push_bytes(sl: Slice[U8]) -> Void
+    i: Usize = 0
+    while i < sl.len
+      @data.push(sl[i])
+      i += 1
+    end
+  end
+
+  def to_slice() -> Slice[U8]
+    if @data.len == 0
+      return "".slice(0, 0)
+    end
+    sl = Heap.alloc_slice[U8](@data.len)
+    i: Usize = 0
+    while i < @data.len
+      sl[i] = @data[i]
+      i += 1
+    end
+    sl
+  end
+end
+
+def sz_rd_bitvector(r: Ptr[SzReader], count: Usize) -> Result[Array[Bool], String]
+  nbytes = (count + 7) / 8
+  if sz_rd_rem(r) < nbytes
+    return Result[Array[Bool], String].err("truncated 7z bitvector")
+  end
+  out = Array[Bool].new()
+  mask: U32 = 0
+  cur: U32 = 0
+  i: Usize = 0
+  while i < count
+    if mask == 0
+      cur = r.*.data[r.*.pos].to_u32
+      r.*.pos += 1
+      mask = 0x80
+    end
+    out.push((cur & mask) != 0)
+    mask = mask >> 1
+    i += 1
+  end
+  Result[Array[Bool], String].ok(out)
+end
+
+@[nogc]
+def sz_free_slice_opt(sl: Slice[U8]) -> Void
+  if sl.len > 0
+    Heap.free_slice(sl)
+  end
+end
+
+class SzDigests
+  defined: Array[Bool]
+  values: Array[U32]
+
+  def initialize(@defined: Array[Bool], @values: Array[U32])
+  end
+end
+
+def sz_read_digests(r: Ptr[SzReader], count: Usize) -> Result[SzDigests, String]
+  all_opt = sz_rd_u8(r)
+  if all_opt == nil
+    return Result[SzDigests, String].err("truncated 7z CRC digest header")
+  end
+  defs = Array[Bool].new()
+  if all_opt != 0
+    i: Usize = 0
+    while i < count
+      defs.push(true)
+      i += 1
+    end
+  else
+    defs = sz_rd_bitvector(r, count)?
+  end
+  vals = Array[U32].new()
+  j: Usize = 0
+  while j < count
+    if defs[j]
+      c_opt = sz_rd_u32_le(r)
+      if c_opt == nil
+        return Result[SzDigests, String].err("truncated 7z CRC value")
+      end
+      vals.push(c_opt)
+    else
+      vals.push(0)
+    end
+    j += 1
+  end
+  Result[SzDigests, String].ok(SzDigests.new(defs, vals))
+end
+
+def sz_push_utf8_cp(out: Array[U8], cp: U32) -> Void
+  if cp < 0x80
+    out.push(cp.to_u8)
+  elsif cp < 0x800
+    out.push((0xC0 | (cp >> 6)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp < 0x10000
+    out.push((0xE0 | (cp >> 12)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  else
+    out.push((0xF0 | (cp >> 18)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  end
+end
+
+def sz_decode_utf16_names(data: Ptr[U8], nbytes: Usize, num_files: Usize) -> Result[Array[String], String]
+  if (nbytes & 1) != 0
+    return Result[Array[String], String].err("odd byte length in 7z kName UTF-16LE data")
+  end
+  names = Array[String].new()
+  cur = Array[U8].new()
+  i: Usize = 0
+  while i < nbytes
+    u = sz_get_u16_le(data, i).to_u32
+    i += 2
+    if u == 0
+      if cur.len == 0
+        return Result[Array[String], String].err("empty entry name in 7z archive")
+      end
+      sl = Heap.alloc_slice[U8](cur.len)
+      k: Usize = 0
+      while k < cur.len
+        sl[k] = cur[k]
+        k += 1
+      end
+      nm = sl.to_string
+      Heap.free_slice(sl)
+      names.push(nm)
+      cur = Array[U8].new()
+      if names.len > sz_max_entries
+        return Result[Array[String], String].err("too many entry names in 7z archive")
+      end
+    elsif u >= 0xD800 and u <= 0xDBFF
+      if i + 2 > nbytes
+        return Result[Array[String], String].err("unpaired UTF-16LE high surrogate in 7z filename")
+      end
+      lo = sz_get_u16_le(data, i).to_u32
+      i += 2
+      if lo < 0xDC00 or lo > 0xDFFF
+        return Result[Array[String], String].err("invalid UTF-16LE low surrogate in 7z filename")
+      end
+      cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+      sz_push_utf8_cp(cur, cp)
+    elsif u >= 0xDC00 and u <= 0xDFFF
+      return Result[Array[String], String].err("unpaired UTF-16LE low surrogate in 7z filename")
+    else
+      sz_push_utf8_cp(cur, u)
+    end
+    if cur.len > sz_max_name_utf16_bytes
+      return Result[Array[String], String].err("7z filename exceeds maximum length")
+    end
+  end
+  if cur.len != 0
+    return Result[Array[String], String].err("unterminated UTF-16LE filename in 7z archive")
+  end
+  if names.len != num_files
+    return Result[Array[String], String].err("7z kName count mismatch (#{names.len} != #{num_files})")
+  end
+  Result[Array[String], String].ok(names)
+end
+
+def sz_encode_utf16_name(buf: SzBuf, s: String) -> Result[Bool, String]
+  i: Usize = 0
+  while i < s.len
+    b0 = s[i].to_u32
+    cp: U32 = 0
+    if b0 == 0
+      return Result[Bool, String].err("NUL byte in 7z entry name")
+    elsif b0 < 0x80
+      cp = b0
+      i += 1
+    elsif (b0 & 0xE0) == 0xC0 and i + 1 < s.len
+      b1 = s[i + 1].to_u32
+      if (b1 & 0xC0) != 0x80
+        return Result[Bool, String].err("invalid UTF-8 in 7z entry name")
+      end
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if cp < 0x80
+        return Result[Bool, String].err("overlong UTF-8 in 7z entry name")
+      end
+      i += 2
+    elsif (b0 & 0xF0) == 0xE0 and i + 2 < s.len
+      b1 = s[i + 1].to_u32
+      b2 = s[i + 2].to_u32
+      if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80
+        return Result[Bool, String].err("invalid UTF-8 in 7z entry name")
+      end
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp < 0x800
+        return Result[Bool, String].err("overlong UTF-8 in 7z entry name")
+      end
+      i += 3
+    elsif (b0 & 0xF8) == 0xF0 and i + 3 < s.len
+      b1 = s[i + 1].to_u32
+      b2 = s[i + 2].to_u32
+      b3 = s[i + 3].to_u32
+      if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80
+        return Result[Bool, String].err("invalid UTF-8 in 7z entry name")
+      end
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp < 0x10000 or cp > 0x10FFFF
+        return Result[Bool, String].err("invalid UTF-8 code point in 7z entry name")
+      end
+      i += 4
+    else
+      return Result[Bool, String].err("invalid UTF-8 in 7z entry name")
+    end
+    if cp < 0x10000
+      if cp >= 0xD800 and cp <= 0xDFFF
+        return Result[Bool, String].err("surrogate code point in 7z entry name")
+      end
+      buf.push_u8((cp & 0xFF).to_u8)
+      buf.push_u8(((cp >> 8) & 0xFF).to_u8)
+    else
+      v = cp - 0x10000
+      hi = 0xD800 + (v >> 10)
+      lo = 0xDC00 + (v & 0x3FF)
+      buf.push_u8((hi & 0xFF).to_u8)
+      buf.push_u8(((hi >> 8) & 0xFF).to_u8)
+      buf.push_u8((lo & 0xFF).to_u8)
+      buf.push_u8(((lo >> 8) & 0xFF).to_u8)
+    end
+  end
+  buf.push_u8(0)
+  buf.push_u8(0)
+  Result[Bool, String].ok(true)
+end
+
+def sz_is_safe_rel_path(s: String) -> Bool
+  if s.len == 0 or s.len > sz_max_path_len
+    return false
+  end
+  if s[0] == '/' or s[0] == '\\' or s[s.len - 1] == '/'
+    return false
+  end
+  # Reject Windows drive prefixes (e.g. "C:foo" or "C:/foo").
+  if s.len >= 2 and s[1] == ':'
+    c0 = s[0]
+    if (c0 >= 'A' and c0 <= 'Z') or (c0 >= 'a' and c0 <= 'z')
+      return false
+    end
+  end
+  seg_start: Usize = 0
+  i: Usize = 0
+  while i <= s.len
+    at_end = (i == s.len)
+    is_slash = false
+    if !at_end
+      b = s[i]
+      if b == 0 or b < 0x20 or b == '\\'
+        return false
+      end
+      if b == '/'
+        is_slash = true
+      end
+    end
+    if at_end or is_slash
+      seg_len = i - seg_start
+      if seg_len == 0
+        return false
+      end
+      if seg_len == 1 and s[seg_start] == '.'
+        return false
+      end
+      if seg_len == 2 and s[seg_start] == '.' and s[seg_start + 1] == '.'
+        return false
+      end
+      seg_start = i + 1
+    end
+    i += 1
+  end
+  true
+end
+
+def sz_method_name(m: U8) -> String
+  if m == sz_method_copy
+    return "Copy"
+  elsif m == sz_method_lzma2
+    return "LZMA2"
+  elsif m == sz_method_lzma1
+    return "LZMA"
+  end
+  "unknown"
+end
+
+# ---------------------------------------------------------------------------
+# 7z header model & parser
+# ---------------------------------------------------------------------------
+
+class SzFolder
+  method: U8
+  props: Array[U8]
+  unpack_size: U64
+  has_crc: Bool
+  crc: U32
+  num_unpack_streams: Usize
+  stream_sizes: Array[U64]
+  stream_has_crc: Array[Bool]
+  stream_crcs: Array[U32]
+
+  def initialize(@method: U8, @props: Array[U8], @unpack_size: U64)
+    @has_crc = false
+    @crc = 0
+    @num_unpack_streams = 1
+    @stream_sizes = Array[U64].new()
+    @stream_has_crc = Array[Bool].new()
+    @stream_crcs = Array[U32].new()
+  end
+
+  def props_slice() -> Slice[U8]
+    if @props.len == 0
+      return "".slice(0, 0)
+    end
+    sl = Heap.alloc_slice[U8](@props.len)
+    i: Usize = 0
+    while i < @props.len
+      sl[i] = @props[i]
+      i += 1
+    end
+    sl
+  end
+end
+
+class SzStreamsInfo
+  pack_pos: U64
+  pack_sizes: Array[U64]
+  pack_has_crc: Array[Bool]
+  pack_crcs: Array[U32]
+  folders: Array[SzFolder]
+
+  def initialize()
+    @pack_pos = 0
+    @pack_sizes = Array[U64].new()
+    @pack_has_crc = Array[Bool].new()
+    @pack_crcs = Array[U32].new()
+    @folders = Array[SzFolder].new()
+  end
+end
+
+class SzFileRec
+  name: String
+  is_empty_stream: Bool
+  is_dir: Bool
+  mtime_win: U64
+  has_mtime: Bool
+
+  def initialize()
+    @name = ""
+    @is_empty_stream = false
+    @is_dir = false
+    @mtime_win = 0
+    @has_mtime = false
+  end
+end
+
+class SzHeader
+  streams: SzStreamsInfo
+  files: Array[SzFileRec]
+
+  def initialize(@streams: SzStreamsInfo, @files: Array[SzFileRec])
+  end
+end
+
+def sz_parse_pack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, String]
+  ppos_opt = sz_rd_num(r)
+  if ppos_opt == nil
+    return Result[Bool, String].err("truncated 7z pack_pos")
+  end
+  si.pack_pos = ppos_opt
+  num_ps = sz_rd_num_usize(r, sz_max_pack_streams, "num_pack_streams")?
+  while true
+    id_opt = sz_rd_u8(r)
+    if id_opt == nil
+      return Result[Bool, String].err("truncated 7z kPackInfo")
+    end
+    id = id_opt
+    if id == sz_id_end
+      break
+    elsif id == sz_id_size
+      si.pack_sizes = Array[U64].new()
+      i: Usize = 0
+      while i < num_ps
+        sv_opt = sz_rd_num(r)
+        if sv_opt == nil
+          return Result[Bool, String].err("truncated 7z pack stream size")
+        end
+        si.pack_sizes.push(sv_opt)
+        i += 1
+      end
+    elsif id == sz_id_crc
+      dig = sz_read_digests(r, num_ps)?
+      si.pack_has_crc = dig.defined
+      si.pack_crcs = dig.values
+    else
+      return Result[Bool, String].err("unexpected property #{id} in 7z kPackInfo")
+    end
+  end
+  if si.pack_sizes.len != num_ps
+    return Result[Bool, String].err("missing kSize in 7z kPackInfo")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sz_parse_folder(r: Ptr[SzReader]) -> Result[SzFolder, String]
+  num_coders = sz_rd_num_usize(r, 64, "num_coders")?
+  if num_coders != 1
+    return Result[SzFolder, String].err("unsupported multi-coder filter chain (#{num_coders} coders) in 7z folder")
+  end
+  fl_opt = sz_rd_u8(r)
+  if fl_opt == nil
+    return Result[SzFolder, String].err("truncated 7z coder flags")
+  end
+  fl = fl_opt
+  id_size = (fl & 0x0F).to_usize
+  is_complex = (fl & 0x10) != 0
+  has_attrs = (fl & 0x20) != 0
+  if is_complex
+    return Result[SzFolder, String].err("unsupported complex coder in 7z archive")
+  end
+  if id_size == 0 or sz_rd_rem(r) < id_size
+    return Result[SzFolder, String].err("invalid 7z coder method ID length")
+  end
+  method: U8 = 255
+  if id_size == 1 and r.*.data[r.*.pos] == 0x00
+    method = sz_method_copy
+  elsif id_size == 1 and r.*.data[r.*.pos] == 0x21
+    method = sz_method_lzma2
+  elsif id_size == 3 and r.*.data[r.*.pos] == 0x03 and r.*.data[r.*.pos + 1] == 0x01 and r.*.data[r.*.pos + 2] == 0x01
+    method = sz_method_lzma1
+  else
+    return Result[SzFolder, String].err("unsupported 7z compression method (id_size=#{id_size}, first=#{r.*.data[r.*.pos]})")
+  end
+  r.*.pos += id_size
+
+  props = Array[U8].new()
+  if has_attrs
+    psize = sz_rd_num_usize(r, 256, "coder_props_size")?
+    if sz_rd_rem(r) < psize
+      return Result[SzFolder, String].err("truncated 7z coder properties")
+    end
+    k: Usize = 0
+    while k < psize
+      props.push(r.*.data[r.*.pos + k])
+      k += 1
+    end
+    r.*.pos += psize
+  end
+  Result[SzFolder, String].ok(SzFolder.new(method, props, 0))
+end
+
+def sz_parse_unpack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, String]
+  id_opt = sz_rd_u8(r)
+  if id_opt == nil or id_opt != sz_id_folder
+    return Result[Bool, String].err("expected kFolder in 7z kUnPackInfo")
+  end
+  num_folders = sz_rd_num_usize(r, sz_max_folders, "num_folders")?
+  ext_opt = sz_rd_u8(r)
+  if ext_opt == nil or ext_opt != 0
+    return Result[Bool, String].err("external 7z folder streams are unsupported")
+  end
+  fi: Usize = 0
+  while fi < num_folders
+    f = sz_parse_folder(r)?
+    si.folders.push(f)
+    fi += 1
+  end
+
+  cid_opt = sz_rd_u8(r)
+  if cid_opt == nil or cid_opt != sz_id_coders_unpack_size
+    return Result[Bool, String].err("expected kCodersUnPackSize in 7z kUnPackInfo")
+  end
+  fj: Usize = 0
+  while fj < num_folders
+    us_opt = sz_rd_num(r)
+    if us_opt == nil
+      return Result[Bool, String].err("truncated 7z folder unpack size")
+    end
+    si.folders[fj].unpack_size = us_opt
+    fj += 1
+  end
+
+  while true
+    nid_opt = sz_rd_u8(r)
+    if nid_opt == nil
+      return Result[Bool, String].err("truncated 7z kUnPackInfo end")
+    end
+    nid = nid_opt
+    if nid == sz_id_end
+      break
+    elsif nid == sz_id_crc
+      dig = sz_read_digests(r, num_folders)?
+      fk: Usize = 0
+      while fk < num_folders
+        si.folders[fk].has_crc = dig.defined[fk]
+        si.folders[fk].crc = dig.values[fk]
+        fk += 1
+      end
+    else
+      return Result[Bool, String].err("unexpected property #{nid} in 7z kUnPackInfo")
+    end
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, String]
+  nf = si.folders.len
+  num_unpack_streams = Array[Usize].new()
+  i: Usize = 0
+  while i < nf
+    num_unpack_streams.push(1)
+    i += 1
+  end
+
+  while true
+    id_opt = sz_rd_u8(r)
+    if id_opt == nil
+      return Result[Bool, String].err("truncated 7z kSubStreamsInfo")
+    end
+    id = id_opt
+    if id == sz_id_end
+      break
+    elsif id == sz_id_num_unpack_stream
+      fi: Usize = 0
+      while fi < nf
+        nu = sz_rd_num_usize(r, sz_max_entries, "num_unpack_stream")?
+        if nu == 0
+          return Result[Bool, String].err("invalid zero unpack stream count in 7z folder")
+        end
+        num_unpack_streams[fi] = nu
+        si.folders[fi].num_unpack_streams = nu
+        fi += 1
+      end
+    elsif id == sz_id_size
+      fi: Usize = 0
+      while fi < nf
+        nu = num_unpack_streams[fi]
+        f = si.folders[fi]
+        f.stream_sizes = Array[U64].new()
+        sum: U64 = 0
+        si_idx: Usize = 1
+        while si_idx < nu
+          sz_opt = sz_rd_num(r)
+          if sz_opt == nil
+            return Result[Bool, String].err("truncated 7z substream size")
+          end
+          sv = sz_opt
+          if sv > f.unpack_size - sum
+            return Result[Bool, String].err("7z substream size exceeds folder unpack size")
+          end
+          f.stream_sizes.push(sv)
+          sum = sum + sv
+          si_idx += 1
+        end
+        f.stream_sizes.push(f.unpack_size - sum)
+        fi += 1
+      end
+    elsif id == sz_id_crc
+      num_digests: Usize = 0
+      fi: Usize = 0
+      while fi < nf
+        nu = num_unpack_streams[fi]
+        if nu != 1 or !si.folders[fi].has_crc
+          if nu > sz_max_entries - num_digests
+            return Result[Bool, String].err("too many 7z substream CRCs")
+          end
+          num_digests += nu
+        end
+        fi += 1
+      end
+      dig = sz_read_digests(r, num_digests)?
+      di: Usize = 0
+      fi = 0
+      while fi < nf
+        nu = num_unpack_streams[fi]
+        f = si.folders[fi]
+        f.stream_has_crc = Array[Bool].new()
+        f.stream_crcs = Array[U32].new()
+        if nu == 1 and f.has_crc
+          f.stream_has_crc.push(true)
+          f.stream_crcs.push(f.crc)
+        else
+          si_idx: Usize = 0
+          while si_idx < nu
+            f.stream_has_crc.push(dig.defined[di])
+            f.stream_crcs.push(dig.values[di])
+            di += 1
+            si_idx += 1
+          end
+        end
+        fi += 1
+      end
+    else
+      return Result[Bool, String].err("unexpected property #{id} in 7z kSubStreamsInfo")
+    end
+  end
+
+  # Fill defaults for folders where kSize or kCRC was omitted.
+  fk: Usize = 0
+  while fk < nf
+    f = si.folders[fk]
+    if f.stream_sizes.len == 0
+      if f.num_unpack_streams != 1
+        return Result[Bool, String].err("missing kSize for multi-stream 7z folder")
+      end
+      f.stream_sizes.push(f.unpack_size)
+    end
+    if f.stream_has_crc.len == 0
+      si_idx: Usize = 0
+      while si_idx < f.num_unpack_streams
+        f.stream_has_crc.push(f.has_crc and f.num_unpack_streams == 1)
+        f.stream_crcs.push(f.crc)
+        si_idx += 1
+      end
+    end
+    fk += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sz_parse_streams_info(r: Ptr[SzReader]) -> Result[SzStreamsInfo, String]
+  si = SzStreamsInfo.new()
+  saw_pack = false
+  saw_unpack = false
+  saw_sub = false
+  while true
+    id_opt = sz_rd_u8(r)
+    if id_opt == nil
+      return Result[SzStreamsInfo, String].err("truncated 7z streams info")
+    end
+    id = id_opt
+    if id == sz_id_end
+      break
+    elsif id == sz_id_pack_info
+      _ = sz_parse_pack_info(r, si)?
+      saw_pack = true
+    elsif id == sz_id_unpack_info
+      _ = sz_parse_unpack_info(r, si)?
+      saw_unpack = true
+    elsif id == sz_id_substreams_info
+      if !saw_unpack
+        return Result[SzStreamsInfo, String].err("kSubStreamsInfo before kUnPackInfo in 7z header")
+      end
+      _ = sz_parse_substreams_info(r, si)?
+      saw_sub = true
+    else
+      return Result[SzStreamsInfo, String].err("unexpected property #{id} in 7z streams info")
+    end
+  end
+  if saw_unpack and !saw_pack
+    return Result[SzStreamsInfo, String].err("kUnPackInfo without kPackInfo in 7z header")
+  end
+  if saw_unpack and si.pack_sizes.len != si.folders.len
+    return Result[SzStreamsInfo, String].err("7z pack stream count mismatch (#{si.pack_sizes.len} != #{si.folders.len})")
+  end
+  if saw_unpack and !saw_sub
+    fi: Usize = 0
+    while fi < si.folders.len
+      f = si.folders[fi]
+      f.num_unpack_streams = 1
+      f.stream_sizes.push(f.unpack_size)
+      f.stream_has_crc.push(f.has_crc)
+      f.stream_crcs.push(f.crc)
+      fi += 1
+    end
+  end
+  Result[SzStreamsInfo, String].ok(si)
+end
+
+def sz_parse_files_info(r: Ptr[SzReader]) -> Result[Array[SzFileRec], String]
+  num_files = sz_rd_num_usize(r, sz_max_entries, "num_files")?
+  files = Array[SzFileRec].new()
+  fi: Usize = 0
+  while fi < num_files
+    files.push(SzFileRec.new())
+    fi += 1
+  end
+
+  empty_streams = Array[Bool].new()
+  empty_files = Array[Bool].new()
+  has_empty_streams = false
+  has_empty_files = false
+
+  while true
+    id_opt = sz_rd_u8(r)
+    if id_opt == nil
+      return Result[Array[SzFileRec], String].err("truncated 7z kFilesInfo")
+    end
+    id = id_opt
+    if id == sz_id_end
+      break
+    end
+    psize = sz_rd_num_usize(r, sz_max_header_size, "files_info_prop_size")?
+    if sz_rd_rem(r) < psize
+      return Result[Array[SzFileRec], String].err("truncated 7z kFilesInfo property #{id}")
+    end
+    sub = SzReader.new(r.*.data, r.*.pos, r.*.pos + psize)
+    r.*.pos += psize
+
+    if id == sz_id_empty_stream
+      empty_streams = sz_rd_bitvector(&sub, num_files)?
+      has_empty_streams = true
+    elsif id == sz_id_empty_file
+      if !has_empty_streams
+        return Result[Array[SzFileRec], String].err("kEmptyFile before kEmptyStream in 7z header")
+      end
+      num_es: Usize = 0
+      ei: Usize = 0
+      while ei < num_files
+        if empty_streams[ei]
+          num_es += 1
+        end
+        ei += 1
+      end
+      empty_files = sz_rd_bitvector(&sub, num_es)?
+      has_empty_files = true
+    elsif id == sz_id_anti
+      if !has_empty_streams
+        return Result[Array[SzFileRec], String].err("kAnti before kEmptyStream in 7z header")
+      end
+      num_es: Usize = 0
+      ei: Usize = 0
+      while ei < num_files
+        if empty_streams[ei]
+          num_es += 1
+        end
+        ei += 1
+      end
+      anti_bits = sz_rd_bitvector(&sub, num_es)?
+      ai: Usize = 0
+      while ai < num_es
+        if anti_bits[ai]
+          return Result[Array[SzFileRec], String].err("unsupported 7z kAnti entry")
+        end
+        ai += 1
+      end
+    elsif id == sz_id_name
+      ext_opt = sz_rd_u8(&sub)
+      if ext_opt == nil or ext_opt != 0
+        return Result[Array[SzFileRec], String].err("external 7z filenames are unsupported")
+      end
+      names = sz_decode_utf16_names(sub.data.offset(sub.pos.to_isize), sz_rd_rem(&sub), num_files)?
+      ni: Usize = 0
+      while ni < num_files
+        files[ni].name = names[ni]
+        ni += 1
+      end
+    elsif id == sz_id_mtime
+      all_opt = sz_rd_u8(&sub)
+      if all_opt == nil
+        return Result[Array[SzFileRec], String].err("truncated 7z kMTime")
+      end
+      defs = Array[Bool].new()
+      if all_opt != 0
+        mi: Usize = 0
+        while mi < num_files
+          defs.push(true)
+          mi += 1
+        end
+      else
+        defs = sz_rd_bitvector(&sub, num_files)?
+      end
+      ext_opt = sz_rd_u8(&sub)
+      if ext_opt == nil or ext_opt != 0
+        return Result[Array[SzFileRec], String].err("external 7z timestamps are unsupported")
+      end
+      mj: Usize = 0
+      while mj < num_files
+        if defs[mj]
+          mt_opt = sz_rd_u64_le(&sub)
+          if mt_opt == nil
+            return Result[Array[SzFileRec], String].err("truncated 7z kMTime value")
+          end
+          files[mj].mtime_win = mt_opt
+          files[mj].has_mtime = true
+        end
+        mj += 1
+      end
+    else
+      # Skip metadata properties such as kCTime, kATime, kWinAttrib, kStartPos, kDummy.
+      _ = id
+    end
+  end
+
+  if has_empty_streams
+    es_idx: Usize = 0
+    k: Usize = 0
+    while k < num_files
+      if empty_streams[k]
+        files[k].is_empty_stream = true
+        if has_empty_files
+          files[k].is_dir = !empty_files[es_idx]
+        else
+          files[k].is_dir = true
+        end
+        es_idx += 1
+      end
+      k += 1
+    end
+  end
+
+  Result[Array[SzFileRec], String].ok(files)
+end
+
+def sz_decode_folder(archive: Slice[U8], pack_off: Usize, pack_sz: Usize, f: SzFolder, max_unpack: Usize) -> Result[Slice[U8], String]
+  if pack_off > archive.len or pack_sz > archive.len - pack_off
+    return Result[Slice[U8], String].err("7z folder packed data out of bounds")
+  end
+  if f.unpack_size > max_unpack.to_u64
+    return Result[Slice[U8], String].err("7z folder unpacked size exceeds limit (#{f.unpack_size} > #{max_unpack})")
+  end
+  usz = f.unpack_size.to_usize
+  comp_sl = archive.slice(pack_off, pack_off + pack_sz)
+
+  if usz == 0
+    if f.method == sz_method_copy and pack_sz != 0
+      return Result[Slice[U8], String].err("unexpected bytes in empty Copy folder")
+    end
+    if f.has_crc and f.crc != 0
+      return Result[Slice[U8], String].err("7z empty folder CRC mismatch")
+    end
+    return Result[Slice[U8], String].ok("".slice(0, 0))
+  end
+
+  out_sl = Heap.alloc_slice[U8](usz)
+  if f.method == sz_method_copy
+    if pack_sz != usz
+      Heap.free_slice(out_sl)
+      return Result[Slice[U8], String].err("7z Copy folder size mismatch (#{pack_sz} != #{usz})")
+    end
+    _ = sz_memcpy(out_sl.ptr, comp_sl.ptr, usz)
+  elsif f.method == sz_method_lzma2
+    if f.props.len != 1
+      Heap.free_slice(out_sl)
+      return Result[Slice[U8], String].err("invalid LZMA2 property length #{f.props.len}")
+    end
+    dres = lzma2_decode_raw(comp_sl, f.props[0], out_sl)
+    match dres
+    when .err(e)
+      Heap.free_slice(out_sl)
+      return Result[Slice[U8], String].err(e)
+    when .ok(_)
+      _ = 0
+    end
+  elsif f.method == sz_method_lzma1
+    psl = f.props_slice()
+    dres = lzma1_decode_raw(comp_sl, psl, out_sl)
+    if psl.len > 0
+      Heap.free_slice(psl)
+    end
+    match dres
+    when .err(e)
+      Heap.free_slice(out_sl)
+      return Result[Slice[U8], String].err(e)
+    when .ok(_)
+      _ = 0
+    end
+  else
+    Heap.free_slice(out_sl)
+    return Result[Slice[U8], String].err("unsupported 7z folder codec")
+  end
+
+  if f.has_crc
+    got_crc = crc32.checksum(out_sl)
+    if got_crc != f.crc
+      Heap.free_slice(out_sl)
+      return Result[Slice[U8], String].err("7z folder CRC-32 mismatch")
+    end
+  end
+  Result[Slice[U8], String].ok(out_sl)
+end
+
+def sz_parse_header_bytes(archive: Slice[U8], hdr_sl: Slice[U8], max_header: Usize, depth: I32) -> Result[SzHeader, String]
+  if depth > sz_max_hdr_depth
+    return Result[SzHeader, String].err("7z encoded header nesting too deep")
+  end
+  if hdr_sl.len == 0
+    return Result[SzHeader, String].err("empty 7z header")
+  end
+  r = SzReader.new(hdr_sl.ptr, 0, hdr_sl.len)
+  top_opt = sz_rd_u8(&r)
+  if top_opt == nil
+    return Result[SzHeader, String].err("truncated 7z header")
+  end
+  top_id = top_opt
+  if top_id == sz_id_encoded_header
+    si = sz_parse_streams_info(&r)?
+    if si.folders.len != 1 or si.pack_sizes.len != 1
+      return Result[SzHeader, String].err("unsupported multi-folder 7z encoded header")
+    end
+    if si.pack_pos > (archive.len - sz_sig_size).to_u64
+      return Result[SzHeader, String].err("7z encoded header offset out of bounds")
+    end
+    pack_off = sz_sig_size + si.pack_pos.to_usize
+    pack_sz_u64 = si.pack_sizes[0]
+    if pack_sz_u64 > (archive.len - pack_off).to_u64
+      return Result[SzHeader, String].err("7z encoded header size out of bounds")
+    end
+    dec_hdr = sz_decode_folder(archive, pack_off, pack_sz_u64.to_usize, si.folders[0], max_header)?
+    defer sz_free_slice_opt(dec_hdr)
+    return sz_parse_header_bytes(archive, dec_hdr, max_header, depth + 1)
+  elsif top_id != sz_id_header
+    return Result[SzHeader, String].err("unexpected 7z top header id #{top_id}")
+  end
+
+  streams = SzStreamsInfo.new()
+  files = Array[SzFileRec].new()
+  while true
+    sid_opt = sz_rd_u8(&r)
+    if sid_opt == nil
+      return Result[SzHeader, String].err("truncated 7z kHeader")
+    end
+    sid = sid_opt
+    if sid == sz_id_end
+      break
+    elsif sid == sz_id_archive_props
+      # Skip archive properties pairs until kEnd.
+      while true
+        pid_opt = sz_rd_u8(&r)
+        if pid_opt == nil
+          return Result[SzHeader, String].err("truncated 7z kArchiveProperties")
+        end
+        if pid_opt == sz_id_end
+          break
+        end
+        psz = sz_rd_num_usize(&r, sz_max_header_size, "archive_prop_size")?
+        if sz_rd_rem(&r) < psz
+          return Result[SzHeader, String].err("truncated 7z archive property value")
+        end
+        r.pos += psz
+      end
+    elsif sid == sz_id_additional_streams
+      return Result[SzHeader, String].err("unsupported 7z kAdditionalStreamsInfo")
+    elsif sid == sz_id_main_streams
+      streams = sz_parse_streams_info(&r)?
+    elsif sid == sz_id_files_info
+      files = sz_parse_files_info(&r)?
+    else
+      return Result[SzHeader, String].err("unexpected section #{sid} in 7z kHeader")
+    end
+  end
+  Result[SzHeader, String].ok(SzHeader.new(streams, files))
+end
+
+def sz_parse_archive_header(archive: Slice[U8]) -> Result[SzHeader, String]
+  if archive.len < sz_sig_size
+    return Result[SzHeader, String].err("truncated 7z signature header")
+  end
+  if !is_7z_magic(archive)
+    return Result[SzHeader, String].err("invalid magic (not a 7z archive)")
+  end
+  maj = archive[6]
+  min = archive[7]
+  if maj != sz_ver_major
+    return Result[SzHeader, String].err("unsupported 7z major version #{maj}.#{min}")
+  end
+  start_crc = codec.cd_get_u32_le(archive.ptr, 8)
+  got_start_crc = crc32.checksum(archive.slice(12, sz_sig_size))
+  if got_start_crc != start_crc
+    return Result[SzHeader, String].err("7z StartHeader CRC-32 mismatch")
+  end
+  next_off_u64 = codec.cd_get_u64_le(archive.ptr, 12)
+  next_sz_u64 = codec.cd_get_u64_le(archive.ptr, 20)
+  next_crc = codec.cd_get_u32_le(archive.ptr, 28)
+
+  body_avail = (archive.len - sz_sig_size).to_u64
+  if next_off_u64 > body_avail
+    return Result[SzHeader, String].err("7z NextHeaderOffset out of bounds")
+  end
+  if next_sz_u64 > sz_max_header_size.to_u64
+    return Result[SzHeader, String].err("7z NextHeaderSize exceeds limit")
+  end
+  if next_sz_u64 > body_avail - next_off_u64
+    return Result[SzHeader, String].err("7z NextHeader extends past end of archive")
+  end
+  if next_off_u64 + next_sz_u64 != body_avail
+    return Result[SzHeader, String].err("unexpected trailing bytes after 7z NextHeader")
+  end
+
+  nh_start = sz_sig_size + next_off_u64.to_usize
+  nh_sz = next_sz_u64.to_usize
+  nh_sl = "".slice(0, 0)
+  if nh_sz > 0
+    nh_sl = archive.slice(nh_start, nh_start + nh_sz)
+  end
+  got_nh_crc = crc32.checksum(nh_sl)
+  if got_nh_crc != next_crc
+    return Result[SzHeader, String].err("7z NextHeader CRC-32 mismatch")
+  end
+  if nh_sz == 0
+    return Result[SzHeader, String].ok(SzHeader.new(SzStreamsInfo.new(), Array[SzFileRec].new()))
+  end
+  hdr = sz_parse_header_bytes(archive, nh_sl, sz_max_header_size, 0)?
+
+  # Verify packed streams fit strictly within body before NextHeader.
+  pack_cursor = hdr.streams.pack_pos
+  if pack_cursor > next_off_u64
+    return Result[SzHeader, String].err("7z pack_pos exceeds data section")
+  end
+  pi: Usize = 0
+  while pi < hdr.streams.pack_sizes.len
+    ps = hdr.streams.pack_sizes[pi]
+    if ps > next_off_u64 - pack_cursor
+      return Result[SzHeader, String].err("7z pack stream #{pi} exceeds data section")
+    end
+    pack_cursor += ps
+    pi += 1
+  end
+
+  # Verify stream count matches non-empty file records.
+  total_streams: Usize = 0
+  fi: Usize = 0
+  while fi < hdr.streams.folders.len
+    total_streams += hdr.streams.folders[fi].num_unpack_streams
+    fi += 1
+  end
+  non_empty: Usize = 0
+  ei: Usize = 0
+  while ei < hdr.files.len
+    if !hdr.files[ei].is_empty_stream
+      non_empty += 1
+    end
+    ei += 1
+  end
+  if total_streams != non_empty
+    return Result[SzHeader, String].err("7z stream count mismatch (#{total_streams} != #{non_empty})")
+  end
+  Result[SzHeader, String].ok(hdr)
+end
+
+def list_7z_archive(src: Slice[U8]) -> Result[Array[SevenZEntry], String]
+  hdr = sz_parse_archive_header(src)?
+  entries = Array[SevenZEntry].new()
+
+  # Flatten folder stream sizes, CRCs, and method names.
+  st_sizes = Array[U64].new()
+  st_has_crc = Array[Bool].new()
+  st_crcs = Array[U32].new()
+  st_methods = Array[String].new()
+  fi: Usize = 0
+  while fi < hdr.streams.folders.len
+    f = hdr.streams.folders[fi]
+    mn = sz_method_name(f.method)
+    si: Usize = 0
+    while si < f.num_unpack_streams
+      st_sizes.push(f.stream_sizes[si])
+      st_has_crc.push(f.stream_has_crc[si])
+      st_crcs.push(f.stream_crcs[si])
+      st_methods.push(mn)
+      si += 1
+    end
+    fi += 1
+  end
+
+  si_idx: Usize = 0
+  i: Usize = 0
+  while i < hdr.files.len
+    fr = hdr.files[i]
+    if fr.is_empty_stream
+      entries.push(SevenZEntry.new(fr.name, 0, 0, false, fr.is_dir, "", fr.mtime_win, fr.has_mtime))
+    else
+      entries.push(SevenZEntry.new(
+        fr.name,
+        st_sizes[si_idx],
+        st_crcs[si_idx],
+        st_has_crc[si_idx],
+        false,
+        st_methods[si_idx],
+        fr.mtime_win,
+        fr.has_mtime
+      ))
+      si_idx += 1
+    end
+    i += 1
+  end
+  Result[Array[SevenZEntry], String].ok(entries)
+end
+
+# ---------------------------------------------------------------------------
+# Internal extraction / verification engine
+# ---------------------------------------------------------------------------
+
+class SzExtractedItem
+  entry: SevenZEntry
+  data: DecodedBuffer
+
+  def initialize(@entry: SevenZEntry, @data: DecodedBuffer)
+  end
+end
+
+def sz_free_items(items: Array[SzExtractedItem]) -> Void
+  i: Usize = 0
+  while i < items.len
+    items[i].data.free_buf()
+    i += 1
+  end
+end
+
+def sz_extract_all_internal(src: Slice[U8], max_unpack_bytes: Usize, check_paths: Bool, keep_data: Bool) -> Result[Array[SzExtractedItem], String]
+  hdr = sz_parse_archive_header(src)?
+  if check_paths
+    pi: Usize = 0
+    while pi < hdr.files.len
+      if !sz_is_safe_rel_path(hdr.files[pi].name)
+        return Result[Array[SzExtractedItem], String].err("unsafe path in 7z archive: '#{hdr.files[pi].name}'")
+      end
+      pi += 1
+    end
+  end
+
+  # Check total declared uncompressed size up front.
+  total_unp: U64 = 0
+  fi: Usize = 0
+  while fi < hdr.streams.folders.len
+    fu = hdr.streams.folders[fi].unpack_size
+    if fu > max_unpack_bytes.to_u64 - total_unp
+      return Result[Array[SzExtractedItem], String].err("7z archive total uncompressed size exceeds limit")
+    end
+    total_unp += fu
+    fi += 1
+  end
+
+  # Map non-empty file records to their stream order index.
+  stream_file_idx = Array[Usize].new()
+  k: Usize = 0
+  while k < hdr.files.len
+    if !hdr.files[k].is_empty_stream
+      stream_file_idx.push(k)
+    end
+    k += 1
+  end
+
+  items = Array[SzExtractedItem].new()
+  # Populate empty entries first? Preserve archive entry order via placeholder slots.
+  i: Usize = 0
+  while i < hdr.files.len
+    fr = hdr.files[i]
+    ent = SevenZEntry.new(fr.name, 0, 0, false, fr.is_dir, "", fr.mtime_win, fr.has_mtime)
+    items.push(SzExtractedItem.new(ent, DecodedBuffer.new("".slice(0, 0), 0, false)))
+    i += 1
+  end
+
+  pack_off = sz_sig_size + hdr.streams.pack_pos.to_usize
+  global_si: Usize = 0
+  fj: Usize = 0
+  while fj < hdr.streams.folders.len
+    f = hdr.streams.folders[fj]
+    pack_sz = hdr.streams.pack_sizes[fj].to_usize
+    fres = sz_decode_folder(src, pack_off, pack_sz, f, max_unpack_bytes)
+    match fres
+    when .err(e)
+      sz_free_items(items)
+      return Result[Array[SzExtractedItem], String].err(e)
+    when .ok(fbuf)
+      mn = sz_method_name(f.method)
+      off: Usize = 0
+      si: Usize = 0
+      while si < f.num_unpack_streams
+        ssz = f.stream_sizes[si].to_usize
+        if ssz > fbuf.len - off
+          if fbuf.len > 0
+            Heap.free_slice(fbuf)
+          end
+          sz_free_items(items)
+          return Result[Array[SzExtractedItem], String].err("7z substream bounds error")
+        end
+        sub_sl = "".slice(0, 0)
+        if ssz > 0
+          sub_sl = fbuf.slice(off, off + ssz)
+        end
+        if f.stream_has_crc[si]
+          got_crc = crc32.checksum(sub_sl)
+          if got_crc != f.stream_crcs[si]
+            if fbuf.len > 0
+              Heap.free_slice(fbuf)
+            end
+            sz_free_items(items)
+            return Result[Array[SzExtractedItem], String].err("7z file CRC-32 mismatch for '#{hdr.files[stream_file_idx[global_si]].name}'")
+          end
+        end
+        fidx = stream_file_idx[global_si]
+        fr = hdr.files[fidx]
+        db = DecodedBuffer.new("".slice(0, 0), 0, false)
+        if keep_data and ssz > 0
+          copy_sl = Heap.alloc_slice[U8](ssz)
+          _ = sz_memcpy(copy_sl.ptr, sub_sl.ptr, ssz)
+          db = DecodedBuffer.new(copy_sl, ssz, true)
+        end
+        items[fidx] = SzExtractedItem.new(
+          SevenZEntry.new(fr.name, f.stream_sizes[si], f.stream_crcs[si], f.stream_has_crc[si], false, mn, fr.mtime_win, fr.has_mtime),
+          db
+        )
+        off += ssz
+        global_si += 1
+        si += 1
+      end
+      if fbuf.len > 0
+        Heap.free_slice(fbuf)
+      end
+    end
+    pack_off += pack_sz
+    fj += 1
+  end
+  Result[Array[SzExtractedItem], String].ok(items)
+end
+
+def verify_7z_archive(src: Slice[U8], max_unpack_bytes: Usize = sz_default_max_unpack) -> Result[Array[SevenZEntry], String]
+  items = sz_extract_all_internal(src, max_unpack_bytes, false, false)?
+  out = Array[SevenZEntry].new()
+  i: Usize = 0
+  while i < items.len
+    out.push(items[i].entry)
+    i += 1
+  end
+  sz_free_items(items)
+  Result[Array[SevenZEntry], String].ok(out)
+end
+
+def decompress_7z_bytes(src: Slice[U8], max_unpack_bytes: Usize = sz_default_max_unpack) -> Result[DecodedBuffer, String]
+  items = sz_extract_all_internal(src, max_unpack_bytes, false, true)?
+  file_idx: I64 = -1
+  file_count: Usize = 0
+  i: Usize = 0
+  while i < items.len
+    if !items[i].entry.is_dir
+      file_count += 1
+      if file_idx < 0
+        file_idx = i.to_i64
+      end
+    end
+    i += 1
+  end
+  if file_count == 0
+    sz_free_items(items)
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new("".slice(0, 0), 0, false))
+  end
+  if file_count > 1
+    sz_free_items(items)
+    return Result[DecodedBuffer, String].err("7z archive contains #{file_count} files; use extract_7z_archive for multi-file extraction")
+  end
+  chosen = items[file_idx.to_usize].data
+  # Prevent double-free by detaching ownership from the item slot.
+  items[file_idx.to_usize].data = DecodedBuffer.new("".slice(0, 0), 0, false)
+  sz_free_items(items)
+  Result[DecodedBuffer, String].ok(chosen)
+end
+
+# ---------------------------------------------------------------------------
+# 7z archive writer (v0.4, kHeader, non-solid Copy / LZMA2)
+# ---------------------------------------------------------------------------
+
+class SzWriteItem
+  name: String
+  is_dir: Bool
+  data: Slice[U8]
+  owned: Bool
+
+  def initialize(@name: String, @is_dir: Bool, @data: Slice[U8], @owned: Bool)
+  end
+
+  def free_data() -> Void
+    if @owned and @data.len > 0
+      Heap.free_slice(@data)
+      @owned = false
+    end
+  end
+end
+
+def sz_encode_archive_items(items: Array[SzWriteItem], level: I32) -> Result[DecodedBuffer, String]
+  if items.len > sz_max_entries
+    return Result[DecodedBuffer, String].err("too many entries for 7z archive")
+  end
+
+  # Validate entry names.
+  ni: Usize = 0
+  while ni < items.len
+    if !sz_is_safe_rel_path(items[ni].name)
+      return Result[DecodedBuffer, String].err("unsafe 7z entry name: '#{items[ni].name}'")
+    end
+    ni += 1
+  end
+
+  pack_buf = SzBuf.new()
+  folder_methods = Array[U8].new()
+  folder_props = Array[U8].new()
+  folder_pack_sizes = Array[U64].new()
+  folder_unpack_sizes = Array[U64].new()
+  folder_crcs = Array[U32].new()
+
+  has_empty = false
+  empty_flags = Array[Bool].new()
+  empty_file_flags = Array[Bool].new()
+
+  i: Usize = 0
+  while i < items.len
+    it = items[i]
+    if it.is_dir
+      has_empty = true
+      empty_flags.push(true)
+      empty_file_flags.push(false)
+    elsif it.data.len == 0
+      has_empty = true
+      empty_flags.push(true)
+      empty_file_flags.push(true)
+    else
+      empty_flags.push(false)
+      raw_crc = crc32.checksum(it.data)
+      use_copy = (level <= 0)
+      if !use_copy
+        lres = lzma2_encode_raw(it.data, level)
+        match lres
+        when .err(e)
+          return Result[DecodedBuffer, String].err(e)
+        when .ok(lbuf)
+          if lbuf.len < it.data.len
+            folder_methods.push(sz_method_lzma2)
+            folder_props.push(lzma2_pick_prop(it.data.len, level))
+            folder_pack_sizes.push(lbuf.len.to_u64)
+            folder_unpack_sizes.push(it.data.len.to_u64)
+            folder_crcs.push(raw_crc)
+            pack_buf.push_bytes(lbuf.as_slice())
+            lbuf.free_buf()
+          else
+            lbuf.free_buf()
+            use_copy = true
+          end
+        end
+      end
+      if use_copy
+        folder_methods.push(sz_method_copy)
+        folder_props.push(0)
+        folder_pack_sizes.push(it.data.len.to_u64)
+        folder_unpack_sizes.push(it.data.len.to_u64)
+        folder_crcs.push(raw_crc)
+        pack_buf.push_bytes(it.data)
+      end
+    end
+    i += 1
+  end
+
+  hdr = SzBuf.new()
+  hdr.push_u8(sz_id_header)
+
+  num_folders = folder_methods.len
+  if num_folders > 0
+    hdr.push_u8(sz_id_main_streams)
+
+    # kPackInfo
+    hdr.push_u8(sz_id_pack_info)
+    hdr.push_u64_7z(0)
+    hdr.push_u64_7z(num_folders.to_u64)
+    hdr.push_u8(sz_id_size)
+    pi: Usize = 0
+    while pi < num_folders
+      hdr.push_u64_7z(folder_pack_sizes[pi])
+      pi += 1
+    end
+    hdr.push_u8(sz_id_end)
+
+    # kUnPackInfo
+    hdr.push_u8(sz_id_unpack_info)
+    hdr.push_u8(sz_id_folder)
+    hdr.push_u64_7z(num_folders.to_u64)
+    hdr.push_u8(0) # external = 0
+    fi: Usize = 0
+    while fi < num_folders
+      hdr.push_u64_7z(1) # num_coders = 1
+      if folder_methods[fi] == sz_method_copy
+        hdr.push_u8(0x01) # id_size = 1, no attrs
+        hdr.push_u8(0x00) # Copy
+      else
+        hdr.push_u8(0x21) # id_size = 1, has attrs
+        hdr.push_u8(0x21) # LZMA2
+        hdr.push_u64_7z(1)
+        hdr.push_u8(folder_props[fi])
+      end
+      fi += 1
+    end
+    hdr.push_u8(sz_id_coders_unpack_size)
+    ui: Usize = 0
+    while ui < num_folders
+      hdr.push_u64_7z(folder_unpack_sizes[ui])
+      ui += 1
+    end
+    hdr.push_u8(sz_id_crc)
+    hdr.push_u8(1) # all_are_defined = 1
+    ci: Usize = 0
+    while ci < num_folders
+      hdr.push_u32_le(folder_crcs[ci])
+      ci += 1
+    end
+    hdr.push_u8(sz_id_end) # end kUnPackInfo
+
+    hdr.push_u8(sz_id_end) # end kMainStreamsInfo
+  end
+
+  if items.len > 0
+    hdr.push_u8(sz_id_files_info)
+    hdr.push_u64_7z(items.len.to_u64)
+
+    if has_empty
+      es_bytes = SzBuf.new()
+      bcur: U32 = 0
+      bmask: U32 = 0x80
+      ei: Usize = 0
+      while ei < empty_flags.len
+        if empty_flags[ei]
+          bcur = bcur | bmask
+        end
+        bmask = bmask >> 1
+        if bmask == 0
+          es_bytes.push_u8(bcur.to_u8)
+          bcur = 0
+          bmask = 0x80
+        end
+        ei += 1
+      end
+      if bmask != 0x80
+        es_bytes.push_u8(bcur.to_u8)
+      end
+      hdr.push_u8(sz_id_empty_stream)
+      hdr.push_u64_7z(es_bytes.data.len.to_u64)
+      es_k: Usize = 0
+      while es_k < es_bytes.data.len
+        hdr.push_u8(es_bytes.data[es_k])
+        es_k += 1
+      end
+
+      any_empty_file = false
+      ek: Usize = 0
+      while ek < empty_file_flags.len
+        if empty_file_flags[ek]
+          any_empty_file = true
+          break
+        end
+        ek += 1
+      end
+      if any_empty_file
+        ef_bytes = SzBuf.new()
+        fcur: U32 = 0
+        fmask: U32 = 0x80
+        ej: Usize = 0
+        while ej < empty_file_flags.len
+          if empty_file_flags[ej]
+            fcur = fcur | fmask
+          end
+          fmask = fmask >> 1
+          if fmask == 0
+            ef_bytes.push_u8(fcur.to_u8)
+            fcur = 0
+            fmask = 0x80
+          end
+          ej += 1
+        end
+        if fmask != 0x80
+          ef_bytes.push_u8(fcur.to_u8)
+        end
+        hdr.push_u8(sz_id_empty_file)
+        hdr.push_u64_7z(ef_bytes.data.len.to_u64)
+        ef_k: Usize = 0
+        while ef_k < ef_bytes.data.len
+          hdr.push_u8(ef_bytes.data[ef_k])
+          ef_k += 1
+        end
+      end
+    end
+
+    # kName (UTF-16LE, NUL-terminated)
+    names_buf = SzBuf.new()
+    names_buf.push_u8(0) # external = 0
+    wi: Usize = 0
+    while wi < items.len
+      _ = sz_encode_utf16_name(names_buf, items[wi].name)?
+      wi += 1
+    end
+    hdr.push_u8(sz_id_name)
+    hdr.push_u64_7z(names_buf.data.len.to_u64)
+    nk: Usize = 0
+    while nk < names_buf.data.len
+      hdr.push_u8(names_buf.data[nk])
+      nk += 1
+    end
+
+    hdr.push_u8(sz_id_end) # end kFilesInfo
+  end
+
+  hdr.push_u8(sz_id_end) # end kHeader
+
+  pack_sl = pack_buf.to_slice()
+  defer sz_free_slice_opt(pack_sl)
+  hdr_sl = hdr.to_slice()
+  defer sz_free_slice_opt(hdr_sl)
+
+  next_off = pack_sl.len.to_u64
+  next_sz = hdr_sl.len.to_u64
+  next_crc = crc32.checksum(hdr_sl)
+
+  total_sz = sz_sig_size + pack_sl.len + hdr_sl.len
+  out_sl = Heap.alloc_slice[U8](total_sz)
+  op = out_sl.ptr
+
+  op[0] = 0x37
+  op[1] = 0x7A
+  op[2] = 0xBC
+  op[3] = 0xAF
+  op[4] = 0x27
+  op[5] = 0x1C
+  op[6] = sz_ver_major
+  op[7] = sz_ver_minor
+  codec.cd_put_u64_le(op, 12, next_off)
+  codec.cd_put_u64_le(op, 20, next_sz)
+  codec.cd_put_u32_le(op, 28, next_crc)
+  start_crc = crc32.checksum(out_sl.slice(12, sz_sig_size))
+  codec.cd_put_u32_le(op, 8, start_crc)
+
+  if pack_sl.len > 0
+    _ = sz_memcpy(op.offset(sz_sig_size.to_isize), pack_sl.ptr, pack_sl.len)
+  end
+  if hdr_sl.len > 0
+    _ = sz_memcpy(op.offset((sz_sig_size + pack_sl.len).to_isize), hdr_sl.ptr, hdr_sl.len)
+  end
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, total_sz, true))
+end
+
+def compress_7z_bytes(src: Slice[U8], entry_name: String = "data", level: I32 = 5) -> Result[DecodedBuffer, String]
+  items = Array[SzWriteItem].new()
+  items.push(SzWriteItem.new(entry_name, false, src, false))
+  sz_encode_archive_items(items, level)
+end
+
+# ---------------------------------------------------------------------------
+# Filesystem archive helpers
+# ---------------------------------------------------------------------------
+
+def sz_read_file_all(p: String) -> Result[Slice[U8], String]
+  f = fs.open_read(p)?
+  defer f.close()
+  sz64 = f.size()?
+  if sz64 < 0
+    return Result[Slice[U8], String].err("cannot determine file size for '#{p}'")
+  end
+  sz = sz64.to_usize
+  if sz == 0
+    return Result[Slice[U8], String].ok("".slice(0, 0))
+  end
+  buf = Heap.alloc_slice[U8](sz)
+  rres = f.read_full(buf)
+  match rres
+  when .err(e)
+    Heap.free_slice(buf)
+    return Result[Slice[U8], String].err(e)
+  when .ok(got)
+    if got != sz
+      Heap.free_slice(buf)
+      return Result[Slice[U8], String].err("short read on '#{p}' (#{got}/#{sz})")
+    end
+  end
+  Result[Slice[U8], String].ok(buf)
+end
+
+def sz_write_file_all(p: String, data: Slice[U8]) -> Result[Bool, String]
+  f = fs.open_create(p)?
+  defer f.close()
+  if data.len > 0
+    _ = f.write_all(data)?
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sz_mkdir_all(dir_path: String) -> Result[Bool, String]
+  if dir_path.len == 0 or dir_path == "." or fs.is_dir(dir_path)
+    return Result[Bool, String].ok(true)
+  end
+  parent = path.dirname(dir_path)
+  if parent.len > 0 and parent != dir_path and parent != "."
+    _ = sz_mkdir_all(parent)?
+  end
+  if !fs.is_dir(dir_path)
+    if !fs.mkdir(dir_path)
+      if !fs.is_dir(dir_path)
+        return Result[Bool, String].err("failed to create directory '#{dir_path}'")
+      end
+    end
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sz_collect_dir(abs_dir: String, rel_prefix: String, out_items: Array[SzWriteItem]) -> Result[Bool, String]
+  entries = fs.list_dir(abs_dir)?
+  i: Usize = 0
+  while i < entries.len
+    de = entries[i]
+    child_abs = path.join(abs_dir, de.name)
+    child_rel = de.name
+    if rel_prefix.len > 0
+      child_rel = rel_prefix + "/" + de.name
+    end
+    if de.kind == fs.DirEntryKind.symlink
+      return Result[Bool, String].err("symlinks are unsupported in 7z archive creation: '#{child_abs}'")
+    elsif de.kind == fs.DirEntryKind.dir
+      out_items.push(SzWriteItem.new(child_rel, true, "".slice(0, 0), false))
+      _ = sz_collect_dir(child_abs, child_rel, out_items)?
+    elsif de.kind == fs.DirEntryKind.file
+      data = sz_read_file_all(child_abs)?
+      out_items.push(SzWriteItem.new(child_rel, false, data, data.len > 0))
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sz_free_write_items(items: Array[SzWriteItem]) -> Void
+  i: Usize = 0
+  while i < items.len
+    items[i].free_data()
+    i += 1
+  end
+end
+
+def create_7z_archive(archive_path: String, input_paths: Array[String], level: I32 = 5) -> Result[Usize, String]
+  if input_paths.len == 0
+    return Result[Usize, String].err("no input paths provided for 7z archive")
+  end
+  items = Array[SzWriteItem].new()
+  defer sz_free_write_items(items)
+  i: Usize = 0
+  while i < input_paths.len
+    ip = input_paths[i]
+    if fs.is_symlink(ip)
+      return Result[Usize, String].err("symlinks are unsupported in 7z archive creation: '#{ip}'")
+    end
+    base = path.basename(ip)
+    if base.len == 0 or base == "." or base == ".." or base == "/"
+      return Result[Usize, String].err("invalid input path for 7z archive: '#{ip}'")
+    end
+    if fs.is_dir(ip)
+      items.push(SzWriteItem.new(base, true, "".slice(0, 0), false))
+      _ = sz_collect_dir(ip, base, items)?
+    elsif fs.is_file(ip)
+      data = sz_read_file_all(ip)?
+      items.push(SzWriteItem.new(base, false, data, data.len > 0))
+    else
+      return Result[Usize, String].err("input path not found: '#{ip}'")
+    end
+    i += 1
+  end
+
+  abuf = sz_encode_archive_items(items, level)?
+  defer abuf.free_buf()
+  _ = sz_write_file_all(archive_path, abuf.as_slice())?
+  Result[Usize, String].ok(abuf.len)
+end
+
+def extract_7z_archive(archive_path: String, dest_dir: String, max_unpack_bytes: Usize = sz_default_max_unpack) -> Result[Array[SevenZEntry], String]
+  raw = sz_read_file_all(archive_path)?
+  defer sz_free_slice_opt(raw)
+  items = sz_extract_all_internal(raw, max_unpack_bytes, true, true)?
+  defer sz_free_items(items)
+
+  # Reject duplicate entry names inside archive before touching filesystem.
+  i: Usize = 0
+  while i < items.len
+    j = i + 1
+    while j < items.len
+      if items[i].entry.name == items[j].entry.name
+        return Result[Array[SevenZEntry], String].err("duplicate entry name in 7z archive: '#{items[i].entry.name}'")
+      end
+      j += 1
+    end
+    i += 1
+  end
+
+  _ = sz_mkdir_all(dest_dir)?
+  out = Array[SevenZEntry].new()
+  k: Usize = 0
+  while k < items.len
+    ent = items[k].entry
+    target = path.join(dest_dir, ent.name)
+    if ent.is_dir
+      _ = sz_mkdir_all(target)?
+    else
+      parent = path.dirname(target)
+      _ = sz_mkdir_all(parent)?
+      _ = sz_write_file_all(target, items[k].data.as_slice())?
+    end
+    out.push(ent)
+    k += 1
+  end
+  Result[Array[SevenZEntry], String].ok(out)
+end

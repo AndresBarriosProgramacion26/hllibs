@@ -1,0 +1,736 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/path" as path
+import "std/process" as proc
+import "std/hash/crc32" as crc32
+import "../src/lib" as lib
+import "../src/codec" as codec
+import "../src/sevenz" as sevenz
+
+def sz_t_next_u8(state: Ptr[U64]) -> U8
+  x = state.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  state.* = x
+  (x >> 24).to_u8
+end
+
+def sz_t_fill_prng(buf: Slice[U8], seed: U64) -> Void
+  st: U64 = seed
+  i: Usize = 0
+  while i < buf.len
+    buf[i] = sz_t_next_u8(&st)
+    i += 1
+  end
+end
+
+def sz_t_fill_structured(buf: Slice[U8]) -> Void
+  phrase = "def decode_block(idx: Usize, src: Slice[U8]) -> Result[Usize, String] { return ok(idx); }\n"
+  ps = phrase.slice(0, phrase.len)
+  st: U64 = 0x123456789ABCDEF0.to_u64
+  i: Usize = 0
+  while i < buf.len
+    if i >= 70000 and i < 100000
+      buf[i] = buf[i - 66000]
+      i += 1
+    elsif (i % 192) < 164
+      j: Usize = 0
+      while j < ps.len and i < buf.len
+        buf[i] = ps[j]
+        i += 1
+        j += 1
+      end
+    else
+      buf[i] = sz_t_next_u8(&st)
+      i += 1
+    end
+  end
+end
+
+def sz_t_eq(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def sz_t_write(p: String, data: Slice[U8]) -> Bool
+  match fs.open_create(p)
+  when .err(_)
+    return false
+  when .ok(f)
+    defer f.close()
+    if data.len > 0
+      match f.write_all(data)
+      when .err(_)
+        return false
+      when .ok(n)
+        return n == data.len
+      end
+    end
+    return true
+  end
+end
+
+def sz_t_read(p: String) -> Slice[U8]?
+  match fs.open_read(p)
+  when .err(_)
+    return nil
+  when .ok(f)
+    defer f.close()
+    match f.size()
+    when .err(_)
+      return nil
+    when .ok(sz64)
+      if sz64 < 0
+        return nil
+      end
+      sz = sz64.to_usize
+      if sz == 0
+        return "".slice(0, 0)
+      end
+      buf = Heap.alloc_slice[U8](sz)
+      match f.read_full(buf)
+      when .err(_)
+        Heap.free_slice(buf)
+        return nil
+      when .ok(got)
+        if got != sz
+          Heap.free_slice(buf)
+          return nil
+        end
+        return buf
+      end
+    end
+  end
+end
+
+def sz_t_run(prog: String, args: Array[String], label: String) -> Bool
+  match proc.capture(prog, args)
+  when .err(e)
+    test.fail("#{label}: spawn error: #{e}")
+    return false
+  when .ok(out)
+    if out.status != 0
+      test.fail("#{label}: exit=#{out.status} stdout=#{out.stdout} stderr=#{out.stderr}")
+      return false
+    end
+    return true
+  end
+end
+
+def sz_t_rm_tree(p: String) -> Void
+  rm_bin = proc.look_path("rm")
+  if rm_bin != nil
+    args = Array[String].new()
+    args.push("-rf")
+    args.push(p)
+    _ = proc.capture(rm_bin, args)
+  end
+end
+
+def sz_t_make_copy_archive_with_name(name: String, payload: Slice[U8], method_id: U8 = 0x00) -> Slice[U8]
+  hdr = sevenz.SzBuf.new()
+  hdr.push_u8(0x01) # kHeader
+
+  if payload.len > 0
+    hdr.push_u8(0x04) # kMainStreamsInfo
+    hdr.push_u8(0x06) # kPackInfo
+    hdr.push_u64_7z(0)
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0x09) # kSize
+    hdr.push_u64_7z(payload.len.to_u64)
+    hdr.push_u8(0x00)
+
+    hdr.push_u8(0x07) # kUnPackInfo
+    hdr.push_u8(0x0B) # kFolder
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0)
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0x01) # 1-byte id, no attrs
+    hdr.push_u8(method_id)
+    hdr.push_u8(0x0C) # kCodersUnPackSize
+    hdr.push_u64_7z(payload.len.to_u64)
+    hdr.push_u8(0x0A) # kCRC
+    hdr.push_u8(1)
+    hdr.push_u32_le(crc32.checksum(payload))
+    hdr.push_u8(0x00)
+    hdr.push_u8(0x00) # end kMainStreamsInfo
+  end
+
+  hdr.push_u8(0x05) # kFilesInfo
+  hdr.push_u64_7z(1)
+  if payload.len == 0
+    hdr.push_u8(0x0E)
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0x80)
+    hdr.push_u8(0x0F)
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0x80)
+  end
+  nbuf = sevenz.SzBuf.new()
+  nbuf.push_u8(0)
+  _ = sevenz.sz_encode_utf16_name(nbuf, name)
+  hdr.push_u8(0x11) # kName
+  hdr.push_u64_7z(nbuf.data.len.to_u64)
+  i: Usize = 0
+  while i < nbuf.data.len
+    hdr.push_u8(nbuf.data[i])
+    i += 1
+  end
+  hdr.push_u8(0x00) # end kFilesInfo
+  hdr.push_u8(0x00) # end kHeader
+
+  hsl = hdr.to_slice()
+  defer sevenz.sz_free_slice_opt(hsl)
+  total = 32 + payload.len + hsl.len
+  out = Heap.alloc_slice[U8](total)
+  op = out.ptr
+  op[0] = 0x37
+  op[1] = 0x7A
+  op[2] = 0xBC
+  op[3] = 0xAF
+  op[4] = 0x27
+  op[5] = 0x1C
+  op[6] = 0
+  op[7] = 4
+  codec.cd_put_u64_le(op, 12, payload.len.to_u64)
+  codec.cd_put_u64_le(op, 20, hsl.len.to_u64)
+  codec.cd_put_u32_le(op, 28, crc32.checksum(hsl))
+  codec.cd_put_u32_le(op, 8, crc32.checksum(out.slice(12, 32)))
+  if payload.len > 0
+    _ = sevenz.sz_memcpy(op.offset(32), payload.ptr, payload.len)
+  end
+  _ = sevenz.sz_memcpy(op.offset((32 + payload.len).to_isize), hsl.ptr, hsl.len)
+  out
+end
+
+def test_7z_magic() -> Void
+  bad_short = [0x37.to_u8, 0x7A, 0xBC]
+  test.assert(!lib.is_7z_magic(bad_short.slice(0, bad_short.len)), "short slice is not 7z magic")
+  good = [0x37.to_u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04]
+  test.assert(lib.is_7z_magic(good.slice(0, good.len)), "valid 7z magic detected")
+  bad = [0x37.to_u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1D, 0x00, 0x04]
+  test.assert(!lib.is_7z_magic(bad.slice(0, bad.len)), "corrupt 7z magic rejected")
+end
+
+def test_7z_roundtrip_corpora() -> Void
+  # 0: empty
+  c0 = "".slice(0, 0)
+  # 1: 1 byte
+  c1 = Heap.alloc_slice[U8](1)
+  c1[0] = 0x5A
+  defer Heap.free_slice(c1)
+  # 2: repetitive 40 KiB
+  c2 = Heap.alloc_slice[U8](40960)
+  defer Heap.free_slice(c2)
+  pat = "The quick brown fox jumps over the lazy dog 0123456789!\n"
+  ps = pat.slice(0, pat.len)
+  i: Usize = 0
+  while i < c2.len
+    c2[i] = ps[i % ps.len]
+    i += 1
+  end
+  # 3: structured 200 KiB (multi-chunk LZMA2 with cross-chunk matches)
+  c3 = Heap.alloc_slice[U8](200000)
+  sz_t_fill_structured(c3)
+  defer Heap.free_slice(c3)
+  # 4: incompressible PRNG 24 KiB
+  c4 = Heap.alloc_slice[U8](24000)
+  sz_t_fill_prng(c4, 0xCAFEBABE11223344.to_u64)
+  defer Heap.free_slice(c4)
+  # 5: mixed incompressible-first (70 KiB) + compressible (70 KiB) -> exercises 0x01 then 0xC0
+  c5 = Heap.alloc_slice[U8](140000)
+  sz_t_fill_prng(c5.slice(0, 70000), 0x8877665544332211.to_u64)
+  j: Usize = 70000
+  while j < 140000
+    c5[j] = ps[(j - 70000) % ps.len]
+    j += 1
+  end
+  defer Heap.free_slice(c5)
+  # 6: compressible (70 KiB) -> incompressible (70 KiB) -> compressible (70 KiB) -> exercises 0xE0 -> 0x02 -> 0xA0
+  c6 = Heap.alloc_slice[U8](210000)
+  k: Usize = 0
+  while k < 70000
+    c6[k] = ps[k % ps.len]
+    k += 1
+  end
+  sz_t_fill_prng(c6.slice(70000, 140000), 0x0F1E2D3C4B5A6978.to_u64)
+  k = 140000
+  while k < 210000
+    c6[k] = ps[(k - 140000) % ps.len]
+    k += 1
+  end
+  defer Heap.free_slice(c6)
+
+  corpora = Array[Slice[U8]].new()
+  corpora.push(c0)
+  corpora.push(c1)
+  corpora.push(c2)
+  corpora.push(c3)
+  corpora.push(c4)
+  corpora.push(c5)
+  corpora.push(c6)
+
+  levels = [0, 1, 5, 9]
+  ci: Usize = 0
+  while ci < corpora.len
+    cur = corpora[ci]
+    li: Usize = 0
+    while li < levels.len
+      lv = levels[li].to_i32
+      match lib.compress_7z_bytes(cur, "corpus_#{ci}.bin", lv)
+      when .err(e)
+        test.fail("compress_7z_bytes c=#{ci} lv=#{lv}: #{e}")
+      when .ok(cb)
+        defer cb.free_buf()
+        csl = cb.as_slice()
+        test.assert(lib.is_7z_magic(csl), "7z magic present c=#{ci} lv=#{lv}")
+        if ci == 2 and lv == 5
+          test.assert(csl.len < cur.len / 2, "LZMA2 compresses repetitive corpus sharply")
+        end
+        match lib.list_7z_archive(csl)
+        when .err(le)
+          test.fail("list_7z_archive c=#{ci} lv=#{lv}: #{le}")
+        when .ok(entries)
+          test.assert_eq_u64(entries.len.to_u64, 1, "single entry listed c=#{ci} lv=#{lv}")
+          test.assert(entries[0].name == "corpus_#{ci}.bin", "entry name preserved")
+          test.assert_eq_u64(entries[0].size, cur.len.to_u64, "entry size preserved")
+          if ci == 2 and lv == 0
+            test.assert(entries[0].method == "Copy", "level 0 uses Copy method")
+          elsif ci == 2 and lv >= 1
+            test.assert(entries[0].method == "LZMA2", "level #{lv} uses LZMA2 method")
+          end
+        end
+        match lib.decompress_7z_bytes(csl)
+        when .err(de)
+          test.fail("decompress_7z_bytes c=#{ci} lv=#{lv}: #{de}")
+        when .ok(db)
+          defer db.free_buf()
+          test.assert(sz_t_eq(cur, db.as_slice()), "roundtrip exact c=#{ci} lv=#{lv}")
+        end
+      end
+      li += 1
+    end
+    ci += 1
+  end
+end
+
+def test_7z_system_interop() -> Void
+  sz_bin = proc.look_path("7z")
+  if sz_bin == nil
+    return
+  end
+  td = path.join(fs.temp_dir(), "hlz_7z_interop_#{proc.pid()}")
+  sz_t_rm_tree(td)
+  test.assert(fs.mkdir(td), "create temp interop dir")
+  defer sz_t_rm_tree(td)
+
+  in_dir = path.join(td, "src")
+  test.assert(fs.mkdir(in_dir), "create src dir")
+  sub_dir = path.join(in_dir, "sub")
+  test.assert(fs.mkdir(sub_dir), "create sub dir")
+  empty_dir = path.join(in_dir, "empty_dir")
+  test.assert(fs.mkdir(empty_dir), "create empty dir")
+
+  p_empty = path.join(in_dir, "empty.txt")
+  p_text = path.join(in_dir, "text.txt")
+  p_big = path.join(sub_dir, "big.bin")
+  p_rnd = path.join(sub_dir, "rnd.bin")
+  p_uni = path.join(in_dir, "café_data.txt")
+
+  text_buf = Heap.alloc_slice[U8](12000)
+  defer Heap.free_slice(text_buf)
+  phrase = "Clean-room pure-H 7z v0.4 LZMA2 interop line 0123456789!\n"
+  ps = phrase.slice(0, phrase.len)
+  i: Usize = 0
+  while i < text_buf.len
+    text_buf[i] = ps[i % ps.len]
+    i += 1
+  end
+
+  big_buf = Heap.alloc_slice[U8](200000)
+  sz_t_fill_structured(big_buf)
+  defer Heap.free_slice(big_buf)
+
+  rnd_buf = Heap.alloc_slice[U8](24000)
+  sz_t_fill_prng(rnd_buf, 0xA1B2C3D4E5F60718.to_u64)
+  defer Heap.free_slice(rnd_buf)
+
+  uni_s = "UTF-8 filename interop content.\n"
+
+  test.assert(sz_t_write(p_empty, "".slice(0, 0)), "write empty.txt")
+  test.assert(sz_t_write(p_text, text_buf), "write text.txt")
+  test.assert(sz_t_write(p_big, big_buf), "write big.bin")
+  test.assert(sz_t_write(p_rnd, rnd_buf), "write rnd.bin")
+  test.assert(sz_t_write(p_uni, uni_s.slice(0, uni_s.len)), "write unicode filename")
+
+  # 1) System 7z -> hl_zip (Copy+encoded, Copy+raw, LZMA2+encoded solid, LZMA2+raw solid, LZMA2 non-solid)
+  modes = Array[String].new()
+  modes.push("copy_enc")
+  modes.push("copy_raw")
+  modes.push("lzma2_enc")
+  modes.push("lzma2_raw")
+  modes.push("lzma2_nonsolid")
+
+  mi: Usize = 0
+  while mi < modes.len
+    mode = modes[mi]
+    arc = path.join(td, "sys_#{mode}.7z")
+    args = Array[String].new()
+    args.push("a")
+    args.push("-y")
+    if mode == "copy_enc"
+      args.push("-mx=0")
+      args.push("-m0=Copy")
+    elsif mode == "copy_raw"
+      args.push("-mx=0")
+      args.push("-m0=Copy")
+      args.push("-mhc=off")
+    elsif mode == "lzma2_enc"
+      args.push("-mx=5")
+      args.push("-m0=LZMA2")
+    elsif mode == "lzma2_raw"
+      args.push("-mx=5")
+      args.push("-m0=LZMA2")
+      args.push("-mhc=off")
+    else
+      args.push("-mx=5")
+      args.push("-m0=LZMA2")
+      args.push("-ms=off")
+      args.push("-mhc=off")
+    end
+    args.push(arc)
+    args.push(in_dir)
+    if sz_t_run(sz_bin, args, "7z create #{mode}")
+      ext_dir = path.join(td, "ext_#{mode}")
+      match lib.extract_7z_archive(arc, ext_dir)
+      when .err(ee)
+        test.fail("extract_7z_archive failed for #{mode}: #{ee}")
+      when .ok(entries)
+        test.assert(entries.len >= 7, "extracted entries count for #{mode}")
+        test.assert(fs.is_dir(path.join(ext_dir, "src/empty_dir")), "empty_dir extracted #{mode}")
+        t_em = sz_t_read(path.join(ext_dir, "src/empty.txt"))
+        test.assert(t_em != nil and t_em.len == 0, "empty.txt exact #{mode}")
+        t_tx = sz_t_read(path.join(ext_dir, "src/text.txt"))
+        test.assert(t_tx != nil and sz_t_eq(t_tx, text_buf), "text.txt exact #{mode}")
+        if t_tx != nil and t_tx.len > 0
+          Heap.free_slice(t_tx)
+        end
+        t_bg = sz_t_read(path.join(ext_dir, "src/sub/big.bin"))
+        test.assert(t_bg != nil and sz_t_eq(t_bg, big_buf), "big.bin exact #{mode}")
+        if t_bg != nil and t_bg.len > 0
+          Heap.free_slice(t_bg)
+        end
+        t_rn = sz_t_read(path.join(ext_dir, "src/sub/rnd.bin"))
+        test.assert(t_rn != nil and sz_t_eq(t_rn, rnd_buf), "rnd.bin exact #{mode}")
+        if t_rn != nil and t_rn.len > 0
+          Heap.free_slice(t_rn)
+        end
+        t_un = sz_t_read(path.join(ext_dir, "src/café_data.txt"))
+        test.assert(t_un != nil and sz_t_eq(t_un, uni_s.slice(0, uni_s.len)), "unicode filename exact #{mode}")
+        if t_un != nil and t_un.len > 0
+          Heap.free_slice(t_un)
+        end
+      end
+      # Also test verify_7z_archive on the same real archive.
+      raw_arc = sz_t_read(arc)
+      test.assert(raw_arc != nil, "read sys archive #{mode}")
+      if raw_arc != nil
+        match lib.verify_7z_archive(raw_arc)
+        when .err(ve)
+          test.fail("verify_7z_archive failed for #{mode}: #{ve}")
+        when .ok(vent)
+          test.assert(vent.len >= 7, "verify count #{mode}")
+        end
+        match lib.decompress_7z_bytes(raw_arc)
+        when .err(_)
+          _ = 0
+        when .ok(db)
+          db.free_buf()
+          test.fail("decompress_7z_bytes should reject multi-file archive #{mode}")
+        end
+        Heap.free_slice(raw_arc)
+      end
+    end
+    mi += 1
+  end
+
+  # 2) Single-file system 7z -> decompress_7z_bytes
+  sf_arc = path.join(td, "sys_single.7z")
+  sfa = Array[String].new()
+  sfa.push("a")
+  sfa.push("-y")
+  sfa.push("-mx=5")
+  sfa.push("-m0=LZMA2")
+  sfa.push(sf_arc)
+  sfa.push(p_big)
+  if sz_t_run(sz_bin, sfa, "7z single big.bin")
+    raw_sf = sz_t_read(sf_arc)
+    if raw_sf != nil
+      match lib.decompress_7z_bytes(raw_sf)
+      when .err(de)
+        test.fail("decompress_7z_bytes on sys single failed: #{de}")
+      when .ok(db)
+        defer db.free_buf()
+        test.assert(sz_t_eq(db.as_slice(), big_buf), "sys single LZMA2 -> hl_zip exact")
+      end
+      Heap.free_slice(raw_sf)
+    end
+  end
+
+  # 3) hl_zip create_7z_archive (Copy=0 and LZMA2=5,9) -> system 7z t and 7z x
+  hl_lvs = [0, 1, 5, 9]
+  li: Usize = 0
+  while li < hl_lvs.len
+    lv = hl_lvs[li].to_i32
+    hl_arc = path.join(td, "hl_lv#{lv}.7z")
+    in_paths = Array[String].new()
+    in_paths.push(in_dir)
+    match lib.create_7z_archive(hl_arc, in_paths, lv)
+    when .err(ce)
+      test.fail("create_7z_archive lv=#{lv}: #{ce}")
+    when .ok(wsz)
+      test.assert(wsz > 32, "created archive non-trivial lv=#{lv}")
+      t_args = Array[String].new()
+      t_args.push("t")
+      t_args.push("-y")
+      t_args.push(hl_arc)
+      _ = sz_t_run(sz_bin, t_args, "7z t hl_zip lv=#{lv}")
+
+      x_dir = path.join(td, "hl_x_lv#{lv}")
+      test.assert(fs.mkdir(x_dir), "mkdir extract out")
+      x_args = Array[String].new()
+      x_args.push("x")
+      x_args.push("-y")
+      x_args.push("-o#{x_dir}")
+      x_args.push(hl_arc)
+      if sz_t_run(sz_bin, x_args, "7z x hl_zip lv=#{lv}")
+        test.assert(fs.is_dir(path.join(x_dir, "src/empty_dir")), "7z x empty_dir lv=#{lv}")
+        x_em = sz_t_read(path.join(x_dir, "src/empty.txt"))
+        test.assert(x_em != nil and x_em.len == 0, "7z x empty.txt lv=#{lv}")
+        x_tx = sz_t_read(path.join(x_dir, "src/text.txt"))
+        test.assert(x_tx != nil and sz_t_eq(x_tx, text_buf), "7z x text.txt lv=#{lv}")
+        if x_tx != nil and x_tx.len > 0
+          Heap.free_slice(x_tx)
+        end
+        x_bg = sz_t_read(path.join(x_dir, "src/sub/big.bin"))
+        test.assert(x_bg != nil and sz_t_eq(x_bg, big_buf), "7z x big.bin lv=#{lv}")
+        if x_bg != nil and x_bg.len > 0
+          Heap.free_slice(x_bg)
+        end
+        x_rn = sz_t_read(path.join(x_dir, "src/sub/rnd.bin"))
+        test.assert(x_rn != nil and sz_t_eq(x_rn, rnd_buf), "7z x rnd.bin lv=#{lv}")
+        if x_rn != nil and x_rn.len > 0
+          Heap.free_slice(x_rn)
+        end
+        x_un = sz_t_read(path.join(x_dir, "src/café_data.txt"))
+        test.assert(x_un != nil and sz_t_eq(x_un, uni_s.slice(0, uni_s.len)), "7z x unicode lv=#{lv}")
+        if x_un != nil and x_un.len > 0
+          Heap.free_slice(x_un)
+        end
+      end
+    end
+    li += 1
+  end
+
+  # 4) Empty 7z archive -> 7z t
+  empty_items = Array[sevenz.SzWriteItem].new()
+  match sevenz.sz_encode_archive_items(empty_items, 5)
+  when .err(ee)
+    test.fail("empty archive encode failed: #{ee}")
+  when .ok(eb)
+    defer eb.free_buf()
+    ep = path.join(td, "empty_arc.7z")
+    test.assert(sz_t_write(ep, eb.as_slice()), "write empty archive")
+    ea = Array[String].new()
+    ea.push("t")
+    ea.push(ep)
+    _ = sz_t_run(sz_bin, ea, "7z t empty archive")
+    match lib.decompress_7z_bytes(eb.as_slice())
+    when .err(de)
+      test.fail("decompress empty archive failed: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert_eq_u64(db.len.to_u64, 0, "empty archive decompresses to 0B")
+    end
+  end
+end
+
+def test_7z_error_and_security_rejection() -> Void
+  # Truncated header
+  trunc_magic = [0x37.to_u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+  match lib.decompress_7z_bytes(trunc_magic.slice(0, trunc_magic.len))
+  when .err(_)
+    _ = 0
+  when .ok(db)
+    db.free_buf()
+    test.fail("truncated header should fail")
+  end
+
+  # Valid archive for bit-flip tests
+  sample = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAbbbbbbbbbbbb"
+  ssl = sample.slice(0, sample.len)
+  match lib.compress_7z_bytes(ssl, "ok.txt", 5)
+  when .err(e)
+    test.fail("sample compress failed: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    csl = cb.as_slice()
+
+    # Corrupt major version
+    b_ver = Heap.alloc_slice[U8](csl.len)
+    defer Heap.free_slice(b_ver)
+    _ = sevenz.sz_memcpy(b_ver.ptr, csl.ptr, csl.len)
+    b_ver[6] = 1
+    match lib.decompress_7z_bytes(b_ver)
+    when .err(_)
+      _ = 0
+    when .ok(db)
+      db.free_buf()
+      test.fail("bad major version should fail")
+    end
+
+    # Corrupt StartHeaderCRC
+    b_sc = Heap.alloc_slice[U8](csl.len)
+    defer Heap.free_slice(b_sc)
+    _ = sevenz.sz_memcpy(b_sc.ptr, csl.ptr, csl.len)
+    b_sc[8] = b_sc[8] ^ 0x01
+    match lib.decompress_7z_bytes(b_sc)
+    when .err(_)
+      _ = 0
+    when .ok(db)
+      db.free_buf()
+      test.fail("bad StartHeaderCRC should fail")
+    end
+
+    # Corrupt NextHeaderCRC (flip last byte in NextHeader)
+    b_nc = Heap.alloc_slice[U8](csl.len)
+    defer Heap.free_slice(b_nc)
+    _ = sevenz.sz_memcpy(b_nc.ptr, csl.ptr, csl.len)
+    b_nc[csl.len - 1] = b_nc[csl.len - 1] ^ 0x04
+    match lib.decompress_7z_bytes(b_nc)
+    when .err(_)
+      _ = 0
+    when .ok(db)
+      db.free_buf()
+      test.fail("bad NextHeaderCRC should fail")
+    end
+
+    # Corrupt payload byte
+    b_pl = Heap.alloc_slice[U8](csl.len)
+    defer Heap.free_slice(b_pl)
+    _ = sevenz.sz_memcpy(b_pl.ptr, csl.ptr, csl.len)
+    b_pl[33] = b_pl[33] ^ 0x20
+    match lib.decompress_7z_bytes(b_pl)
+    when .err(_)
+      _ = 0
+    when .ok(db)
+      db.free_buf()
+      test.fail("corrupt payload should fail")
+    end
+
+    # Trailing garbage appended
+    b_tr = Heap.alloc_slice[U8](csl.len + 4)
+    defer Heap.free_slice(b_tr)
+    _ = sevenz.sz_memcpy(b_tr.ptr, csl.ptr, csl.len)
+    b_tr[csl.len] = 0
+    match lib.decompress_7z_bytes(b_tr)
+    when .err(_)
+      _ = 0
+    when .ok(db)
+      db.free_buf()
+      test.fail("trailing bytes should fail")
+    end
+
+    # Unpack bomb cap
+    match lib.decompress_7z_bytes(csl, 16)
+    when .err(_)
+      _ = 0
+    when .ok(db)
+      db.free_buf()
+      test.fail("max_unpack_bytes cap should reject larger archive")
+    end
+  end
+
+  # Unsupported method ID (0x04 = Deflate)
+  p_raw = "hello"
+  bad_m = sz_t_make_copy_archive_with_name("hello.txt", p_raw.slice(0, p_raw.len), 0x04)
+  defer Heap.free_slice(bad_m)
+  match lib.decompress_7z_bytes(bad_m)
+  when .err(_)
+    _ = 0
+  when .ok(db)
+    db.free_buf()
+    test.fail("unsupported method ID should fail")
+  end
+
+  # Path traversal & unsafe names rejected by extract_7z_archive
+  td = path.join(fs.temp_dir(), "hlz_7z_sec_#{proc.pid()}")
+  sz_t_rm_tree(td)
+  test.assert(fs.mkdir(td), "mkdir sec temp dir")
+  defer sz_t_rm_tree(td)
+  dest = path.join(td, "out")
+
+  bad_names = Array[String].new()
+  bad_names.push("../escape.txt")
+  bad_names.push("sub/../../escape.txt")
+  bad_names.push("/etc/passwd")
+  bad_names.push("sub\\evil.txt")
+  bad_names.push("C:/Windows/win.ini")
+  bad_names.push("a//b.txt")
+  bad_names.push("./dot.txt")
+  bad_names.push("dir/")
+
+  bi: Usize = 0
+  while bi < bad_names.len
+    bn = bad_names[bi]
+    arc_sl = sz_t_make_copy_archive_with_name(bn, p_raw.slice(0, p_raw.len), 0x00)
+    ap = path.join(td, "bad_#{bi}.7z")
+    test.assert(sz_t_write(ap, arc_sl), "write bad path archive #{bi}")
+    Heap.free_slice(arc_sl)
+    match lib.extract_7z_archive(ap, dest)
+    when .err(_)
+      _ = 0
+    when .ok(_)
+      test.fail("unsafe archive path should be rejected: '#{bn}'")
+    end
+    bi += 1
+  end
+
+  # LZMA2 low-level negative tests
+  dst = Heap.alloc_slice[U8](16)
+  defer Heap.free_slice(dst)
+  no_end = [0x01.to_u8, 0x00, 0x01, 0x41, 0x42]
+  match sevenz.lzma2_decode_raw(no_end.slice(0, no_end.len), 0, dst.slice(0, 2))
+  when .err(_)
+    _ = 0
+  when .ok(_)
+    test.fail("missing LZMA2 end marker should fail")
+  end
+  bad_ctrl = [0x03.to_u8, 0x00]
+  match sevenz.lzma2_decode_raw(bad_ctrl.slice(0, bad_ctrl.len), 0, dst.slice(0, 1))
+  when .err(_)
+    _ = 0
+  when .ok(_)
+    test.fail("invalid LZMA2 control byte 0x03 should fail")
+  end
+  no_reset = [0x02.to_u8, 0x00, 0x00, 0x41, 0x00]
+  match sevenz.lzma2_decode_raw(no_reset.slice(0, no_reset.len), 0, dst.slice(0, 1))
+  when .err(_)
+    _ = 0
+  when .ok(_)
+    test.fail("LZMA2 chunk 0x02 before dict reset should fail")
+  end
+end

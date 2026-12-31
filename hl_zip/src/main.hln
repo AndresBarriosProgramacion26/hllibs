@@ -4,6 +4,7 @@
 # hlz — high-speed hybrid compression utility built in H.
 
 import "std/fs" as fs
+import "std/path" as path
 import "std/io" as io
 import "std/env" as env
 import "std/time" as time
@@ -11,6 +12,7 @@ import "std/result" as result
 import codec
 import lz4
 import zstd
+import sevenz
 
 const hlz_version: String = "0.2.0"
 
@@ -43,14 +45,14 @@ def detect_cpu_threads() -> I32
 end
 
 def print_help() -> Void
-  puts("hlz #{hlz_version} — pure-H HLZ1, LZ4, and Zstandard (RFC 8878) compressor")
+  puts("hlz #{hlz_version} — pure-H HLZ1, LZ4, Zstandard (RFC 8878), and 7z v0.4 compressor")
   puts("")
   puts("Usage: hlz [options] <file>")
   puts("")
   puts("Options:")
-  puts("  -1 .. -9          Compression level (default: 5)")
+  puts("  -0 .. -9          Compression level (default: 5; -0 selects Copy for 7z)")
   puts("  --ultra           Maximum compression mode (level 9)")
-  puts("  --format <fmt>    Container format: hlz | lz4 | zstd (default: hlz; auto-detected on -d/-t/-l)")
+  puts("  --format <fmt>    Container format: hlz | lz4 | zstd | 7z (default: hlz; auto-detected on -d/-t/-l)")
   puts("  -d, --decompress  Decompress archive")
   puts("  -t, --test        Verify archive integrity and checksums")
   puts("  -l, --list        Display archive metadata and compression ratio")
@@ -102,6 +104,8 @@ def strip_archive_ext(p: String) -> String
     return p.slice(0, p.len - 4).to_string
   elsif has_suffix(p, ".zstd") and p.len > 5
     return p.slice(0, p.len - 5).to_string
+  elsif has_suffix(p, ".7z") and p.len > 3
+    return p.slice(0, p.len - 3).to_string
   end
   p + ".out"
 end
@@ -111,6 +115,8 @@ def default_compressed_path(p: String, fmt: String) -> String
     return p + ".lz4"
   elsif fmt == "zstd"
     return p + ".zst"
+  elsif fmt == "7z"
+    return p + ".7z"
   end
   p + ".hlz"
 end
@@ -118,6 +124,9 @@ end
 def detect_magic_format(sl: Slice[U8], path: String) -> String?
   if sl.len >= 4 and sl[0] == 'H' and sl[1] == 'L' and sl[2] == 'Z' and sl[3] == '1'
     return "hlz"
+  end
+  if sevenz.is_7z_magic(sl)
+    return "7z"
   end
   ip: Usize = 0
   saw_skip = false
@@ -320,11 +329,53 @@ def list_zstd_archive(path: String, sl: Slice[U8]) -> I32
   0
 end
 
-def compress_with_format(sl: Slice[U8], fmt: String, level: I32, threads: I32, filter_ov: I32) -> Result[DecodedBuffer, String]
+def list_7z_archive_cli(path: String, sl: Slice[U8]) -> I32
+  lres = sevenz.list_7z_archive(sl)
+  match lres
+  when .err(e)
+    eputs("hlz: #{e}")
+    return 1
+  when .ok(entries)
+    total_raw: U64 = 0
+    i: Usize = 0
+    while i < entries.len
+      if !entries[i].is_dir
+        total_raw += entries[i].size
+      end
+      i += 1
+    end
+    puts("Archive : #{path}")
+    puts("Format  : 7z v0.4 (#{entries.len} entries)")
+    puts("Size    : #{sl.len} -> #{total_raw} bytes (#{format_pct(sl.len, total_raw.to_usize)})")
+    j: Usize = 0
+    while j < entries.len
+      ent = entries[j]
+      kind = "file"
+      if ent.is_dir
+        kind = "dir "
+      end
+      mstr = ent.method
+      if mstr.len == 0
+        mstr = "-"
+      end
+      puts("  #{kind}  #{ent.size}  #{mstr}  #{ent.name}")
+      j += 1
+    end
+  end
+  0
+end
+
+def compress_with_format(sl: Slice[U8], fmt: String, level: I32, threads: I32, filter_ov: I32, entry_name: String = "data") -> Result[DecodedBuffer, String]
   if fmt == "lz4"
     return lz4.compress_frame(sl, level, true)
   elsif fmt == "zstd"
     return zstd.compress_frame(sl, level, true)
+  elsif fmt == "7z"
+    nm = entry_name
+    if nm.len == 0 or nm == "." or nm == ".." or nm == "/"
+      nm = "data"
+    end
+    return sevenz.compress_7z_bytes(sl, nm, level)
   end
   cfg = codec.default_config(level, threads)
   cfg.filter_override = filter_ov
@@ -336,6 +387,8 @@ def decompress_with_format(sl: Slice[U8], fmt: String, threads: I32) -> Result[D
     return lz4.decompress_frame(sl)
   elsif fmt == "zstd"
     return zstd.decompress_frame(sl)
+  elsif fmt == "7z"
+    return sevenz.decompress_7z_bytes(sl)
   end
   codec.decompress_bytes(sl, threads)
 end
@@ -393,14 +446,14 @@ def main() -> I32
       end
       i += 1
       fval = argv[i]
-      if fval == "hlz" or fval == "lz4"
+      if fval == "hlz" or fval == "lz4" or fval == "7z"
         fmt = fval
         fmt_explicit = true
       elsif fval == "zstd" or fval == "zst"
         fmt = "zstd"
         fmt_explicit = true
       else
-        eputs("hlz: unknown format '#{fval}' (expected hlz, lz4, or zstd)")
+        eputs("hlz: unknown format '#{fval}' (expected hlz, lz4, zstd, or 7z)")
         return 1
       end
     elsif a == "-o"
@@ -450,7 +503,7 @@ def main() -> I32
         eputs("hlz: unknown filter '#{fnm}'")
         return 1
       end
-    elsif a.len == 2 and a[0] == '-' and a[1] >= '1' and a[1] <= '9'
+    elsif a.len == 2 and a[0] == '-' and a[1] >= '0' and a[1] <= '9'
       level = (a[1] - '0').to_i32
     elsif a.len > 0 and a[0] != '-' and in_path.len == 0
       in_path = a
@@ -488,13 +541,15 @@ def main() -> I32
         return list_lz4_archive(in_path, in_sl)
       elsif eff_fmt == "zstd"
         return list_zstd_archive(in_path, in_sl)
+      elsif eff_fmt == "7z"
+        return list_7z_archive_cli(in_path, in_sl)
       end
       return list_archive(in_path, in_sl)
     end
 
     if mode == "bench"
       t0 = time.monotonic_ns()
-      cres = compress_with_format(in_sl, eff_fmt, level, threads, filter_ov)
+      cres = compress_with_format(in_sl, eff_fmt, level, threads, filter_ov, path.basename(in_path))
       t1 = time.monotonic_ns()
       match cres
       when .err(e)
@@ -529,7 +584,7 @@ def main() -> I32
         target_out = default_compressed_path(in_path, eff_fmt)
       end
       t0 = time.monotonic_ns()
-      cres = compress_with_format(in_sl, eff_fmt, level, threads, filter_ov)
+      cres = compress_with_format(in_sl, eff_fmt, level, threads, filter_ov, path.basename(in_path))
       t1 = time.monotonic_ns()
       match cres
       when .err(e)
@@ -552,6 +607,30 @@ def main() -> I32
     end
 
     # decompress or test
+    if mode == "test" and eff_fmt == "7z"
+      t0 = time.monotonic_ns()
+      vres = sevenz.verify_7z_archive(in_sl)
+      t1 = time.monotonic_ns()
+      match vres
+      when .err(e)
+        eputs("hlz: #{e}")
+        return 1
+      when .ok(entries)
+        total_raw: U64 = 0
+        vi: Usize = 0
+        while vi < entries.len
+          if !entries[vi].is_dir
+            total_raw += entries[vi].size
+          end
+          vi += 1
+        end
+        if !quiet
+          puts("#{in_path} : OK (#{entries.len} entries, #{total_raw} bytes, 7z CRC-32 verified, #{format_mb_s(total_raw.to_usize, t1 - t0)})")
+        end
+        return 0
+      end
+    end
+
     t0 = time.monotonic_ns()
     dres = decompress_with_format(in_sl, eff_fmt, threads)
     t1 = time.monotonic_ns()
