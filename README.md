@@ -34,7 +34,7 @@ See [Getting Started](wiki/Getting-Started.md) for manifest configuration and su
 
 [HV ("H Vigil")](https://github.com/hlangdev/hv-lang) (`hvc`) imports these packages directly with `-I <path/to/hllibs>/<pkg>/src`. No separate fork is needed.
 
-Pure H packages for math, parsing, and crypto (`hl_linalg`, `hl_crypto`, `hl_yaml`, `hl_xml`, `hl_markdown`, and similar) compile and run inside an HV Target sandbox under strict policy. Packages that touch files or sockets directly (like `hl_sqlite`, `hl_web`, `hl_ws`, or `hl_redis`) pass FFI checks, though the Target sandbox blocks direct OS calls. Use their in-memory helpers or route I/O through the HV Broker instead.
+Pure H packages for math, parsing, and crypto (`hl_linalg`, `hl_crypto`, `hl_yaml`, `hl_xml`, `hl_markdown`, and similar) compile and run inside an HV Target sandbox under strict policy. (Note: `hl_crypto` has not been thoroughly tested or audited; do not rely on it to protect real secrets yet.) Packages that touch files or sockets directly (like `hl_sqlite`, `hl_web`, `hl_ws`, or `hl_redis`) pass FFI checks, though the Target sandbox blocks direct OS calls. Use their in-memory helpers or route I/O through the HV Broker instead.
 
 A few packages declare `extern "C"`. Strict builds reject those unless you pass `--allow-trusted-ffi`, which makes sense for compute or compression libraries like `hl_zip` and `hltensor`. Windowing, GPU, and hardware packages (`hlwin`, `hlgpu`, `hlgraphics`, `hlgui`, `hlshaders`, `hl_gamepad`, `hl_tui`, `hlev`, `hlflock`, `hl_nogc_io`) are meant for plain H host code rather than a sandboxed Target.
 

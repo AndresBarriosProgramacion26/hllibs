@@ -1,5 +1,7 @@
 # hl_crypto
 
+> **Warning:** `hl_crypto` has not been thoroughly tested or independently audited. Do not rely on it to protect real secrets or sensitive production data yet.
+
 Cryptographic primitives for **H** (`hlc` `v0.4.0+`). Licensed under Apache-2.0.
 
 ## Modules (`src/`)
