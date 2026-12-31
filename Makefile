@@ -10,18 +10,59 @@ PACKAGES := hlev hlwin hlgpu hlgraphics hlgui hlshaders hltensor hl_zip hl_zbenc
 all: test
 
 test:
-	@for pkg in $(PACKAGES); do \
+	@total=0; \
+	for pkg in $(PACKAGES); do \
+		if [ -f "$$pkg/Makefile" ]; then total=$$((total + 1)); fi; \
+	done; \
+	idx=0; \
+	suite_start=$$(date +%s); \
+	for pkg in $(PACKAGES); do \
 		if [ -f "$$pkg/Makefile" ]; then \
-			$(MAKE) -C "$$pkg" test || exit 1; \
+			idx=$$((idx + 1)); \
+			done_n=$$((idx - 1)); \
+			filled=$$((done_n * 20 / total)); \
+			bar=""; b=0; \
+			while [ "$$b" -lt 20 ]; do \
+				if [ "$$b" -lt "$$filled" ]; then bar="$${bar}#"; else bar="$${bar}-"; fi; \
+				b=$$((b + 1)); \
+			done; \
+			pct=$$((done_n * 100 / total)); \
+			pkg_start=$$(date +%s); \
+			printf '\n[%s] %d/%d (%d%%) Testing %s...\n' "$$bar" "$$idx" "$$total" "$$pct" "$$pkg"; \
+			if $(MAKE) -C "$$pkg" test; then \
+				elapsed=$$(( $$(date +%s) - pkg_start )); \
+				filled=$$((idx * 20 / total)); \
+				bar=""; b=0; \
+				while [ "$$b" -lt 20 ]; do \
+					if [ "$$b" -lt "$$filled" ]; then bar="$${bar}#"; else bar="$${bar}-"; fi; \
+					b=$$((b + 1)); \
+				done; \
+				pct=$$((idx * 100 / total)); \
+				printf '[%s] %d/%d (%d%%) OK %s (%ds)\n' "$$bar" "$$idx" "$$total" "$$pct" "$$pkg" "$$elapsed"; \
+			else \
+				elapsed=$$(( $$(date +%s) - pkg_start )); \
+				printf '[%s] %d/%d FAILED %s (%ds)\n' "$$bar" "$$idx" "$$total" "$$pkg" "$$elapsed" >&2; \
+				exit 1; \
+			fi; \
 		fi; \
-	done
+	done; \
+	suite_elapsed=$$(( $$(date +%s) - suite_start )); \
+	printf '\n[####################] %d/%d (100%%) All %d packages passed (%ds).\n' "$$total" "$$total" "$$total" "$$suite_elapsed"
 
 test-c:
+	@printf 'Testing hlev C ABI...\n'
 	$(MAKE) -C hlev test-c
 
 clean:
-	@for pkg in $(PACKAGES); do \
+	@total=0; \
+	for pkg in $(PACKAGES); do \
+		if [ -f "$$pkg/Makefile" ]; then total=$$((total + 1)); fi; \
+	done; \
+	idx=0; \
+	for pkg in $(PACKAGES); do \
 		if [ -f "$$pkg/Makefile" ]; then \
+			idx=$$((idx + 1)); \
+			printf '[%d/%d] Cleaning %s...\n' "$$idx" "$$total" "$$pkg"; \
 			$(MAKE) -C "$$pkg" clean; \
 		fi; \
 	done
@@ -29,5 +70,7 @@ clean:
 .PHONY: sig
 sig:
 	@mkdir -p build
+	@printf '[1/2] Building gen_sig...\n'
 	hlc tools/gen_sig.hln -o build/gen_sig
+	@printf '[2/2] Generating hllibs.sig...\n'
 	./build/gen_sig --root . --out hllibs.sig

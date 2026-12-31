@@ -101,7 +101,7 @@ jobs:
           $pkgs = @(
             "hl_cli", "hl_crypto", "hl_datetime", "hl_ecs", "hl_gamepad",
             "hl_linalg", "hl_markdown", "hl_nogc_io", "hl_physics", "hl_pool",
-            "hl_wire", "hl_xml", "hl_yaml", "hl_zip"
+            "hl_wire", "hl_xml", "hl_yaml", "hl_zip", "hlwin"
           )
           foreach ($pkg in $pkgs) {
             Write-Host "=== Testing $pkg on Windows ==="

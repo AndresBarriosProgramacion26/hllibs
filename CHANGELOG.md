@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## 0.5.9
+
+### Added
+- `Makefile`: Added an ASCII progress bar, `[current/total]` package counter, percentage, and elapsed time output to `test`, plus step progress lines to `clean`, `test-c`, and `sig`.
+- `.github/workflows/ci.yml`: Added `hlwin` to the `windows-x86_64` package test list.
+
+### Changed
+- Bumped `h.toml` version to `0.5.9`.
+
+### Fixed
+- `hlwin`: Gated POSIX `extern "C"` test helpers (`socketpair`, `bind`, `listen`, `accept`, `dup`, `unlink`, `getpid`, `recv`) and Wayland socket tests in `tests/hlwin_test.hln` under `linux`/`freebsd` with non-POSIX stubs returning `-1`, fixing undefined symbol link failures on Windows while keeping headless, X11, and Win32 mock tests active. Updated `test_win32_backend_probe_and_dispatch` to check `win32_is_available()` as `true` on Windows without opening a live window.
+
 ## 0.5.8
 
 ### Added

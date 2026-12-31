@@ -17,13 +17,69 @@ import "window"
 import "window" as win_mod
 import "lib" as hlwin
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_socketpair(domain: I32, kind: I32, proto: I32, sv: Ptr[I32]) -> I32 = "socketpair"
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_bind(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "bind"
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_listen(fd: I32, backlog: I32) -> I32 = "listen"
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_accept(fd: I32, addr: Ptr[U8]?, addrlen: Ptr[U32]?) -> I32 = "accept"
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_dup(fd: I32) -> I32 = "dup"
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_unlink(path: Ptr[U8]) -> I32 = "unlink"
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_getpid() -> I32 = "getpid"
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_socketpair(domain: I32, kind: I32, proto: I32, sv: Ptr[I32]) -> I32
+  _ = domain
+  _ = kind
+  _ = proto
+  _ = sv
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_bind(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32
+  _ = fd
+  _ = addr
+  _ = addrlen
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_listen(fd: I32, backlog: I32) -> I32
+  _ = fd
+  _ = backlog
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_accept(fd: I32, addr: Ptr[U8]?, addrlen: Ptr[U32]?) -> I32
+  _ = fd
+  _ = addr
+  _ = addrlen
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_dup(fd: I32) -> I32
+  _ = fd
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_unlink(path: Ptr[U8]) -> I32
+  _ = path
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_getpid() -> I32
+  -1
+end
 
 struct WlMsgGuard
   head_canary: U64
@@ -192,6 +248,7 @@ def restore_env_var(name: String, old_val: String?) -> Void
   end
 end
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
   # 1. wl_recreate_shm failure when socket write fails must unmap shm_ptr and close shm_fd.
   base_fd = next_unused_fd()
@@ -394,8 +451,19 @@ def test_mouse_buttons_motion_scroll_and_wayland_dispatch() -> Void
   t.assert(!w.input.f11_pressed, "clear_edges resets f11_pressed")
 end
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def t_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
 
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def t_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize
+  _ = fd
+  _ = buf
+  _ = len
+  _ = flags
+  -1
+end
+
+@[cfg(any(os = "linux", os = "freebsd"))]
 def test_fullscreen_xdg_toplevel_and_state() -> Void
   w = wl_window_empty()
   w.xdg_toplevel_id = 15
@@ -464,6 +532,7 @@ def test_fullscreen_xdg_toplevel_and_state() -> Void
   wl_window_close(&w)
 end
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 def test_wayland_pointer_lock_and_relative_motion() -> Void
   sv = StaticArray[I32, 2].zero()
   t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for pointer lock")
@@ -562,71 +631,73 @@ def test_clipboard_wayland_wire_and_unified_api() -> Void
   t.assert_eq(window_get_clipboard(&uw), "", "headless get empty clipboard")
 
   # 2. Wayland data_device_manager binding, set_selection wire framing, and send fd handling
-  base_fd = next_unused_fd()
-  sv = StaticArray[I32, 2].zero()
-  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for clipboard")
+  if env.os_name() == "linux" or env.os_name() == "freebsd"
+    base_fd = next_unused_fd()
+    sv = StaticArray[I32, 2].zero()
+    t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for clipboard")
 
-  w = wl_window_empty()
-  w.fd = sv[0]
-  w.connected = true
-  w.registry_id = 2
-  w.seat_id = 9
-  w.last_input_serial = 77
+    w = wl_window_empty()
+    w.fd = sv[0]
+    w.connected = true
+    w.registry_id = 2
+    w.seat_id = 9
+    w.last_input_serial = 77
 
-  gmsg = WlMsgBuf.zero()
-  push_wl_global(&gmsg, 2, 30, "wl_data_device_manager", 3)
-  wl_handle_event(&w, 2, 0, &gmsg.data[8], gmsg.len - 8)
-  t.assert(w.data_device_mgr_id != 0, "bound wl_data_device_manager")
-  t.assert(w.data_device_id != 0, "auto-created wl_data_device")
+    gmsg = WlMsgBuf.zero()
+    push_wl_global(&gmsg, 2, 30, "wl_data_device_manager", 3)
+    wl_handle_event(&w, 2, 0, &gmsg.data[8], gmsg.len - 8)
+    t.assert(w.data_device_mgr_id != 0, "bound wl_data_device_manager")
+    t.assert(w.data_device_id != 0, "auto-created wl_data_device")
 
-  drain = StaticArray[U8, 256].zero()
-  _ = t_recv(sv[1], &drain[0], 256, wl_msg_dontwait())
+    drain = StaticArray[U8, 256].zero()
+    _ = t_recv(sv[1], &drain[0], 256, wl_msg_dontwait())
 
-  clip_str = "copy-paste-utf8"
-  t.assert(wl_window_set_clipboard(&w, clip_str.cstr, clip_str.len), "wl_window_set_clipboard")
-  t.assert(w.data_source_id != 0, "allocated wl_data_source")
+    clip_str = "copy-paste-utf8"
+    t.assert(wl_window_set_clipboard(&w, clip_str.cstr, clip_str.len), "wl_window_set_clipboard")
+    t.assert(w.data_source_id != 0, "allocated wl_data_source")
 
-  wire = StaticArray[U8, 256].zero()
-  got = t_recv(sv[1], &wire[0], 256, wl_msg_dontwait())
-  t.assert(got > 40.to_isize, "set_clipboard emits create_data_source + offers + set_selection")
-  t.assert_eq(wl_get_u32(&wire[0], 0), w.data_device_mgr_id, "create_data_source target")
-  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "create_data_source opcode 0")
-  t.assert_eq(wl_get_u32(&wire[0], 8), w.data_source_id, "create_data_source new_id")
+    wire = StaticArray[U8, 256].zero()
+    got = t_recv(sv[1], &wire[0], 256, wl_msg_dontwait())
+    t.assert(got > 40.to_isize, "set_clipboard emits create_data_source + offers + set_selection")
+    t.assert_eq(wl_get_u32(&wire[0], 0), w.data_device_mgr_id, "create_data_source target")
+    t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "create_data_source opcode 0")
+    t.assert_eq(wl_get_u32(&wire[0], 8), w.data_source_id, "create_data_source new_id")
 
-  # Simulate compositor sending wl_data_source.send(mime, fd) over SCM_RIGHTS
-  pfds = StaticArray[I32, 2].zero()
-  t.assert_eq(wl_pipe(&pfds[0]), 0, "pipe for wl_data_source.send")
-  smsg = WlMsgBuf.zero()
-  s0 = wl_msg_begin(&smsg, w.data_source_id, 1)
-  wl_msg_str(&smsg, "text/plain;charset=utf-8")
-  wl_msg_end(&smsg, s0, 1)
-  t.assert(wl_send_msg(sv[1], &smsg, pfds[1]), "send wl_data_source.send with SCM_RIGHTS fd")
-  _ = wl_close(pfds[1])
+    # Simulate compositor sending wl_data_source.send(mime, fd) over SCM_RIGHTS
+    pfds = StaticArray[I32, 2].zero()
+    t.assert_eq(wl_pipe(&pfds[0]), 0, "pipe for wl_data_source.send")
+    smsg = WlMsgBuf.zero()
+    s0 = wl_msg_begin(&smsg, w.data_source_id, 1)
+    wl_msg_str(&smsg, "text/plain;charset=utf-8")
+    wl_msg_end(&smsg, s0, 1)
+    t.assert(wl_send_msg(sv[1], &smsg, pfds[1]), "send wl_data_source.send with SCM_RIGHTS fd")
+    _ = wl_close(pfds[1])
 
-  t.assert(wl_pump_events(&w, 50), "wl_pump_events handles data_source.send")
-  out_buf = StaticArray[U8, 64].zero()
-  nr = wl_read(pfds[0], &out_buf[0], 64)
-  _ = wl_close(pfds[0])
-  t.assert_eq(nr, 15.to_isize, "data_source.send wrote exact clipboard length")
-  t.assert(wl_bytes_eq_cstr(&out_buf[0], 15, "copy-paste-utf8"), "data_source.send wrote exact bytes")
+    t.assert(wl_pump_events(&w, 50), "wl_pump_events handles data_source.send")
+    out_buf = StaticArray[U8, 64].zero()
+    nr = wl_read(pfds[0], &out_buf[0], 64)
+    _ = wl_close(pfds[0])
+    t.assert_eq(nr, 15.to_isize, "data_source.send wrote exact clipboard length")
+    t.assert(wl_bytes_eq_cstr(&out_buf[0], 15, "copy-paste-utf8"), "data_source.send wrote exact bytes")
 
-  # Simulate incoming wl_data_device.data_offer + wl_data_offer.offer + wl_data_device.selection
-  offer_id: U32 = 900
-  opl = StaticArray[U8, 64].zero()
-  wl_put_u32(&opl[0], 0, offer_id)
-  wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
-  mmsg = WlMsgBuf.zero()
-  ms = wl_msg_begin(&mmsg, offer_id, 0)
-  wl_msg_str(&mmsg, "text/plain;charset=utf-8")
-  wl_msg_end(&mmsg, ms, 0)
-  wl_handle_event(&w, offer_id, 0, &mmsg.data[8], mmsg.len - 8)
-  wl_handle_event(&w, w.data_device_id, 5, &opl[0], 4)
-  t.assert_eq(w.sel_offer_id, offer_id, "tracked selection offer id")
-  t.assert(w.sel_offer_has_utf8, "tracked UTF-8 mime offer")
+    # Simulate incoming wl_data_device.data_offer + wl_data_offer.offer + wl_data_device.selection
+    offer_id: U32 = 900
+    opl = StaticArray[U8, 64].zero()
+    wl_put_u32(&opl[0], 0, offer_id)
+    wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
+    mmsg = WlMsgBuf.zero()
+    ms = wl_msg_begin(&mmsg, offer_id, 0)
+    wl_msg_str(&mmsg, "text/plain;charset=utf-8")
+    wl_msg_end(&mmsg, ms, 0)
+    wl_handle_event(&w, offer_id, 0, &mmsg.data[8], mmsg.len - 8)
+    wl_handle_event(&w, w.data_device_id, 5, &opl[0], 4)
+    t.assert_eq(w.sel_offer_id, offer_id, "tracked selection offer id")
+    t.assert(w.sel_offer_has_utf8, "tracked UTF-8 mime offer")
 
-  _ = wl_close(sv[1])
-  wl_window_close(&w)
-  t.assert_eq(next_unused_fd(), base_fd, "zero fd leak after clipboard wire test")
+    _ = wl_close(sv[1])
+    wl_window_close(&w)
+    t.assert_eq(next_unused_fd(), base_fd, "zero fd leak after clipboard wire test")
+  end
 
   # 3. X11 fallback clipboard buffer round-trip
   xw = x11_window_empty()
@@ -714,12 +785,17 @@ def test_win32_backend_probe_and_dispatch() -> Void
   t.assert(parse_backend_name("windows") == DisplayBackend.win32, "parse windows")
   t.assert(choose_display_backend(DisplayBackend.win32, true, true) == DisplayBackend.win32, "explicit win32")
 
-  # On Linux, Win32 DLLs are unavailable and probe/open return false cleanly
-  t.assert(!win32_is_available(), "win32_is_available is false on Linux")
-  uw = window_empty()
-  t.assert(!window_open(&uw, "win32-probe", 320, 240, DisplayBackend.win32), "win32 open returns false on Linux")
-  uw.active_backend = DisplayBackend.win32
-  t.assert_eq(window_backend_label(&uw), "Win32", "win32 backend label")
+  if env.os_name() == "windows"
+    t.assert(win32_is_available(), "win32_is_available is true on Windows")
+  else
+    # On non-Windows hosts, Win32 DLLs are unavailable and probe/open return false cleanly
+    t.assert(!win32_is_available(), "win32_is_available is false off Windows")
+    uw = window_empty()
+    t.assert(!window_open(&uw, "win32-probe", 320, 240, DisplayBackend.win32), "win32 open returns false off Windows")
+  end
+  uw_lbl = window_empty()
+  uw_lbl.active_backend = DisplayBackend.win32
+  t.assert_eq(window_backend_label(&uw_lbl), "Win32", "win32 backend label")
 
   # Deterministic Win32 message dispatch checks
   w = win32_window_empty()
@@ -765,6 +841,7 @@ def test_win32_backend_probe_and_dispatch() -> Void
   t.assert(w.closed, "win32 wm_close sets closed")
 end
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
   base_fd = next_unused_fd()
   sv = StaticArray[I32, 2].zero()
@@ -1637,93 +1714,95 @@ def test_cursor_hidden_and_window_focus() -> Void
   t.assert(window_is_focused(&uw), "win32 window_is_focused true")
 
   # 2. Wayland cursor hiding, pointer-lock auto-hide/restore, pointer.enter re-hide, and keyboard focus
-  sv = StaticArray[I32, 2].zero()
-  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for wl cursor/focus")
-  wl = wl_window_empty()
-  wl.fd = sv[0]
-  wl.connected = true
-  wl.surface_id = 10
-  wl.pointer_id = 11
-  wl.keyboard_id = 12
-  wl.cursor_shape_dev_id = 13
-  wl.pointer_constraints_id = 14
-  wl.rel_pointer_mgr_id = 15
-  wl.pointer_enter_serial = 55
+  if env.os_name() == "linux" or env.os_name() == "freebsd"
+    sv = StaticArray[I32, 2].zero()
+    t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for wl cursor/focus")
+    wl = wl_window_empty()
+    wl.fd = sv[0]
+    wl.connected = true
+    wl.surface_id = 10
+    wl.pointer_id = 11
+    wl.keyboard_id = 12
+    wl.cursor_shape_dev_id = 13
+    wl.pointer_constraints_id = 14
+    wl.rel_pointer_mgr_id = 15
+    wl.pointer_enter_serial = 55
 
-  # Set CursorShape.hidden -> sends wl_pointer.set_cursor(55, 0, 0, 0) (24 bytes, opcode 0)
-  wl_set_cursor(&wl, CursorShape.hidden)
-  t.assert(wl.current_cursor == CursorShape.hidden, "wl current_cursor stored as hidden")
-  wire = StaticArray[U8, 128].zero()
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 24.to_isize, "wl hide cursor sends 24B set_cursor")
-  t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "set_cursor target pointer_id")
-  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "set_cursor opcode 0")
-  t.assert_eq(wl_get_u32(&wire[0], 8), 55.to_u32, "set_cursor serial")
-  t.assert_eq(wl_get_u32(&wire[0], 12), 0.to_u32, "set_cursor surface=0")
+    # Set CursorShape.hidden -> sends wl_pointer.set_cursor(55, 0, 0, 0) (24 bytes, opcode 0)
+    wl_set_cursor(&wl, CursorShape.hidden)
+    t.assert(wl.current_cursor == CursorShape.hidden, "wl current_cursor stored as hidden")
+    wire = StaticArray[U8, 128].zero()
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 24.to_isize, "wl hide cursor sends 24B set_cursor")
+    t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "set_cursor target pointer_id")
+    t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "set_cursor opcode 0")
+    t.assert_eq(wl_get_u32(&wire[0], 8), 55.to_u32, "set_cursor serial")
+    t.assert_eq(wl_get_u32(&wire[0], 12), 0.to_u32, "set_cursor surface=0")
 
-  # Restore CursorShape.pointer -> sends wp_cursor_shape_device_v1.set_shape(55, 4) (16 bytes, opcode 1)
-  wl_set_cursor(&wl, CursorShape.pointer)
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 16.to_isize, "wl restore cursor sends 16B set_shape")
-  t.assert_eq(wl_get_u32(&wire[0], 0), 13.to_u32, "set_shape target cursor_shape_dev_id")
-  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 1, "set_shape opcode 1")
-  t.assert_eq(wl_get_u32(&wire[0], 12), 4.to_u32, "set_shape pointer=4")
+    # Restore CursorShape.pointer -> sends wp_cursor_shape_device_v1.set_shape(55, 4) (16 bytes, opcode 1)
+    wl_set_cursor(&wl, CursorShape.pointer)
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 16.to_isize, "wl restore cursor sends 16B set_shape")
+    t.assert_eq(wl_get_u32(&wire[0], 0), 13.to_u32, "set_shape target cursor_shape_dev_id")
+    t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 1, "set_shape opcode 1")
+    t.assert_eq(wl_get_u32(&wire[0], 12), 4.to_u32, "set_shape pointer=4")
 
-  # Engaging pointer lock immediately hides cursor after lock_pointer + get_relative_pointer (44 + 24 = 68B)
-  t.assert(wl_window_set_pointer_lock(&wl, true), "wl lock engages")
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 68.to_isize, "wl lock emits 44B lock+rel + 24B set_cursor hide")
-  t.assert_eq(wl_get_u32(&wire[0], 44), 11.to_u32, "post-lock hide targets pointer_id")
-  t.assert_eq((wl_get_u32(&wire[0], 48) & 0xFFFF).to_i32, 0, "post-lock hide opcode 0")
-  t.assert_eq(wl_get_u32(&wire[0], 56), 0.to_u32, "post-lock hide surface=0")
+    # Engaging pointer lock immediately hides cursor after lock_pointer + get_relative_pointer (44 + 24 = 68B)
+    t.assert(wl_window_set_pointer_lock(&wl, true), "wl lock engages")
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 68.to_isize, "wl lock emits 44B lock+rel + 24B set_cursor hide")
+    t.assert_eq(wl_get_u32(&wire[0], 44), 11.to_u32, "post-lock hide targets pointer_id")
+    t.assert_eq((wl_get_u32(&wire[0], 48) & 0xFFFF).to_i32, 0, "post-lock hide opcode 0")
+    t.assert_eq(wl_get_u32(&wire[0], 56), 0.to_u32, "post-lock hide surface=0")
 
-  # While locked, changing cursor shape remembers shape but keeps sending hide
-  wl_set_cursor(&wl, CursorShape.text)
-  t.assert(wl.current_cursor == CursorShape.text, "wl remembers text cursor while locked")
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 24.to_isize, "wl_set_cursor while locked sends hide")
-  t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "locked set_cursor targets pointer_id")
+    # While locked, changing cursor shape remembers shape but keeps sending hide
+    wl_set_cursor(&wl, CursorShape.text)
+    t.assert(wl.current_cursor == CursorShape.text, "wl remembers text cursor while locked")
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 24.to_isize, "wl_set_cursor while locked sends hide")
+    t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "locked set_cursor targets pointer_id")
 
-  # wl_pointer.enter while locked re-hides with the new enter serial
-  epl = StaticArray[U8, 16].zero()
-  wl_put_u32(&epl[0], 0, 88)
-  wl_put_u32(&epl[0], 4, 10)
-  wl_put_u32(&epl[0], 8, 20 << 8)
-  wl_put_u32(&epl[0], 12, 30 << 8)
-  wl_handle_event(&wl, 11, 0, &epl[0], 16)
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 24.to_isize, "wl_pointer.enter while locked hides cursor")
-  t.assert_eq(wl_get_u32(&wire[0], 8), 88.to_u32, "wl_pointer.enter hide uses updated serial")
+    # wl_pointer.enter while locked re-hides with the new enter serial
+    epl = StaticArray[U8, 16].zero()
+    wl_put_u32(&epl[0], 0, 88)
+    wl_put_u32(&epl[0], 4, 10)
+    wl_put_u32(&epl[0], 8, 20 << 8)
+    wl_put_u32(&epl[0], 12, 30 << 8)
+    wl_handle_event(&wl, 11, 0, &epl[0], 16)
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 24.to_isize, "wl_pointer.enter while locked hides cursor")
+    t.assert_eq(wl_get_u32(&wire[0], 8), 88.to_u32, "wl_pointer.enter hide uses updated serial")
 
-  # Unlocking restores remembered CursorShape.text (16B destroy + 16B set_shape = 32B)
-  t.assert(wl_window_set_pointer_lock(&wl, false), "wl unlock")
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 32.to_isize, "wl unlock emits 16B destroy + 16B set_shape")
-  t.assert_eq(wl_get_u32(&wire[0], 16), 13.to_u32, "unlock restore targets cursor_shape_dev_id")
-  t.assert_eq(wl_get_u32(&wire[0], 28), 9.to_u32, "unlock restores text=9")
+    # Unlocking restores remembered CursorShape.text (16B destroy + 16B set_shape = 32B)
+    t.assert(wl_window_set_pointer_lock(&wl, false), "wl unlock")
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 32.to_isize, "wl unlock emits 16B destroy + 16B set_shape")
+    t.assert_eq(wl_get_u32(&wire[0], 16), 13.to_u32, "unlock restore targets cursor_shape_dev_id")
+    t.assert_eq(wl_get_u32(&wire[0], 28), 9.to_u32, "unlock restores text=9")
 
-  # wl_pointer.enter with CursorShape.hidden hides cursor without pointer lock
-  wl_set_cursor(&wl, CursorShape.hidden)
-  _ = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  wl_put_u32(&epl[0], 0, 99)
-  wl_handle_event(&wl, 11, 0, &epl[0], 16)
-  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
-  t.assert_eq(got, 24.to_isize, "wl_pointer.enter with hidden cursor hides")
-  t.assert_eq(wl_get_u32(&wire[0], 8), 99.to_u32, "wl_pointer.enter hidden uses serial 99")
+    # wl_pointer.enter with CursorShape.hidden hides cursor without pointer lock
+    wl_set_cursor(&wl, CursorShape.hidden)
+    _ = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    wl_put_u32(&epl[0], 0, 99)
+    wl_handle_event(&wl, 11, 0, &epl[0], 16)
+    got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+    t.assert_eq(got, 24.to_isize, "wl_pointer.enter with hidden cursor hides")
+    t.assert_eq(wl_get_u32(&wire[0], 8), 99.to_u32, "wl_pointer.enter hidden uses serial 99")
 
-  # wl_keyboard.enter / leave focus tracking
-  kpl = StaticArray[U8, 16].zero()
-  wl_put_u32(&kpl[0], 0, 101)
-  wl_handle_event(&wl, 12, 1, &kpl[0], 12)
-  t.assert(wl.input.window_focused, "wl_keyboard.enter sets window_focused")
-  wl_begin_frame_input(&wl)
-  t.assert(wl.input.window_focused, "wl window_focused persists across frame")
-  wl_put_u32(&kpl[0], 0, 102)
-  wl_handle_event(&wl, 12, 2, &kpl[0], 8)
-  t.assert(!wl.input.window_focused, "wl_keyboard.leave clears window_focused")
+    # wl_keyboard.enter / leave focus tracking
+    kpl = StaticArray[U8, 16].zero()
+    wl_put_u32(&kpl[0], 0, 101)
+    wl_handle_event(&wl, 12, 1, &kpl[0], 12)
+    t.assert(wl.input.window_focused, "wl_keyboard.enter sets window_focused")
+    wl_begin_frame_input(&wl)
+    t.assert(wl.input.window_focused, "wl window_focused persists across frame")
+    wl_put_u32(&kpl[0], 0, 102)
+    wl_handle_event(&wl, 12, 2, &kpl[0], 8)
+    t.assert(!wl.input.window_focused, "wl_keyboard.leave clears window_focused")
 
-  _ = wl_close(sv[1])
-  wl_window_close(&wl)
+    _ = wl_close(sv[1])
+    wl_window_close(&wl)
+  end
 
   # 3. X11 hidden cursor caching/cleanup, pointer-lock hide/restore, and FocusIn/FocusOut
   g_mock_x11_bmp_calls = 0
@@ -1977,6 +2056,7 @@ def test_macos_vk_keymap_and_cocoa_routing() -> Void
   t.assert(uw.cocoa.closed, "cocoa closed on window_close")
 end
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 def test_wayland_xdg_decoration_app_id_and_mutter_cursor_guard() -> Void
   # 1. Mock Wayland server advertising zxdg_decoration_manager_v1 (KDE KWin / Hyprland)
   pid = t_getpid()
@@ -2256,6 +2336,7 @@ def mock_w32_msg_wait(cnt: U32, handles: Ptr[U8]?, wait_all: I32, ms: U32, mask:
   0x00000102 # WAIT_TIMEOUT
 end
 
+@[cfg(any(os = "linux", os = "freebsd"))]
 def test_wayland_double_buffer_sigpipe_framing_and_clipboard_fixes() -> Void
   base_fd = next_unused_fd()
 
