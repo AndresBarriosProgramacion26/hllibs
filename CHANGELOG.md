@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- `hl_openssl` (`0.1.0`): Added dynamic OpenSSL 3+ `libcrypto` (`EVP_*`) binding over `std/ffi` (no `-lcrypto` link flag, zero vendored C code) with runtime version/PQC capability probes, `secure_zero`, `ct_equal` (`CRYPTO_memcmp`), `rand_bytes` (`RAND_bytes`), SHA-2/SHA-3 digests, HMAC, PBKDF2-HMAC, HKDF (`EVP_KDF`), AES-256-GCM AEAD, Ed25519, P-384 (SPKI/PKCS#8 DER, SHA-384), and optional OpenSSL 3.5+ `ML-DSA-87` and `ML-KEM-1024` wrappers. Added `hl_openssl` to `Makefile` `PACKAGES`.
+
 ## 0.5.9
 
 ### Added

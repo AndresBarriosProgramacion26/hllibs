@@ -1,0 +1,1504 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Dynamic OpenSSL 3+ libcrypto (EVP_*) binding loaded at runtime via std/ffi.
+# Requires no mandatory -lcrypto link flag and contains zero vendored C code.
+
+import "std/ffi" as ffi
+import "std/result" as result
+import "std/sync" as sync
+
+# OpenSSL 3+ constants
+const openssl_version_text: I32 = 0
+
+const evp_ctrl_gcm_set_ivlen: I32 = 0x9
+const evp_ctrl_gcm_get_tag: I32 = 0x10
+const evp_ctrl_gcm_set_tag: I32 = 0x11
+
+const ossl_param_utf8_string: U32 = 4
+const ossl_param_octet_string: U32 = 5
+
+const evp_pkey_private_key: I32 = 0x85
+const evp_pkey_public_key: I32 = 0x86
+
+const max_openssl_i32_len: Usize = 0x7FFFFFFF
+const hkdf_max_info_len: Usize = 1024
+
+const aes256_key_len: Usize = 32
+const gcm_nonce_len: Usize = 12
+const gcm_tag_len: Usize = 16
+
+const ed25519_key_len: Usize = 32
+const ed25519_sig_len: Usize = 64
+
+const mldsa87_pub_len: Usize = 2592
+const mldsa87_priv_len: Usize = 4896
+const mldsa87_sig_len: Usize = 4627
+
+const mlkem1024_pub_len: Usize = 1568
+const mlkem1024_priv_len: Usize = 3168
+const mlkem1024_ct_len: Usize = 1568
+const mlkem1024_ss_len: Usize = 32
+
+@[repr(C)]
+struct OsslParam
+  key: Ptr[U8]?
+  data_type: U32
+  data: Ptr[Void]?
+  data_size: Usize
+  return_size: Usize
+end
+
+struct AesGcmSealed
+  ciphertext: Array[U8]
+  tag: StaticArray[U8, 16]
+end
+
+struct KeyPair
+  public_key: Array[U8]
+  private_key: Array[U8]
+
+  @[nogc]
+  mut def zeroize() -> Void
+    secure_zero(self.private_key.as_slice)
+  end
+end
+
+struct KemEncapsulation
+  ciphertext: Array[U8]
+  shared_secret: Array[U8]
+
+  @[nogc]
+  mut def zeroize() -> Void
+    secure_zero(self.shared_secret.as_slice)
+  end
+end
+
+@[repr(C)]
+struct OpenSslApi
+  loaded: Bool
+  lib_handle: Ptr[Void]?
+
+  # Version & error queue
+  fn_openssl_version: Ptr[Void]?
+  fn_err_get_error: Ptr[Void]?
+  fn_err_clear_error: Ptr[Void]?
+  fn_err_error_string_n: Ptr[Void]?
+
+  # Memory compare & CSPRNG
+  fn_crypto_memcmp: Ptr[Void]?
+  fn_rand_bytes: Ptr[Void]?
+
+  # Message digests
+  fn_evp_md_fetch: Ptr[Void]?
+  fn_evp_md_free: Ptr[Void]?
+  fn_evp_md_ctx_new: Ptr[Void]?
+  fn_evp_md_ctx_free: Ptr[Void]?
+  fn_evp_digest_init_ex2: Ptr[Void]?
+  fn_evp_digest_update: Ptr[Void]?
+  fn_evp_digest_final_ex: Ptr[Void]?
+
+  # MAC & KDF
+  fn_hmac: Ptr[Void]?
+  fn_pbkdf2_hmac: Ptr[Void]?
+  fn_evp_kdf_fetch: Ptr[Void]?
+  fn_evp_kdf_free: Ptr[Void]?
+  fn_evp_kdf_ctx_new: Ptr[Void]?
+  fn_evp_kdf_ctx_free: Ptr[Void]?
+  fn_evp_kdf_derive: Ptr[Void]?
+
+  # Ciphers / AEAD
+  fn_evp_cipher_fetch: Ptr[Void]?
+  fn_evp_cipher_free: Ptr[Void]?
+  fn_evp_cipher_ctx_new: Ptr[Void]?
+  fn_evp_cipher_ctx_free: Ptr[Void]?
+  fn_evp_cipher_ctx_ctrl: Ptr[Void]?
+  fn_evp_encrypt_init_ex2: Ptr[Void]?
+  fn_evp_encrypt_update: Ptr[Void]?
+  fn_evp_encrypt_final_ex: Ptr[Void]?
+  fn_evp_decrypt_init_ex2: Ptr[Void]?
+  fn_evp_decrypt_update: Ptr[Void]?
+  fn_evp_decrypt_final_ex: Ptr[Void]?
+
+  # Asymmetric keys & signatures
+  fn_evp_pkey_free: Ptr[Void]?
+  fn_evp_pkey_ctx_new_from_name: Ptr[Void]?
+  fn_evp_pkey_ctx_new_from_pkey: Ptr[Void]?
+  fn_evp_pkey_ctx_free: Ptr[Void]?
+  fn_evp_pkey_ctx_set_params: Ptr[Void]?
+  fn_evp_pkey_keygen_init: Ptr[Void]?
+  fn_evp_pkey_keygen: Ptr[Void]?
+  fn_evp_pkey_fromdata_init: Ptr[Void]?
+  fn_evp_pkey_fromdata: Ptr[Void]?
+  fn_evp_pkey_get_octet_string_param: Ptr[Void]?
+  fn_evp_pkey_get_utf8_string_param: Ptr[Void]?
+  fn_evp_pkey_new_raw_public_key_ex: Ptr[Void]?
+  fn_evp_pkey_new_raw_private_key_ex: Ptr[Void]?
+  fn_evp_pkey_get_raw_public_key: Ptr[Void]?
+  fn_evp_pkey_get_raw_private_key: Ptr[Void]?
+  fn_evp_digest_sign_init_ex: Ptr[Void]?
+  fn_evp_digest_sign: Ptr[Void]?
+  fn_evp_digest_verify_init_ex: Ptr[Void]?
+  fn_evp_digest_verify: Ptr[Void]?
+
+  # DER codecs for SPKI and PKCS#8 (used by P-384)
+  fn_i2d_pubkey: Ptr[Void]?
+  fn_d2i_pubkey: Ptr[Void]?
+  fn_evp_pkey2pkcs8: Ptr[Void]?
+  fn_evp_pkcs82pkey: Ptr[Void]?
+  fn_i2d_pkcs8_priv_key_info: Ptr[Void]?
+  fn_d2i_pkcs8_priv_key_info: Ptr[Void]?
+  fn_pkcs8_priv_key_info_free: Ptr[Void]?
+
+  # KEM (OpenSSL 3.0+)
+  fn_evp_kem_fetch: Ptr[Void]?
+  fn_evp_kem_free: Ptr[Void]?
+  fn_evp_pkey_encapsulate_init: Ptr[Void]?
+  fn_evp_pkey_encapsulate: Ptr[Void]?
+  fn_evp_pkey_decapsulate_init: Ptr[Void]?
+  fn_evp_pkey_decapsulate: Ptr[Void]?
+
+  # Signatures fetch & one-shot message sign/verify (sign/verify_message_init require OpenSSL 3.4+)
+  fn_evp_signature_fetch: Ptr[Void]?
+  fn_evp_signature_free: Ptr[Void]?
+  fn_evp_pkey_sign_message_init: Ptr[Void]?
+  fn_evp_pkey_sign: Ptr[Void]?
+  fn_evp_pkey_verify_message_init: Ptr[Void]?
+  fn_evp_pkey_verify: Ptr[Void]?
+end
+
+g_ossl_lock: SpinLock = SpinLock.zero()
+g_ossl_api: OpenSslApi = OpenSslApi.zero()
+
+# Overwrites sensitive byte buffers via volatile stores to prevent dead-store elimination.
+@[nogc]
+def secure_zero(buf: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    (&buf[i]).volatile_store(0.to_u8)
+    i += 1
+  end
+end
+
+priv def try_open_libcrypto() -> DynLib?
+  if Target.os == "windows"
+    h0 = ffi.open("libcrypto-3-x64.dll")
+    if h0 != nil
+      return h0
+    end
+    return ffi.open("libcrypto-3.dll")
+  elsif Target.os == "macos"
+    h0 = ffi.open("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+    if h0 != nil
+      return h0
+    end
+    h1 = ffi.open("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
+    if h1 != nil
+      return h1
+    end
+    return ffi.open("libcrypto.3.dylib")
+  end
+  h0 = ffi.open("libcrypto.so.3")
+  if h0 != nil
+    return h0
+  end
+  ffi.open("libcrypto.so")
+end
+
+priv def load_sym(lib: DynLib, name: String) -> Result[Ptr[Void], String]
+  p = lib.sym(name)
+  if p == nil
+    return Result[Ptr[Void], String].err("missing OpenSSL symbol '#{name}'")
+  end
+  Result[Ptr[Void], String].ok(p)
+end
+
+priv def try_load_sym(lib: DynLib, name: String) -> Ptr[Void]?
+  lib.sym(name)
+end
+
+priv def ensure_api() -> Result[Bool, String]
+  g_ossl_lock.lock()
+  defer g_ossl_lock.unlock()
+
+  if g_ossl_api.loaded
+    return Result[Bool, String].ok(true)
+  end
+
+  lib_opt = try_open_libcrypto()
+  if lib_opt == nil
+    detail = ffi.last_error()
+    return Result[Bool, String].err("failed to load OpenSSL 3+ libcrypto: #{detail}")
+  end
+  lib = lib_opt
+
+  api = OpenSslApi.zero()
+  api.lib_handle = lib.handle
+
+  api.fn_openssl_version = load_sym(lib, "OpenSSL_version")?
+  api.fn_err_get_error = load_sym(lib, "ERR_get_error")?
+  api.fn_err_clear_error = load_sym(lib, "ERR_clear_error")?
+  api.fn_err_error_string_n = load_sym(lib, "ERR_error_string_n")?
+
+  api.fn_crypto_memcmp = load_sym(lib, "CRYPTO_memcmp")?
+  api.fn_rand_bytes = load_sym(lib, "RAND_bytes")?
+
+  api.fn_evp_md_fetch = load_sym(lib, "EVP_MD_fetch")?
+  api.fn_evp_md_free = load_sym(lib, "EVP_MD_free")?
+  api.fn_evp_md_ctx_new = load_sym(lib, "EVP_MD_CTX_new")?
+  api.fn_evp_md_ctx_free = load_sym(lib, "EVP_MD_CTX_free")?
+  api.fn_evp_digest_init_ex2 = load_sym(lib, "EVP_DigestInit_ex2")?
+  api.fn_evp_digest_update = load_sym(lib, "EVP_DigestUpdate")?
+  api.fn_evp_digest_final_ex = load_sym(lib, "EVP_DigestFinal_ex")?
+
+  api.fn_hmac = load_sym(lib, "HMAC")?
+  api.fn_pbkdf2_hmac = load_sym(lib, "PKCS5_PBKDF2_HMAC")?
+  api.fn_evp_kdf_fetch = load_sym(lib, "EVP_KDF_fetch")?
+  api.fn_evp_kdf_free = load_sym(lib, "EVP_KDF_free")?
+  api.fn_evp_kdf_ctx_new = load_sym(lib, "EVP_KDF_CTX_new")?
+  api.fn_evp_kdf_ctx_free = load_sym(lib, "EVP_KDF_CTX_free")?
+  api.fn_evp_kdf_derive = load_sym(lib, "EVP_KDF_derive")?
+
+  api.fn_evp_cipher_fetch = load_sym(lib, "EVP_CIPHER_fetch")?
+  api.fn_evp_cipher_free = load_sym(lib, "EVP_CIPHER_free")?
+  api.fn_evp_cipher_ctx_new = load_sym(lib, "EVP_CIPHER_CTX_new")?
+  api.fn_evp_cipher_ctx_free = load_sym(lib, "EVP_CIPHER_CTX_free")?
+  api.fn_evp_cipher_ctx_ctrl = load_sym(lib, "EVP_CIPHER_CTX_ctrl")?
+  api.fn_evp_encrypt_init_ex2 = load_sym(lib, "EVP_EncryptInit_ex2")?
+  api.fn_evp_encrypt_update = load_sym(lib, "EVP_EncryptUpdate")?
+  api.fn_evp_encrypt_final_ex = load_sym(lib, "EVP_EncryptFinal_ex")?
+  api.fn_evp_decrypt_init_ex2 = load_sym(lib, "EVP_DecryptInit_ex2")?
+  api.fn_evp_decrypt_update = load_sym(lib, "EVP_DecryptUpdate")?
+  api.fn_evp_decrypt_final_ex = load_sym(lib, "EVP_DecryptFinal_ex")?
+
+  api.fn_evp_pkey_free = load_sym(lib, "EVP_PKEY_free")?
+  api.fn_evp_pkey_ctx_new_from_name = load_sym(lib, "EVP_PKEY_CTX_new_from_name")?
+  api.fn_evp_pkey_ctx_new_from_pkey = load_sym(lib, "EVP_PKEY_CTX_new_from_pkey")?
+  api.fn_evp_pkey_ctx_free = load_sym(lib, "EVP_PKEY_CTX_free")?
+  api.fn_evp_pkey_ctx_set_params = load_sym(lib, "EVP_PKEY_CTX_set_params")?
+  api.fn_evp_pkey_keygen_init = load_sym(lib, "EVP_PKEY_keygen_init")?
+  api.fn_evp_pkey_keygen = load_sym(lib, "EVP_PKEY_keygen")?
+  api.fn_evp_pkey_fromdata_init = load_sym(lib, "EVP_PKEY_fromdata_init")?
+  api.fn_evp_pkey_fromdata = load_sym(lib, "EVP_PKEY_fromdata")?
+  api.fn_evp_pkey_get_octet_string_param = load_sym(lib, "EVP_PKEY_get_octet_string_param")?
+  api.fn_evp_pkey_get_utf8_string_param = load_sym(lib, "EVP_PKEY_get_utf8_string_param")?
+  api.fn_evp_pkey_new_raw_public_key_ex = load_sym(lib, "EVP_PKEY_new_raw_public_key_ex")?
+  api.fn_evp_pkey_new_raw_private_key_ex = load_sym(lib, "EVP_PKEY_new_raw_private_key_ex")?
+  api.fn_evp_pkey_get_raw_public_key = load_sym(lib, "EVP_PKEY_get_raw_public_key")?
+  api.fn_evp_pkey_get_raw_private_key = load_sym(lib, "EVP_PKEY_get_raw_private_key")?
+  api.fn_evp_digest_sign_init_ex = load_sym(lib, "EVP_DigestSignInit_ex")?
+  api.fn_evp_digest_sign = load_sym(lib, "EVP_DigestSign")?
+  api.fn_evp_digest_verify_init_ex = load_sym(lib, "EVP_DigestVerifyInit_ex")?
+  api.fn_evp_digest_verify = load_sym(lib, "EVP_DigestVerify")?
+
+  api.fn_i2d_pubkey = load_sym(lib, "i2d_PUBKEY")?
+  api.fn_d2i_pubkey = load_sym(lib, "d2i_PUBKEY")?
+  api.fn_evp_pkey2pkcs8 = load_sym(lib, "EVP_PKEY2PKCS8")?
+  api.fn_evp_pkcs82pkey = load_sym(lib, "EVP_PKCS82PKEY")?
+  api.fn_i2d_pkcs8_priv_key_info = load_sym(lib, "i2d_PKCS8_PRIV_KEY_INFO")?
+  api.fn_d2i_pkcs8_priv_key_info = load_sym(lib, "d2i_PKCS8_PRIV_KEY_INFO")?
+  api.fn_pkcs8_priv_key_info_free = load_sym(lib, "PKCS8_PRIV_KEY_INFO_free")?
+
+  api.fn_evp_kem_fetch = try_load_sym(lib, "EVP_KEM_fetch")
+  api.fn_evp_kem_free = try_load_sym(lib, "EVP_KEM_free")
+  api.fn_evp_pkey_encapsulate_init = try_load_sym(lib, "EVP_PKEY_encapsulate_init")
+  api.fn_evp_pkey_encapsulate = try_load_sym(lib, "EVP_PKEY_encapsulate")
+  api.fn_evp_pkey_decapsulate_init = try_load_sym(lib, "EVP_PKEY_decapsulate_init")
+  api.fn_evp_pkey_decapsulate = try_load_sym(lib, "EVP_PKEY_decapsulate")
+
+  api.fn_evp_signature_fetch = try_load_sym(lib, "EVP_SIGNATURE_fetch")
+  api.fn_evp_signature_free = try_load_sym(lib, "EVP_SIGNATURE_free")
+  api.fn_evp_pkey_sign_message_init = try_load_sym(lib, "EVP_PKEY_sign_message_init")
+  api.fn_evp_pkey_sign = try_load_sym(lib, "EVP_PKEY_sign")
+  api.fn_evp_pkey_verify_message_init = try_load_sym(lib, "EVP_PKEY_verify_message_init")
+  api.fn_evp_pkey_verify = try_load_sym(lib, "EVP_PKEY_verify")
+
+  api.loaded = true
+  g_ossl_api = api
+  Result[Bool, String].ok(true)
+end
+
+@[nogc]
+priv def err_clear() -> Void
+  if g_ossl_api.fn_err_clear_error != nil
+    f = bitcast[@[nogc] Fn() -> Void](g_ossl_api.fn_err_clear_error)
+    f()
+  end
+end
+
+priv def pop_ossl_error(context: String) -> String
+  if g_ossl_api.fn_err_get_error == nil or g_ossl_api.fn_err_error_string_n == nil
+    return context
+  end
+  f_get = bitcast[@[nogc] Fn() -> U64](g_ossl_api.fn_err_get_error)
+  f_str = bitcast[@[nogc] Fn(U64, Ptr[U8], Usize) -> Void](g_ossl_api.fn_err_error_string_n)
+  code = f_get()
+  if code == 0
+    return context
+  end
+  # Drain any remaining queued errors so subsequent calls start clean.
+  while f_get() != 0
+  end
+  buf = StaticArray[U8, 256].zero()
+  f_str(code, buf.as_slice.ptr, 256)
+  detail = String.from_cstr(buf.as_slice.ptr)
+  "#{context}: #{detail}"
+end
+
+priv def alloc_zeros(n: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < n
+    out.push(0)
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+priv def make_param(key: Ptr[U8], data_type: U32, data: Ptr[Void]?, data_size: Usize) -> OsslParam
+  OsslParam.new(key, data_type, data, data_size, 0)
+end
+
+@[nogc]
+priv def make_param_end() -> OsslParam
+  OsslParam.new(nil, 0, nil, 0, 0)
+end
+
+@[nogc]
+priv def free_md(md: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_md_free)
+  f(md)
+end
+
+@[nogc]
+priv def free_md_ctx(ctx: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_md_ctx_free)
+  f(ctx)
+end
+
+@[nogc]
+priv def free_kdf(kdf: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_kdf_free)
+  f(kdf)
+end
+
+@[nogc]
+priv def free_kdf_ctx(ctx: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_kdf_ctx_free)
+  f(ctx)
+end
+
+@[nogc]
+priv def free_cipher(c: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_cipher_free)
+  f(c)
+end
+
+@[nogc]
+priv def free_cipher_ctx(ctx: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_cipher_ctx_free)
+  f(ctx)
+end
+
+@[nogc]
+priv def free_pkey(pkey: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_pkey_free)
+  f(pkey)
+end
+
+@[nogc]
+priv def free_pkey_ctx(ctx: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_pkey_ctx_free)
+  f(ctx)
+end
+
+@[nogc]
+priv def free_pkcs8(p8: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_pkcs8_priv_key_info_free)
+  f(p8)
+end
+
+@[nogc]
+priv def free_signature(sig_alg: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_signature_free)
+  f(sig_alg)
+end
+
+@[nogc]
+priv def free_kem(kem_alg: Ptr[Void]) -> Void
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ossl_api.fn_evp_kem_free)
+  f(kem_alg)
+end
+
+priv def has_pqc_symbols() -> Bool
+  g_ossl_api.fn_evp_signature_fetch != nil and g_ossl_api.fn_evp_signature_free != nil and g_ossl_api.fn_evp_pkey_sign_message_init != nil and g_ossl_api.fn_evp_pkey_sign != nil and g_ossl_api.fn_evp_pkey_verify_message_init != nil and g_ossl_api.fn_evp_pkey_verify != nil and g_ossl_api.fn_evp_kem_fetch != nil and g_ossl_api.fn_evp_kem_free != nil and g_ossl_api.fn_evp_pkey_encapsulate_init != nil and g_ossl_api.fn_evp_pkey_encapsulate != nil and g_ossl_api.fn_evp_pkey_decapsulate_init != nil and g_ossl_api.fn_evp_pkey_decapsulate != nil
+end
+
+# ---------------------------------------------------------------------------
+# Runtime probes & primitives
+# ---------------------------------------------------------------------------
+
+def is_available() -> Bool
+  result.is_ok(ensure_api())
+end
+
+def version_string() -> Result[String, String]
+  _ = ensure_api()?
+  f = bitcast[@[nogc] Fn(I32) -> Ptr[U8]?](g_ossl_api.fn_openssl_version)
+  p = f(openssl_version_text)
+  if p == nil
+    return Result[String, String].err("OpenSSL_version returned null")
+  end
+  Result[String, String].ok(String.from_cstr(p))
+end
+
+def has_pqc() -> Bool
+  if !result.is_ok(ensure_api())
+    return false
+  end
+  if !has_pqc_symbols()
+    return false
+  end
+  err_clear()
+  f_sig = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_signature_fetch)
+  sig_alg = f_sig(nil, "ML-DSA-87", nil)
+  if sig_alg == nil
+    err_clear()
+    return false
+  end
+  free_signature(sig_alg)
+
+  f_kem = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_kem_fetch)
+  kem_alg = f_kem(nil, "ML-KEM-1024", nil)
+  if kem_alg == nil
+    err_clear()
+    return false
+  end
+  free_kem(kem_alg)
+  true
+end
+
+def ct_equal(a: Slice[U8], b: Slice[U8]) -> Result[Bool, String]
+  _ = ensure_api()?
+  if a.len != b.len
+    return Result[Bool, String].ok(false)
+  end
+  if a.len == 0
+    return Result[Bool, String].ok(true)
+  end
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Usize) -> I32](g_ossl_api.fn_crypto_memcmp)
+  Result[Bool, String].ok(f(a.ptr, b.ptr, a.len) == 0)
+end
+
+def rand_bytes(n: Usize) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  if n == 0
+    return Result[Array[U8], String].ok(Array[U8].new())
+  end
+  if n > max_openssl_i32_len
+    return Result[Array[U8], String].err("rand_bytes length exceeds OpenSSL limit")
+  end
+  out = alloc_zeros(n)
+  err_clear()
+  f = bitcast[@[nogc] Fn(Ptr[U8], I32) -> I32](g_ossl_api.fn_rand_bytes)
+  rc = f(out.as_slice.ptr, n.to_i32)
+  if rc != 1
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("RAND_bytes failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+# ---------------------------------------------------------------------------
+# Message digests (EVP_MD_fetch + EVP_MD_CTX)
+# ---------------------------------------------------------------------------
+
+priv def evp_digest_named(alg_name: String, expected_len: Usize, data: Slice[U8]) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  err_clear()
+  f_fetch = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_md_fetch)
+  md = f_fetch(nil, alg_name.cstr, nil)
+  if md == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_MD_fetch(#{alg_name}) failed"))
+  end
+  defer free_md(md)
+
+  f_ctx_new = bitcast[@[nogc] Fn() -> Ptr[Void]?](g_ossl_api.fn_evp_md_ctx_new)
+  ctx = f_ctx_new()
+  if ctx == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_MD_CTX_new failed"))
+  end
+  defer free_md_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_digest_init_ex2)
+  if f_init(ctx, md, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_DigestInit_ex2(#{alg_name}) failed"))
+  end
+
+  if data.len > 0
+    f_upd = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Usize) -> I32](g_ossl_api.fn_evp_digest_update)
+    if f_upd(ctx, data.ptr, data.len) != 1
+      return Result[Array[U8], String].err(pop_ossl_error("EVP_DigestUpdate(#{alg_name}) failed"))
+    end
+  end
+
+  out = alloc_zeros(expected_len)
+  out_len: U32 = 0
+  f_fin = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[U32]) -> I32](g_ossl_api.fn_evp_digest_final_ex)
+  if f_fin(ctx, out.as_slice.ptr, &out_len) != 1 or out_len.to_usize != expected_len
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_DigestFinal_ex(#{alg_name}) failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def sha256(data: Slice[U8]) -> Result[Array[U8], String]
+  evp_digest_named("SHA256", 32, data)
+end
+
+def sha384(data: Slice[U8]) -> Result[Array[U8], String]
+  evp_digest_named("SHA384", 48, data)
+end
+
+def sha512(data: Slice[U8]) -> Result[Array[U8], String]
+  evp_digest_named("SHA512", 64, data)
+end
+
+def sha3_256(data: Slice[U8]) -> Result[Array[U8], String]
+  evp_digest_named("SHA3-256", 32, data)
+end
+
+def sha3_512(data: Slice[U8]) -> Result[Array[U8], String]
+  evp_digest_named("SHA3-512", 64, data)
+end
+
+# ---------------------------------------------------------------------------
+# MAC & KDFs
+# ---------------------------------------------------------------------------
+
+priv def hmac_named(alg_name: String, expected_len: Usize, key: Slice[U8], data: Slice[U8]) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  if key.len > max_openssl_i32_len
+    return Result[Array[U8], String].err("HMAC key exceeds OpenSSL length limit")
+  end
+  err_clear()
+  f_fetch = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_md_fetch)
+  md = f_fetch(nil, alg_name.cstr, nil)
+  if md == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_MD_fetch(#{alg_name}) failed"))
+  end
+  defer free_md(md)
+
+  dummy_key: U8 = 0
+  key_ptr = &dummy_key
+  if key.len > 0
+    key_ptr = key.ptr
+  end
+  dummy_data: U8 = 0
+  data_ptr = &dummy_data
+  if data.len > 0
+    data_ptr = data.ptr
+  end
+
+  out = alloc_zeros(expected_len)
+  out_len: U32 = 0
+  f_hmac = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, Ptr[U8], Usize, Ptr[U8], Ptr[U32]) -> Ptr[U8]?](g_ossl_api.fn_hmac)
+  ret = f_hmac(md, key_ptr, key.len.to_i32, data_ptr, data.len, out.as_slice.ptr, &out_len)
+  if ret == nil or out_len.to_usize != expected_len
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("HMAC(#{alg_name}) failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def hmac_sha256(key: Slice[U8], data: Slice[U8]) -> Result[Array[U8], String]
+  hmac_named("SHA256", 32, key, data)
+end
+
+def hmac_sha384(key: Slice[U8], data: Slice[U8]) -> Result[Array[U8], String]
+  hmac_named("SHA384", 48, key, data)
+end
+
+def hmac_sha512(key: Slice[U8], data: Slice[U8]) -> Result[Array[U8], String]
+  hmac_named("SHA512", 64, key, data)
+end
+
+priv def pbkdf2_named(alg_name: String, password: Slice[U8], salt: Slice[U8], iterations: U32, out_len: Usize) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  if iterations == 0 or iterations.to_usize > max_openssl_i32_len
+    return Result[Array[U8], String].err("PBKDF2 iteration count out of range")
+  end
+  if password.len > max_openssl_i32_len or salt.len > max_openssl_i32_len or out_len > max_openssl_i32_len
+    return Result[Array[U8], String].err("PBKDF2 buffer length exceeds OpenSSL limit")
+  end
+  if out_len == 0
+    return Result[Array[U8], String].ok(Array[U8].new())
+  end
+  err_clear()
+  f_fetch = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_md_fetch)
+  md = f_fetch(nil, alg_name.cstr, nil)
+  if md == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_MD_fetch(#{alg_name}) failed"))
+  end
+  defer free_md(md)
+
+  dummy_pass: U8 = 0
+  pass_ptr = &dummy_pass
+  if password.len > 0
+    pass_ptr = password.ptr
+  end
+  dummy_salt: U8 = 0
+  salt_ptr = &dummy_salt
+  if salt.len > 0
+    salt_ptr = salt.ptr
+  end
+
+  out = alloc_zeros(out_len)
+  f_pbkdf2 = bitcast[@[nogc] Fn(Ptr[U8], I32, Ptr[U8], I32, I32, Ptr[Void], I32, Ptr[U8]) -> I32](g_ossl_api.fn_pbkdf2_hmac)
+  rc = f_pbkdf2(pass_ptr, password.len.to_i32, salt_ptr, salt.len.to_i32, iterations.to_i32, md, out_len.to_i32, out.as_slice.ptr)
+  if rc != 1
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("PKCS5_PBKDF2_HMAC(#{alg_name}) failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def pbkdf2_hmac_sha256(password: Slice[U8], salt: Slice[U8], iterations: U32, out_len: Usize) -> Result[Array[U8], String]
+  pbkdf2_named("SHA256", password, salt, iterations, out_len)
+end
+
+def pbkdf2_hmac_sha512(password: Slice[U8], salt: Slice[U8], iterations: U32, out_len: Usize) -> Result[Array[U8], String]
+  pbkdf2_named("SHA512", password, salt, iterations, out_len)
+end
+
+priv def hkdf_named(alg_name: String, hash_len: Usize, salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], out_len: Usize) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  max_out = 255 * hash_len
+  if out_len > max_out
+    return Result[Array[U8], String].err("HKDF output length exceeds RFC 5869 maximum")
+  end
+  if info.len > hkdf_max_info_len
+    return Result[Array[U8], String].err("HKDF info length exceeds OpenSSL 1024-byte limit")
+  end
+  if out_len == 0
+    return Result[Array[U8], String].ok(Array[U8].new())
+  end
+
+  err_clear()
+  f_fetch = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_kdf_fetch)
+  kdf = f_fetch(nil, "HKDF", nil)
+  if kdf == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_KDF_fetch(HKDF) failed"))
+  end
+  defer free_kdf(kdf)
+
+  f_ctx_new = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[Void]?](g_ossl_api.fn_evp_kdf_ctx_new)
+  ctx = f_ctx_new(kdf)
+  if ctx == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_KDF_CTX_new(HKDF) failed"))
+  end
+  defer free_kdf_ctx(ctx)
+
+  dummy_salt: U8 = 0
+  salt_ptr = &dummy_salt
+  if salt.len > 0
+    salt_ptr = salt.ptr
+  end
+  dummy_ikm: U8 = 0
+  ikm_ptr = &dummy_ikm
+  if ikm.len > 0
+    ikm_ptr = ikm.ptr
+  end
+  dummy_info: U8 = 0
+  info_ptr = &dummy_info
+  if info.len > 0
+    info_ptr = info.ptr
+  end
+
+  params: StaticArray[OsslParam, 5] = [
+    make_param("digest", ossl_param_utf8_string, bitcast[Ptr[Void]?](alg_name.cstr), alg_name.len),
+    make_param("key", ossl_param_octet_string, bitcast[Ptr[Void]?](ikm_ptr), ikm.len),
+    make_param("salt", ossl_param_octet_string, bitcast[Ptr[Void]?](salt_ptr), salt.len),
+    make_param("info", ossl_param_octet_string, bitcast[Ptr[Void]?](info_ptr), info.len),
+    make_param_end()
+  ]
+
+  out = alloc_zeros(out_len)
+  f_derive = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Usize, Ptr[OsslParam]) -> I32](g_ossl_api.fn_evp_kdf_derive)
+  rc = f_derive(ctx, out.as_slice.ptr, out_len, params.as_slice.ptr)
+  if rc != 1
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_KDF_derive(HKDF-#{alg_name}) failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def hkdf_sha256(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], out_len: Usize) -> Result[Array[U8], String]
+  hkdf_named("SHA256", 32, salt, ikm, info, out_len)
+end
+
+def hkdf_sha384(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], out_len: Usize) -> Result[Array[U8], String]
+  hkdf_named("SHA384", 48, salt, ikm, info, out_len)
+end
+
+# ---------------------------------------------------------------------------
+# AEAD: AES-256-GCM (32-byte key, 12-byte nonce, 16-byte tag)
+# ---------------------------------------------------------------------------
+
+def aes256_gcm_encrypt(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], plaintext: Slice[U8]) -> Result[AesGcmSealed, String]
+  _ = ensure_api()?
+  if key.len != aes256_key_len
+    return Result[AesGcmSealed, String].err("AES-256-GCM key must be 32 bytes")
+  end
+  if nonce.len != gcm_nonce_len
+    return Result[AesGcmSealed, String].err("AES-256-GCM nonce must be 12 bytes")
+  end
+  if aad.len > max_openssl_i32_len or plaintext.len > max_openssl_i32_len
+    return Result[AesGcmSealed, String].err("AES-256-GCM input exceeds OpenSSL length limit")
+  end
+
+  err_clear()
+  f_fetch = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_cipher_fetch)
+  cipher = f_fetch(nil, "AES-256-GCM", nil)
+  if cipher == nil
+    return Result[AesGcmSealed, String].err(pop_ossl_error("EVP_CIPHER_fetch(AES-256-GCM) failed"))
+  end
+  defer free_cipher(cipher)
+
+  f_ctx_new = bitcast[@[nogc] Fn() -> Ptr[Void]?](g_ossl_api.fn_evp_cipher_ctx_new)
+  ctx = f_ctx_new()
+  if ctx == nil
+    return Result[AesGcmSealed, String].err(pop_ossl_error("EVP_CIPHER_CTX_new failed"))
+  end
+  defer free_cipher_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void]?, Ptr[U8]?, Ptr[U8]?, Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_encrypt_init_ex2)
+  f_ctrl = bitcast[@[nogc] Fn(Ptr[Void], I32, I32, Ptr[Void]?) -> I32](g_ossl_api.fn_evp_cipher_ctx_ctrl)
+  f_upd = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]?, Ptr[I32], Ptr[U8], I32) -> I32](g_ossl_api.fn_evp_encrypt_update)
+  f_fin = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[I32]) -> I32](g_ossl_api.fn_evp_encrypt_final_ex)
+
+  if f_init(ctx, cipher, nil, nil, nil) != 1
+    return Result[AesGcmSealed, String].err(pop_ossl_error("EVP_EncryptInit_ex2 failed"))
+  end
+  if f_ctrl(ctx, evp_ctrl_gcm_set_ivlen, gcm_nonce_len.to_i32, nil) != 1
+    return Result[AesGcmSealed, String].err(pop_ossl_error("AES-256-GCM set IV length failed"))
+  end
+  if f_init(ctx, nil, key.ptr, nonce.ptr, nil) != 1
+    return Result[AesGcmSealed, String].err(pop_ossl_error("AES-256-GCM key/nonce init failed"))
+  end
+
+  outl: I32 = 0
+  if aad.len > 0
+    if f_upd(ctx, nil, &outl, aad.ptr, aad.len.to_i32) != 1
+      return Result[AesGcmSealed, String].err(pop_ossl_error("AES-256-GCM AAD update failed"))
+    end
+  end
+
+  ct = alloc_zeros(plaintext.len)
+  total: Usize = 0
+  if plaintext.len > 0
+    outl = 0
+    if f_upd(ctx, ct.as_slice.ptr, &outl, plaintext.ptr, plaintext.len.to_i32) != 1 or outl < 0
+      secure_zero(ct.as_slice)
+      return Result[AesGcmSealed, String].err(pop_ossl_error("AES-256-GCM encrypt update failed"))
+    end
+    total = outl.to_usize
+  end
+
+  final_buf = StaticArray[U8, 16].zero()
+  defer secure_zero(final_buf.as_slice)
+  final_outl: I32 = 0
+  if f_fin(ctx, final_buf.as_slice.ptr, &final_outl) != 1 or final_outl != 0 or total != plaintext.len
+    secure_zero(ct.as_slice)
+    return Result[AesGcmSealed, String].err(pop_ossl_error("AES-256-GCM encrypt final failed"))
+  end
+
+  tag = StaticArray[U8, 16].zero()
+  if f_ctrl(ctx, evp_ctrl_gcm_get_tag, gcm_tag_len.to_i32, bitcast[Ptr[Void]?](tag.as_slice.ptr)) != 1
+    secure_zero(ct.as_slice)
+    secure_zero(tag.as_slice)
+    return Result[AesGcmSealed, String].err(pop_ossl_error("AES-256-GCM get tag failed"))
+  end
+
+  Result[AesGcmSealed, String].ok(AesGcmSealed.new(ct, tag))
+end
+
+def aes256_gcm_decrypt(key: Slice[U8], nonce: Slice[U8], aad: Slice[U8], ciphertext: Slice[U8], tag: Slice[U8]) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  if key.len != aes256_key_len
+    return Result[Array[U8], String].err("AES-256-GCM key must be 32 bytes")
+  end
+  if nonce.len != gcm_nonce_len
+    return Result[Array[U8], String].err("AES-256-GCM nonce must be 12 bytes")
+  end
+  if tag.len != gcm_tag_len
+    return Result[Array[U8], String].err("AES-256-GCM tag must be 16 bytes")
+  end
+  if aad.len > max_openssl_i32_len or ciphertext.len > max_openssl_i32_len
+    return Result[Array[U8], String].err("AES-256-GCM input exceeds OpenSSL length limit")
+  end
+
+  err_clear()
+  f_fetch = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_cipher_fetch)
+  cipher = f_fetch(nil, "AES-256-GCM", nil)
+  if cipher == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_CIPHER_fetch(AES-256-GCM) failed"))
+  end
+  defer free_cipher(cipher)
+
+  f_ctx_new = bitcast[@[nogc] Fn() -> Ptr[Void]?](g_ossl_api.fn_evp_cipher_ctx_new)
+  ctx = f_ctx_new()
+  if ctx == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_CIPHER_CTX_new failed"))
+  end
+  defer free_cipher_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void]?, Ptr[U8]?, Ptr[U8]?, Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_decrypt_init_ex2)
+  f_ctrl = bitcast[@[nogc] Fn(Ptr[Void], I32, I32, Ptr[Void]?) -> I32](g_ossl_api.fn_evp_cipher_ctx_ctrl)
+  f_upd = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]?, Ptr[I32], Ptr[U8], I32) -> I32](g_ossl_api.fn_evp_decrypt_update)
+  f_fin = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[I32]) -> I32](g_ossl_api.fn_evp_decrypt_final_ex)
+
+  if f_init(ctx, cipher, nil, nil, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_DecryptInit_ex2 failed"))
+  end
+  if f_ctrl(ctx, evp_ctrl_gcm_set_ivlen, gcm_nonce_len.to_i32, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("AES-256-GCM set IV length failed"))
+  end
+  if f_init(ctx, nil, key.ptr, nonce.ptr, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("AES-256-GCM key/nonce init failed"))
+  end
+
+  outl: I32 = 0
+  if aad.len > 0
+    if f_upd(ctx, nil, &outl, aad.ptr, aad.len.to_i32) != 1
+      return Result[Array[U8], String].err(pop_ossl_error("AES-256-GCM AAD update failed"))
+    end
+  end
+
+  pt = alloc_zeros(ciphertext.len)
+  total: Usize = 0
+  if ciphertext.len > 0
+    outl = 0
+    if f_upd(ctx, pt.as_slice.ptr, &outl, ciphertext.ptr, ciphertext.len.to_i32) != 1 or outl < 0
+      secure_zero(pt.as_slice)
+      return Result[Array[U8], String].err(pop_ossl_error("AES-256-GCM decrypt update failed"))
+    end
+    total = outl.to_usize
+  end
+
+  tag_copy = StaticArray[U8, 16].zero()
+  defer secure_zero(tag_copy.as_slice)
+  ti: Usize = 0
+  while ti < gcm_tag_len
+    tag_copy[ti] = tag[ti]
+    ti += 1
+  end
+  if f_ctrl(ctx, evp_ctrl_gcm_set_tag, gcm_tag_len.to_i32, bitcast[Ptr[Void]?](tag_copy.as_slice.ptr)) != 1
+    secure_zero(pt.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("AES-256-GCM set tag failed"))
+  end
+
+  final_buf = StaticArray[U8, 16].zero()
+  defer secure_zero(final_buf.as_slice)
+  final_outl: I32 = 0
+  rc = f_fin(ctx, final_buf.as_slice.ptr, &final_outl)
+  if rc != 1 or final_outl != 0 or total != ciphertext.len
+    secure_zero(pt.as_slice)
+    return Result[Array[U8], String].err("AES-256-GCM authentication failed")
+  end
+
+  Result[Array[U8], String].ok(pt)
+end
+
+# ---------------------------------------------------------------------------
+# Internal EVP_PKEY helpers
+# ---------------------------------------------------------------------------
+
+priv def generate_pkey_by_name(alg_name: String, group_name: String?) -> Result[Ptr[Void], String]
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_ctx_new_from_name)
+  ctx = f_new(nil, alg_name.cstr, nil)
+  if ctx == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_CTX_new_from_name(#{alg_name}) failed"))
+  end
+  defer free_pkey_ctx(ctx)
+
+  f_kg_init = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_ossl_api.fn_evp_pkey_keygen_init)
+  if f_kg_init(ctx) != 1
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_keygen_init(#{alg_name}) failed"))
+  end
+
+  if group_name != nil
+    g = group_name
+    params: StaticArray[OsslParam, 2] = [
+      make_param("group", ossl_param_utf8_string, bitcast[Ptr[Void]?](g.cstr), g.len),
+      make_param_end()
+    ]
+    f_setp = bitcast[@[nogc] Fn(Ptr[Void], Ptr[OsslParam]) -> I32](g_ossl_api.fn_evp_pkey_ctx_set_params)
+    if f_setp(ctx, params.as_slice.ptr) != 1
+      return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_CTX_set_params(group=#{g}) failed"))
+    end
+  end
+
+  pkey_out: Ptr[Void]? = nil
+  f_kg = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> I32](g_ossl_api.fn_evp_pkey_keygen)
+  rc = f_kg(ctx, &pkey_out)
+  p = pkey_out
+  if rc != 1 or p == nil
+    if p != nil
+      free_pkey(p)
+    end
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_keygen(#{alg_name}) failed"))
+  end
+  Result[Ptr[Void], String].ok(p)
+end
+
+priv def import_pkey_octet_param(alg_name: String, param_name: String, key_bytes: Slice[U8], selection: I32) -> Result[Ptr[Void], String]
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_ctx_new_from_name)
+  ctx = f_new(nil, alg_name.cstr, nil)
+  if ctx == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_CTX_new_from_name(#{alg_name}) failed"))
+  end
+  defer free_pkey_ctx(ctx)
+
+  f_fd_init = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_ossl_api.fn_evp_pkey_fromdata_init)
+  if f_fd_init(ctx) != 1
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_fromdata_init(#{alg_name}) failed"))
+  end
+
+  params: StaticArray[OsslParam, 2] = [
+    make_param(param_name.cstr, ossl_param_octet_string, bitcast[Ptr[Void]?](key_bytes.ptr), key_bytes.len),
+    make_param_end()
+  ]
+  pkey_out: Ptr[Void]? = nil
+  f_fd = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Ptr[Void]?], I32, Ptr[OsslParam]) -> I32](g_ossl_api.fn_evp_pkey_fromdata)
+  rc = f_fd(ctx, &pkey_out, selection, params.as_slice.ptr)
+  p = pkey_out
+  if rc != 1 or p == nil
+    if p != nil
+      free_pkey(p)
+    end
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKEY_fromdata(#{alg_name}) failed"))
+  end
+  Result[Ptr[Void], String].ok(p)
+end
+
+priv def get_pkey_octet_param(pkey: Ptr[Void], param_name: String, expected_len: Usize) -> Result[Array[U8], String]
+  out = alloc_zeros(expected_len)
+  out_sz: Usize = 0
+  f_get = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[U8], Usize, Ptr[Usize]) -> I32](g_ossl_api.fn_evp_pkey_get_octet_string_param)
+  if f_get(pkey, param_name.cstr, out.as_slice.ptr, expected_len, &out_sz) != 1 or out_sz != expected_len
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_get_octet_string_param(#{param_name}) failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+priv def verify_p384_group(pkey: Ptr[Void]) -> Result[Bool, String]
+  buf = StaticArray[U8, 64].zero()
+  out_sz: Usize = 0
+  f_get = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[U8], Usize, Ptr[Usize]) -> I32](g_ossl_api.fn_evp_pkey_get_utf8_string_param)
+  if f_get(pkey, "group", buf.as_slice.ptr, 64, &out_sz) != 1 or out_sz == 0
+    return Result[Bool, String].err(pop_ossl_error("failed to read EC group name"))
+  end
+  group = String.from_cstr(buf.as_slice.ptr)
+  if group != "P-384" and group != "secp384r1"
+    return Result[Bool, String].err("expected P-384/secp384r1 key, got '#{group}'")
+  end
+  Result[Bool, String].ok(true)
+end
+
+priv def encode_spki_der(pkey: Ptr[Void]) -> Result[Array[U8], String]
+  f_i2d = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Ptr[U8]?]?) -> I32](g_ossl_api.fn_i2d_pubkey)
+  need = f_i2d(pkey, nil)
+  if need <= 0
+    return Result[Array[U8], String].err(pop_ossl_error("i2d_PUBKEY size failed"))
+  end
+  out = alloc_zeros(need.to_usize)
+  cur: Ptr[U8]? = out.as_slice.ptr
+  written = f_i2d(pkey, &cur)
+  if written != need
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("i2d_PUBKEY encode failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+priv def decode_spki_der(der: Slice[U8]) -> Result[Ptr[Void], String]
+  if der.len == 0 or der.len > max_openssl_i32_len
+    return Result[Ptr[Void], String].err("invalid SPKI DER public key length")
+  end
+  err_clear()
+  cur = der.ptr
+  pkey: Ptr[Void]? = nil
+  if Target.os == "windows"
+    f_d2i_w = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Ptr[U8]], I32) -> Ptr[Void]?](g_ossl_api.fn_d2i_pubkey)
+    pkey = f_d2i_w(nil, &cur, der.len.to_i32)
+  else
+    f_d2i_p = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Ptr[U8]], Isize) -> Ptr[Void]?](g_ossl_api.fn_d2i_pubkey)
+    pkey = f_d2i_p(nil, &cur, der.len.to_isize)
+  end
+  if pkey == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("d2i_PUBKEY failed"))
+  end
+  if cur != &der.ptr[der.len]
+    free_pkey(pkey)
+    return Result[Ptr[Void], String].err("SPKI DER public key contains trailing bytes")
+  end
+  Result[Ptr[Void], String].ok(pkey)
+end
+
+priv def encode_pkcs8_der(pkey: Ptr[Void]) -> Result[Array[U8], String]
+  f_to_p8 = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey2pkcs8)
+  p8 = f_to_p8(pkey)
+  if p8 == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY2PKCS8 failed"))
+  end
+  defer free_pkcs8(p8)
+
+  f_i2d = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Ptr[U8]?]?) -> I32](g_ossl_api.fn_i2d_pkcs8_priv_key_info)
+  need = f_i2d(p8, nil)
+  if need <= 0
+    return Result[Array[U8], String].err(pop_ossl_error("i2d_PKCS8_PRIV_KEY_INFO size failed"))
+  end
+  out = alloc_zeros(need.to_usize)
+  cur: Ptr[U8]? = out.as_slice.ptr
+  written = f_i2d(p8, &cur)
+  if written != need
+    secure_zero(out.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("i2d_PKCS8_PRIV_KEY_INFO encode failed"))
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+priv def decode_pkcs8_der(der: Slice[U8]) -> Result[Ptr[Void], String]
+  if der.len == 0 or der.len > max_openssl_i32_len
+    return Result[Ptr[Void], String].err("invalid PKCS#8 DER private key length")
+  end
+  err_clear()
+  cur = der.ptr
+  p8: Ptr[Void]? = nil
+  if Target.os == "windows"
+    f_d2i_w = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Ptr[U8]], I32) -> Ptr[Void]?](g_ossl_api.fn_d2i_pkcs8_priv_key_info)
+    p8 = f_d2i_w(nil, &cur, der.len.to_i32)
+  else
+    f_d2i_p = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Ptr[U8]], Isize) -> Ptr[Void]?](g_ossl_api.fn_d2i_pkcs8_priv_key_info)
+    p8 = f_d2i_p(nil, &cur, der.len.to_isize)
+  end
+  if p8 == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("d2i_PKCS8_PRIV_KEY_INFO failed"))
+  end
+  defer free_pkcs8(p8)
+
+  if cur != &der.ptr[der.len]
+    return Result[Ptr[Void], String].err("PKCS#8 DER private key contains trailing bytes")
+  end
+
+  f_to_pkey = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[Void]?](g_ossl_api.fn_evp_pkcs82pkey)
+  pkey = f_to_pkey(p8)
+  if pkey == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("EVP_PKCS82PKEY failed"))
+  end
+  Result[Ptr[Void], String].ok(pkey)
+end
+
+priv def digest_sign_oneshot(pkey: Ptr[Void], md_name: String?, message: Slice[U8], fixed_sig_len: Usize) -> Result[Array[U8], String]
+  err_clear()
+  f_ctx_new = bitcast[@[nogc] Fn() -> Ptr[Void]?](g_ossl_api.fn_evp_md_ctx_new)
+  ctx = f_ctx_new()
+  if ctx == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_MD_CTX_new failed"))
+  end
+  defer free_md_ctx(ctx)
+
+  md_ptr: Ptr[U8]? = nil
+  if md_name != nil
+    m = md_name
+    md_ptr = m.cstr
+  end
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void]?, Ptr[U8]?, Ptr[Void]?, Ptr[U8]?, Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_digest_sign_init_ex)
+  if f_init(ctx, nil, md_ptr, nil, nil, pkey, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_DigestSignInit_ex failed"))
+  end
+
+  dummy_msg: U8 = 0
+  msg_ptr = &dummy_msg
+  if message.len > 0
+    msg_ptr = message.ptr
+  end
+
+  f_sign = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]?, Ptr[Usize], Ptr[U8], Usize) -> I32](g_ossl_api.fn_evp_digest_sign)
+  sig_cap = fixed_sig_len
+  if sig_cap == 0
+    if f_sign(ctx, nil, &sig_cap, msg_ptr, message.len) != 1 or sig_cap == 0
+      return Result[Array[U8], String].err(pop_ossl_error("EVP_DigestSign size query failed"))
+    end
+  end
+
+  sig = alloc_zeros(sig_cap)
+  sig_len = sig_cap
+  if f_sign(ctx, sig.as_slice.ptr, &sig_len, msg_ptr, message.len) != 1
+    secure_zero(sig.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_DigestSign failed"))
+  end
+  if fixed_sig_len > 0 and sig_len != fixed_sig_len
+    secure_zero(sig.as_slice)
+    return Result[Array[U8], String].err("unexpected signature length")
+  end
+  if sig_len < sig.len
+    trimmed = alloc_zeros(sig_len)
+    i: Usize = 0
+    while i < sig_len
+      trimmed[i] = sig[i]
+      i += 1
+    end
+    secure_zero(sig.as_slice)
+    return Result[Array[U8], String].ok(trimmed)
+  end
+  Result[Array[U8], String].ok(sig)
+end
+
+priv def digest_verify_oneshot(pkey: Ptr[Void], md_name: String?, message: Slice[U8], signature: Slice[U8]) -> Result[Bool, String]
+  if signature.len == 0
+    return Result[Bool, String].ok(false)
+  end
+  err_clear()
+  f_ctx_new = bitcast[@[nogc] Fn() -> Ptr[Void]?](g_ossl_api.fn_evp_md_ctx_new)
+  ctx = f_ctx_new()
+  if ctx == nil
+    return Result[Bool, String].err(pop_ossl_error("EVP_MD_CTX_new failed"))
+  end
+  defer free_md_ctx(ctx)
+
+  md_ptr: Ptr[U8]? = nil
+  if md_name != nil
+    m = md_name
+    md_ptr = m.cstr
+  end
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void]?, Ptr[U8]?, Ptr[Void]?, Ptr[U8]?, Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_digest_verify_init_ex)
+  if f_init(ctx, nil, md_ptr, nil, nil, pkey, nil) != 1
+    return Result[Bool, String].err(pop_ossl_error("EVP_DigestVerifyInit_ex failed"))
+  end
+
+  dummy_msg: U8 = 0
+  msg_ptr = &dummy_msg
+  if message.len > 0
+    msg_ptr = message.ptr
+  end
+
+  f_ver = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Usize, Ptr[U8], Usize) -> I32](g_ossl_api.fn_evp_digest_verify)
+  rc = f_ver(ctx, signature.ptr, signature.len, msg_ptr, message.len)
+  if rc == 1
+    return Result[Bool, String].ok(true)
+  end
+  if rc == 0
+    err_clear()
+    return Result[Bool, String].ok(false)
+  end
+  Result[Bool, String].err(pop_ossl_error("EVP_DigestVerify failed"))
+end
+
+# ---------------------------------------------------------------------------
+# Ed25519 (raw 32-byte keys, 64-byte signatures)
+# ---------------------------------------------------------------------------
+
+def ed25519_keygen() -> Result[KeyPair, String]
+  _ = ensure_api()?
+  pkey = generate_pkey_by_name("ED25519", nil)?
+  defer free_pkey(pkey)
+
+  pub = alloc_zeros(ed25519_key_len)
+  pub_len: Usize = ed25519_key_len
+  f_get_pub = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Usize]) -> I32](g_ossl_api.fn_evp_pkey_get_raw_public_key)
+  if f_get_pub(pkey, pub.as_slice.ptr, &pub_len) != 1 or pub_len != ed25519_key_len
+    return Result[KeyPair, String].err(pop_ossl_error("Ed25519 get public key failed"))
+  end
+
+  priv = alloc_zeros(ed25519_key_len)
+  priv_len: Usize = ed25519_key_len
+  f_get_priv = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Usize]) -> I32](g_ossl_api.fn_evp_pkey_get_raw_private_key)
+  if f_get_priv(pkey, priv.as_slice.ptr, &priv_len) != 1 or priv_len != ed25519_key_len
+    secure_zero(priv.as_slice)
+    return Result[KeyPair, String].err(pop_ossl_error("Ed25519 get private key failed"))
+  end
+
+  Result[KeyPair, String].ok(KeyPair.new(pub, priv))
+end
+
+def ed25519_sign(private_key: Slice[U8], message: Slice[U8]) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  if private_key.len != ed25519_key_len
+    return Result[Array[U8], String].err("Ed25519 private key must be 32 bytes")
+  end
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?, Ptr[U8], Usize) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_new_raw_private_key_ex)
+  pkey = f_new(nil, "ED25519", nil, private_key.ptr, private_key.len)
+  if pkey == nil
+    return Result[Array[U8], String].err(pop_ossl_error("Ed25519 import private key failed"))
+  end
+  defer free_pkey(pkey)
+  digest_sign_oneshot(pkey, nil, message, ed25519_sig_len)
+end
+
+def ed25519_verify(public_key: Slice[U8], message: Slice[U8], signature: Slice[U8]) -> Result[Bool, String]
+  _ = ensure_api()?
+  if public_key.len != ed25519_key_len
+    return Result[Bool, String].err("Ed25519 public key must be 32 bytes")
+  end
+  if signature.len != ed25519_sig_len
+    return Result[Bool, String].ok(false)
+  end
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?, Ptr[U8], Usize) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_new_raw_public_key_ex)
+  pkey = f_new(nil, "ED25519", nil, public_key.ptr, public_key.len)
+  if pkey == nil
+    return Result[Bool, String].err(pop_ossl_error("Ed25519 import public key failed"))
+  end
+  defer free_pkey(pkey)
+  digest_verify_oneshot(pkey, nil, message, signature)
+end
+
+# ---------------------------------------------------------------------------
+# P-384 / secp384r1 (SPKI DER public key, PKCS#8 DER private key, SHA-384)
+# ---------------------------------------------------------------------------
+
+def p384_keygen() -> Result[KeyPair, String]
+  _ = ensure_api()?
+  pkey = generate_pkey_by_name("EC", "P-384")?
+  defer free_pkey(pkey)
+
+  pub = encode_spki_der(pkey)?
+  priv = encode_pkcs8_der(pkey)?
+  Result[KeyPair, String].ok(KeyPair.new(pub, priv))
+end
+
+def p384_sign(private_key: Slice[U8], message: Slice[U8]) -> Result[Array[U8], String]
+  _ = ensure_api()?
+  pkey = decode_pkcs8_der(private_key)?
+  defer free_pkey(pkey)
+  _ = verify_p384_group(pkey)?
+  digest_sign_oneshot(pkey, "SHA384", message, 0)
+end
+
+def p384_verify(public_key: Slice[U8], message: Slice[U8], signature: Slice[U8]) -> Result[Bool, String]
+  _ = ensure_api()?
+  pkey = decode_spki_der(public_key)?
+  defer free_pkey(pkey)
+  _ = verify_p384_group(pkey)?
+  digest_verify_oneshot(pkey, "SHA384", message, signature)
+end
+
+# ---------------------------------------------------------------------------
+# Post-quantum cryptography (OpenSSL 3.5+): ML-DSA-87 & ML-KEM-1024
+# ---------------------------------------------------------------------------
+
+priv def require_pqc_mldsa87() -> Result[Ptr[Void], String]
+  _ = ensure_api()?
+  if !has_pqc_symbols()
+    return Result[Ptr[Void], String].err("ML-DSA-87 requires OpenSSL 3.5+ with PQC signature APIs")
+  end
+  err_clear()
+  f_sig = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_signature_fetch)
+  sig_alg = f_sig(nil, "ML-DSA-87", nil)
+  if sig_alg == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("ML-DSA-87 is not available in the loaded OpenSSL library"))
+  end
+  Result[Ptr[Void], String].ok(sig_alg)
+end
+
+priv def require_pqc_mlkem1024() -> Result[Ptr[Void], String]
+  _ = ensure_api()?
+  if !has_pqc_symbols()
+    return Result[Ptr[Void], String].err("ML-KEM-1024 requires OpenSSL 3.5+ with PQC KEM APIs")
+  end
+  err_clear()
+  f_kem = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_kem_fetch)
+  kem_alg = f_kem(nil, "ML-KEM-1024", nil)
+  if kem_alg == nil
+    return Result[Ptr[Void], String].err(pop_ossl_error("ML-KEM-1024 is not available in the loaded OpenSSL library"))
+  end
+  Result[Ptr[Void], String].ok(kem_alg)
+end
+
+def mldsa87_keygen() -> Result[KeyPair, String]
+  sig_alg = require_pqc_mldsa87()?
+  defer free_signature(sig_alg)
+
+  pkey = generate_pkey_by_name("ML-DSA-87", nil)?
+  defer free_pkey(pkey)
+
+  pub = get_pkey_octet_param(pkey, "pub", mldsa87_pub_len)?
+  priv = get_pkey_octet_param(pkey, "priv", mldsa87_priv_len)?
+  Result[KeyPair, String].ok(KeyPair.new(pub, priv))
+end
+
+def mldsa87_sign(private_key: Slice[U8], message: Slice[U8]) -> Result[Array[U8], String]
+  sig_alg = require_pqc_mldsa87()?
+  defer free_signature(sig_alg)
+
+  if private_key.len != mldsa87_priv_len
+    return Result[Array[U8], String].err("ML-DSA-87 private key must be 4896 bytes")
+  end
+  pkey = import_pkey_octet_param("ML-DSA-87", "priv", private_key, evp_pkey_private_key)?
+  defer free_pkey(pkey)
+
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Void], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_ctx_new_from_pkey)
+  ctx = f_new(nil, pkey, nil)
+  if ctx == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_CTX_new_from_pkey(ML-DSA-87) failed"))
+  end
+  defer free_pkey_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_pkey_sign_message_init)
+  if f_init(ctx, sig_alg, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_sign_message_init(ML-DSA-87) failed"))
+  end
+
+  dummy_msg: U8 = 0
+  msg_ptr = &dummy_msg
+  if message.len > 0
+    msg_ptr = message.ptr
+  end
+
+  sig = alloc_zeros(mldsa87_sig_len)
+  sig_len: Usize = mldsa87_sig_len
+  f_sign = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Usize], Ptr[U8], Usize) -> I32](g_ossl_api.fn_evp_pkey_sign)
+  if f_sign(ctx, sig.as_slice.ptr, &sig_len, msg_ptr, message.len) != 1 or sig_len != mldsa87_sig_len
+    secure_zero(sig.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_sign(ML-DSA-87) failed"))
+  end
+  Result[Array[U8], String].ok(sig)
+end
+
+def mldsa87_verify(public_key: Slice[U8], message: Slice[U8], signature: Slice[U8]) -> Result[Bool, String]
+  sig_alg = require_pqc_mldsa87()?
+  defer free_signature(sig_alg)
+
+  if public_key.len != mldsa87_pub_len
+    return Result[Bool, String].err("ML-DSA-87 public key must be 2592 bytes")
+  end
+  if signature.len != mldsa87_sig_len
+    return Result[Bool, String].ok(false)
+  end
+  pkey = import_pkey_octet_param("ML-DSA-87", "pub", public_key, evp_pkey_public_key)?
+  defer free_pkey(pkey)
+
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Void], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_ctx_new_from_pkey)
+  ctx = f_new(nil, pkey, nil)
+  if ctx == nil
+    return Result[Bool, String].err(pop_ossl_error("EVP_PKEY_CTX_new_from_pkey(ML-DSA-87) failed"))
+  end
+  defer free_pkey_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_pkey_verify_message_init)
+  if f_init(ctx, sig_alg, nil) != 1
+    return Result[Bool, String].err(pop_ossl_error("EVP_PKEY_verify_message_init(ML-DSA-87) failed"))
+  end
+
+  dummy_msg: U8 = 0
+  msg_ptr = &dummy_msg
+  if message.len > 0
+    msg_ptr = message.ptr
+  end
+
+  f_ver = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Usize, Ptr[U8], Usize) -> I32](g_ossl_api.fn_evp_pkey_verify)
+  rc = f_ver(ctx, signature.ptr, signature.len, msg_ptr, message.len)
+  if rc == 1
+    return Result[Bool, String].ok(true)
+  end
+  if rc == 0
+    err_clear()
+    return Result[Bool, String].ok(false)
+  end
+  Result[Bool, String].err(pop_ossl_error("EVP_PKEY_verify(ML-DSA-87) failed"))
+end
+
+def mlkem1024_keygen() -> Result[KeyPair, String]
+  kem_alg = require_pqc_mlkem1024()?
+  defer free_kem(kem_alg)
+
+  pkey = generate_pkey_by_name("ML-KEM-1024", nil)?
+  defer free_pkey(pkey)
+
+  pub = get_pkey_octet_param(pkey, "pub", mlkem1024_pub_len)?
+  priv = get_pkey_octet_param(pkey, "priv", mlkem1024_priv_len)?
+  Result[KeyPair, String].ok(KeyPair.new(pub, priv))
+end
+
+def mlkem1024_encaps(public_key: Slice[U8]) -> Result[KemEncapsulation, String]
+  kem_alg = require_pqc_mlkem1024()?
+  defer free_kem(kem_alg)
+
+  if public_key.len != mlkem1024_pub_len
+    return Result[KemEncapsulation, String].err("ML-KEM-1024 public key must be 1568 bytes")
+  end
+  pkey = import_pkey_octet_param("ML-KEM-1024", "pub", public_key, evp_pkey_public_key)?
+  defer free_pkey(pkey)
+
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Void], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_ctx_new_from_pkey)
+  ctx = f_new(nil, pkey, nil)
+  if ctx == nil
+    return Result[KemEncapsulation, String].err(pop_ossl_error("EVP_PKEY_CTX_new_from_pkey(ML-KEM-1024) failed"))
+  end
+  defer free_pkey_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_pkey_encapsulate_init)
+  if f_init(ctx, nil) != 1
+    return Result[KemEncapsulation, String].err(pop_ossl_error("EVP_PKEY_encapsulate_init(ML-KEM-1024) failed"))
+  end
+
+  ct = alloc_zeros(mlkem1024_ct_len)
+  ct_len: Usize = mlkem1024_ct_len
+  ss = alloc_zeros(mlkem1024_ss_len)
+  ss_len: Usize = mlkem1024_ss_len
+
+  f_enc = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Usize], Ptr[U8], Ptr[Usize]) -> I32](g_ossl_api.fn_evp_pkey_encapsulate)
+  if f_enc(ctx, ct.as_slice.ptr, &ct_len, ss.as_slice.ptr, &ss_len) != 1 or ct_len != mlkem1024_ct_len or ss_len != mlkem1024_ss_len
+    secure_zero(ct.as_slice)
+    secure_zero(ss.as_slice)
+    return Result[KemEncapsulation, String].err(pop_ossl_error("EVP_PKEY_encapsulate(ML-KEM-1024) failed"))
+  end
+  Result[KemEncapsulation, String].ok(KemEncapsulation.new(ct, ss))
+end
+
+def mlkem1024_decaps(private_key: Slice[U8], ciphertext: Slice[U8]) -> Result[Array[U8], String]
+  kem_alg = require_pqc_mlkem1024()?
+  defer free_kem(kem_alg)
+
+  if private_key.len != mlkem1024_priv_len
+    return Result[Array[U8], String].err("ML-KEM-1024 private key must be 3168 bytes")
+  end
+  if ciphertext.len != mlkem1024_ct_len
+    return Result[Array[U8], String].err("ML-KEM-1024 ciphertext must be 1568 bytes")
+  end
+  pkey = import_pkey_octet_param("ML-KEM-1024", "priv", private_key, evp_pkey_private_key)?
+  defer free_pkey(pkey)
+
+  err_clear()
+  f_new = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Void], Ptr[U8]?) -> Ptr[Void]?](g_ossl_api.fn_evp_pkey_ctx_new_from_pkey)
+  ctx = f_new(nil, pkey, nil)
+  if ctx == nil
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_CTX_new_from_pkey(ML-KEM-1024) failed"))
+  end
+  defer free_pkey_ctx(ctx)
+
+  f_init = bitcast[@[nogc] Fn(Ptr[Void], Ptr[OsslParam]?) -> I32](g_ossl_api.fn_evp_pkey_decapsulate_init)
+  if f_init(ctx, nil) != 1
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_decapsulate_init(ML-KEM-1024) failed"))
+  end
+
+  ss = alloc_zeros(mlkem1024_ss_len)
+  ss_len: Usize = mlkem1024_ss_len
+
+  f_dec = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Usize], Ptr[U8], Usize) -> I32](g_ossl_api.fn_evp_pkey_decapsulate)
+  if f_dec(ctx, ss.as_slice.ptr, &ss_len, ciphertext.ptr, ciphertext.len) != 1 or ss_len != mlkem1024_ss_len
+    secure_zero(ss.as_slice)
+    return Result[Array[U8], String].err(pop_ossl_error("EVP_PKEY_decapsulate(ML-KEM-1024) failed"))
+  end
+  Result[Array[U8], String].ok(ss)
+end
